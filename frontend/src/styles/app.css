@@ -39,6 +39,10 @@ h4 {
   line-height: 1.35;
 }
 
+th {
+  text-align: inherit;
+}
+
 code,
 pre,
 .mono {
@@ -1450,6 +1454,7 @@ textarea:disabled {
   font-size: 11.5px;
   font-weight: var(--fw-medium);
   color: var(--text-muted);
+  text-align: start;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   border-block-end: var(--hairline-width) solid var(--line-hairline);
@@ -1457,6 +1462,7 @@ textarea:disabled {
 }
 .data-table td {
   padding: 12px 14px;
+  text-align: start;
   vertical-align: middle;
   border-block-end: var(--hairline-width) solid var(--line-hairline);
   font-size: 13.5px;
@@ -1731,11 +1737,14 @@ textarea:disabled {
 }
 .log-row {
   display: grid;
-  grid-template-columns: 156px auto minmax(0, 1fr);
-  gap: 10px;
-  align-items: baseline;
+  grid-template-columns: 164px 190px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
   padding: 8px 16px;
   border-block-end: var(--hairline-width) solid var(--line-hairline);
+}
+.log-row > * {
+  min-width: 0;
 }
 .log-row:hover {
   background: var(--surface-hover);
@@ -1763,8 +1772,13 @@ textarea:disabled {
   grid-template-columns: 170px 180px minmax(0, 1fr);
   gap: 12px;
   align-items: center;
+  justify-items: start;
   padding: 12px 18px;
   border-block-end: var(--hairline-width) solid var(--line-hairline);
+}
+.audit-item > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .audit-item:last-child {
   border-block-end: 0;

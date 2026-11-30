@@ -8,6 +8,13 @@ Release。
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-11-30
+
+### UI Fixes
+
+- **修复全站数据表格表头与单元格内容错位**（`app.css` / `spec-compliance.mjs`）：在基础样式新增 `th { text-align: inherit; }` 并在 `.data-table th` 与 `.data-table td` 显式声明 `text-align: start`，覆盖浏览器默认 `th { text-align: center }`，恢复公网网关、内网节点、端口映射及概览页全部 4 张数据表的列对齐（保留操作列右对齐并兼容 RTL）。
+- **修复运行日志与审计列表网格列对齐**（`app.css`）：将 `.log-row` 徽章列由自适应 `auto` 调整为固定轨道 `164px 190px minmax(0, 1fr)`，消除不同来源标签长度导致日志正文参差不齐的问题；为 `.audit-item` 补充 `justify-items: start` 与子项宽度收敛，避免概览页最近审计中的徽章被网格默认拉伸。
+
 ## [0.6.2] - 2026-11-30
 
 ### Bug Fixes & Full IPv4/IPv6 Dual-Stack Support

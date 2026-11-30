@@ -52,6 +52,12 @@ test('Global CSS satisfies Spec 2.3/2.6/3.2/4.1/5.4/6.4-6.9/7.4 layout, motion, 
   // Single vertical scroll stage in app-shell
   assert.match(css, /\.app-shell\s*\{[^}]*height:\s*100dvh[^}]*overflow:\s*hidden/)
   assert.match(css, /\.app-stage\s*\{[^}]*overflow-y:\s*auto[^}]*scrollbar-gutter:\s*stable/)
+  // Table headers explicitly override UA default `th { text-align: center }` so columns align with cells
+  assert.match(css, /\.data-table th\s*\{[^}]*text-align:\s*start/)
+  assert.match(css, /\.data-table td\s*\{[^}]*text-align:\s*start/)
+  // Multi-column log & audit lists keep fixed column tracks and start-aligned badges
+  assert.match(css, /\.log-row\s*\{[^}]*grid-template-columns:\s*164px\s+190px\s+minmax\(0,\s*1fr\)/)
+  assert.match(css, /\.audit-item\s*\{[^}]*justify-items:\s*start/)
 })
 
 test('Format helpers satisfy Spec 7.1 IME 500ms guard & Spec 7.6 filename truncation with extension', () => {
