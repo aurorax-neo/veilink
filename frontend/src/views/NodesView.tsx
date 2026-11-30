@@ -47,7 +47,7 @@ import { ActionSheet, AlertDialog, Modal, Popconfirm } from '../components/ui/Ov
 type NodeFilter = 'all' | 'online' | 'offline' | 'attention' | 'disabled'
 
 export function NodesView({ role }: { role: 'server' | 'client' }) {
-  const { nodes, mappings, loaded, loading, error, reload, reloadNode, toast, showSnackbar, dict } = useConsole()
+  const { nodes, mappings, loaded, loading, error, reload, reloadNode, upsertNode, removeNodeLocal, toast, showSnackbar, dict } = useConsole()
   const isServer = role === 'server'
   const roleLabel = isServer ? '公网网关' : '内网节点'
 
@@ -69,7 +69,9 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
   const activeRef = useRef(true)
   const nodesRef = useRef(nodes)
+  const editorOpenRef = useRef(editorOpen)
   nodesRef.current = nodes
+  editorOpenRef.current = editorOpen
 
   useEffect(() => {
     setSelectedId('')
@@ -79,7 +81,9 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
   useEffect(() => {
     activeRef.current = true
-    const timer = window.setInterval(() => setNow(serverNowMs()), 2000)
+    const timer = window.setInterval(() => {
+      if (!editorOpenRef.current) setNow(serverNowMs())
+    }, 2000)
     const off = stream.on('node', (data) => {
       const nid = (data as { node_id?: string } | null)?.node_id
       if (nid) {
@@ -89,7 +93,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
           delete copy[nid]
           return copy
         })
-        void reloadNode(nid).catch(() => {})
       }
     })
     return () => {
@@ -97,7 +100,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
       window.clearInterval(timer)
       off()
     }
-  }, [reloadNode])
+  }, [])
 
   const refreshSingleNode = useCallback(
     async (node: Node) => {
@@ -196,7 +199,8 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
       const res = await api<{ connected: boolean }>(`/nodes/${encodeURIComponent(node.id)}/disabled`, 'POST', {
         disabled: nextDisabled,
       })
-      await reload()
+      upsertNode({ ...node, disabled: nextDisabled })
+      void reload({ silent: true }).catch(() => {})
       const msg = isOfflineNode(node)
         ? nextDisabled
           ? `已标记停用「${node.name}」（需重导出脱机配置）`
@@ -212,7 +216,8 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         msg,
         async () => {
           await api(`/nodes/${encodeURIComponent(node.id)}/disabled`, 'POST', { disabled: !nextDisabled })
-          await reload()
+          upsertNode({ ...node, disabled: !nextDisabled })
+          void reload({ silent: true }).catch(() => {})
           toast(`已撤销对「${node.name}」的状态变更。`)
         },
         dict.common.undo,
@@ -239,19 +244,22 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
     const path = `/nodes/${encodeURIComponent(node.id)}`
     if (kind === 'revoke') {
       await api(`${path}/revoke`, 'POST', {})
+      upsertNode({ ...node, revoked: true })
       toast(`已吊销「${node.name}」的凭据。`)
     } else {
       await api(path, 'DELETE')
+      removeNodeLocal(node.id)
       if (selectedId === node.id) setSelectedId('')
       toast(`已永久删除「${node.name}」。`)
     }
-    await reload()
+    void reload({ silent: true }).catch(() => {})
   }
 
   const closeEditor = useCallback(() => setEditorOpen(false), [])
   const handleEditorSaved = useCallback(
     async (saved: Node) => {
-      await reload()
+      upsertNode(saved)
+      void reload({ silent: true }).catch(() => {})
       if (isOfflineNode(saved)) {
         toast('脱机节点已保存，请导出最新脱机配置部署到节点。')
         if (!editingNode) setOnboardingNode(saved)
@@ -260,7 +268,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         if (!editingNode && !saved.embedded) setOnboardingNode(saved)
       }
     },
-    [editingNode, reload, toast],
+    [editingNode, reload, toast, upsertNode],
   )
   const closeOnboarding = useCallback(() => setOnboardingNode(null), [])
   const handleOnboardingExported = useCallback(

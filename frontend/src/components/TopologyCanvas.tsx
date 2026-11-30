@@ -371,11 +371,11 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
         aria-label="反向隧道拓扑"
       >
         <defs>
-          <linearGradient id="edgeLinked" x1="0%" y1="0%" x2="100%" y2="0%">
+          <linearGradient id="edgeLinked" gradientUnits="userSpaceOnUse" x1={serverPortX} y1="0" x2={clientPortX} y2="0">
             <stop offset="0%" stopColor="#14b8a6" />
             <stop offset="100%" stopColor="#34d399" />
           </linearGradient>
-          <linearGradient id="edgePending" x1="0%" y1="0%" x2="100%" y2="0%">
+          <linearGradient id="edgePending" gradientUnits="userSpaceOnUse" x1={serverPortX} y1="0" x2={clientPortX} y2="0">
             <stop offset="0%" stopColor="#fbbf24" />
             <stop offset="100%" stopColor="#f59e0b" />
           </linearGradient>
@@ -398,7 +398,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
             return (
               <g
                 key={edge.key}
-                opacity={muted ? 0.16 : highlighted ? 1 : 0.85}
+                opacity={muted ? 0.16 : highlighted ? 1 : 0.9}
                 style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                 onMouseEnter={() => setHoverEdgeKey(edge.key)}
                 onMouseLeave={() => setHoverEdgeKey('')}
@@ -406,13 +406,13 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
               >
                 {/* Wide invisible hit area for effortless edge hovering */}
                 <path d={edge.d} fill="none" stroke="transparent" strokeWidth={12} />
-                {highlighted && (
+                {(highlighted || activeLink) && (
                   <path
                     d={edge.d}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={6}
-                    strokeOpacity={0.18}
+                    strokeWidth={highlighted ? 6 : 4}
+                    strokeOpacity={highlighted ? 0.22 : 0.09}
                     strokeLinecap="round"
                   />
                 )}
@@ -420,7 +420,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                   d={edge.d}
                   fill="none"
                   stroke={stroke}
-                  strokeWidth={highlighted ? 2.4 : activeLink || offlineReady ? 1.8 : 1.3}
+                  strokeWidth={highlighted ? 2.5 : activeLink || offlineReady ? 1.9 : 1.35}
                   strokeDasharray={activeLink ? undefined : '4 4'}
                   strokeLinecap="round"
                 />
@@ -517,12 +517,12 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                 stroke={isHovered ? 'var(--accent-border)' : 'var(--line-subtle)'}
                 strokeWidth={isHovered ? '1.25' : '1'}
               />
-              <circle cx="12" cy={nodeH / 2} r="3.5" fill={dotColor} />
-              <text x="22" y={sub ? 15.5 : 23} fill="var(--text-primary)" fontSize="12" fontWeight="500">
+              <circle cx="13" cy={nodeH / 2} r="3.5" fill={dotColor} />
+              <text x="23" y={sub ? 15.5 : 23} fill="var(--text-primary)" fontSize="12" fontWeight="500">
                 {node.name.length > maxNameChars ? `${node.name.slice(0, maxNameChars - 1)}…` : node.name}
               </text>
               {sub && (
-                <text x="22" y="29.5" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">
+                <text x="23" y="29.5" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">
                   {sub.length > maxSubChars ? `${sub.slice(0, maxSubChars - 1)}…` : sub}
                 </text>
               )}
@@ -530,7 +530,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
           )
         })}
 
-        {/* Layer 4: Client Nodes */}
+        {/* Layer 4: Client Nodes (status dot placed at outer right so inner-left port socket never collides) */}
         {clients.map((node) => {
           const pos = clientCoords.get(node.id)!
           const offline = isOfflineNode(node)
@@ -566,13 +566,13 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                 stroke={isHovered ? 'var(--accent-border)' : 'var(--line-subtle)'}
                 strokeWidth={isHovered ? '1.25' : '1'}
               />
-              <circle cx="12" cy={nodeH / 2} r="3.5" fill={dotColor} />
-              <text x="22" y="15.5" fill="var(--text-primary)" fontSize="12" fontWeight="500">
+              <text x="14" y="15.5" fill="var(--text-primary)" fontSize="12" fontWeight="500">
                 {node.name.length > maxNameChars ? `${node.name.slice(0, maxNameChars - 1)}…` : node.name}
               </text>
-              <text x="22" y="29.5" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">
+              <text x="14" y="29.5" fill="var(--text-muted)" fontSize="10" fontFamily="var(--font-mono)">
                 {routeCount} 映射
               </text>
+              <circle cx={nodeW - 13} cy={nodeH / 2} r="3.5" fill={dotColor} />
             </g>
           )
         })}

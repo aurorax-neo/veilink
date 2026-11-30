@@ -1197,6 +1197,8 @@ pub async fn run_with_ring(
     Ok(())
 }
 
+const CONTROL_LONG_POLL_MS: u64 = 15_000;
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_cycle(
     cancel: &CancellationToken,
@@ -1221,6 +1223,11 @@ async fn run_control_cycle(
     let drain_ring = if is_embedded { None } else { Some(ring.as_ref()) };
 
     while !cancel.is_cancelled() {
+        let state_notified = runtime.state_notified();
+        tokio::pin!(state_notified);
+        let log_notified = ring.notified();
+        tokio::pin!(log_notified);
+
         let current_links = runtime.linked_bindings();
         let links = Some(current_links.clone());
         let traffic_payload = if role == "server" {
@@ -1262,6 +1269,7 @@ async fn run_control_cycle(
             PATH_EVENTS.to_string()
         };
         let timeout_dur = Duration::from_millis(wait_ms + 10_000);
+        let allow_local_wakeup = wait_ms >= 2_000;
 
         let ev_resp: EventsResponse = tokio::select! {
             _ = cancel.cancelled() => {
@@ -1269,6 +1277,38 @@ async fn run_control_cycle(
                     ring.append_batch(&hb_req.logs);
                 }
                 return Ok(());
+            }
+            _ = async {
+                if !allow_local_wakeup {
+                    std::future::pending::<()>().await;
+                }
+                loop {
+                    state_notified.as_mut().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if runtime.linked_bindings() != current_links {
+                        break;
+                    }
+                    state_notified.set(runtime.state_notified());
+                }
+            } => {
+                if !hb_req.logs.is_empty() {
+                    ring.append_batch(&hb_req.logs);
+                }
+                wait_ms = 0;
+                continue;
+            }
+            _ = async {
+                if !allow_local_wakeup || is_embedded {
+                    std::future::pending::<()>().await;
+                }
+                log_notified.await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            } => {
+                if !hb_req.logs.is_empty() {
+                    ring.append_batch(&hb_req.logs);
+                }
+                wait_ms = 0;
+                continue;
             }
             res = client.post_json(&events_path, &hb_req, timeout_dur) => {
                 match res {
@@ -1393,14 +1433,14 @@ async fn run_control_cycle(
             {
                 0
             } else {
-                1_000
+                CONTROL_LONG_POLL_MS
             };
         } else if runtime.linked_bindings() != current_links
             || (!is_embedded && !ring.is_empty())
         {
             wait_ms = 0;
         } else {
-            wait_ms = 1_000;
+            wait_ms = CONTROL_LONG_POLL_MS;
         }
     }
 

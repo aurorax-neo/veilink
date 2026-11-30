@@ -52,18 +52,38 @@ export function setUnauthorized(handler: () => void) {
 
 const PUBLIC_AUTH_PATHS = new Set(['/auth/status', '/auth/setup', '/auth/login'])
 
+const DEFAULT_API_TIMEOUT_MS = 15_000
+
 export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const token = getSessionToken()
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (token) headers['Authorization'] = `Bearer ${token}`
   if (method !== 'GET' && data !== undefined) headers['Content-Type'] = 'application/json'
 
-  const res = await fetch(buildUrl(`${API_PREFIX}${path}`), {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body: data !== undefined ? JSON.stringify(data) : undefined,
-  })
+  const canAbort = typeof AbortController !== 'undefined' && typeof setTimeout === 'function'
+  const controller = canAbort ? new AbortController() : null
+  const timeoutId = controller ? setTimeout(() => controller.abort(), DEFAULT_API_TIMEOUT_MS) : undefined
+
+  let res: Response
+  try {
+    res = await fetch(buildUrl(`${API_PREFIX}${path}`), {
+      method,
+      headers,
+      credentials: 'same-origin',
+      ...(method === 'GET' ? { cache: 'no-store' as RequestCache } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
+      body: data !== undefined ? JSON.stringify(data) : undefined,
+    })
+  } catch (err) {
+    if (controller?.signal.aborted) {
+      throw new ApiError('请求超时，请检查网络或 CDN 连接后重试。', 504)
+    }
+    throw err
+  } finally {
+    if (timeoutId !== undefined && typeof clearTimeout === 'function') {
+      clearTimeout(timeoutId)
+    }
+  }
 
   const isPublicAuth = PUBLIC_AUTH_PATHS.has(path)
 

@@ -106,3 +106,35 @@ test('API calibrates server clock offset from X-Server-Time-Ms without falsifyin
   assert.equal(nodes[0].last_seen, serverNowSec - 2)
   assert.equal(nodes[1].last_seen, serverNowSec - 300)
 })
+
+test('API aborts hung CDN requests cleanly with a 504 ApiError instead of hanging forever', async () => {
+  let registeredAbortFn = null
+  class MockAbortController {
+    constructor() {
+      this.signal = { aborted: false }
+    }
+    abort() {
+      this.signal.aborted = true
+      if (registeredAbortFn) registeredAbortFn()
+    }
+  }
+  const mod = loadTs('../src/api.ts', {
+    AbortController: MockAbortController,
+    setTimeout: (fn) => {
+      registeredAbortFn = fn
+      queueMicrotask(fn)
+      return 1
+    },
+    clearTimeout: () => {},
+    sessionStorage: { getItem: () => 'tok', setItem: () => {}, removeItem: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetch: () =>
+      new Promise((_resolve, reject) => {
+        registeredAbortFn = () => reject(new Error('Aborted'))
+      }),
+  })
+  await assert.rejects(
+    () => mod.api('/nodes/n1', 'PUT', { name: 'n1' }),
+    (err) => err.status === 504 && /超时/.test(err.message),
+  )
+})

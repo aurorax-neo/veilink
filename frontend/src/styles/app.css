@@ -853,13 +853,28 @@ textarea:disabled {
   position: fixed;
   inset: 0;
   z-index: 1600;
-  background: var(--backdrop);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   overflow: hidden;
+  overscroll-behavior: contain;
+}
+/* Isolate blur on a static sibling pseudo-layer so scrolling inside `.modal-panel`
+   never re-composites inside a WebKit/Blink `backdrop-filter` render surface */
+.overlay-backdrop::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: none;
+  z-index: 0;
+  transform: translateZ(0);
+}
+body:has(.overlay-backdrop) .badge-dot-pulse {
+  animation-play-state: paused;
 }
 
 .overlay-backdrop.is-drawer {
@@ -875,6 +890,8 @@ textarea:disabled {
 }
 
 .modal-panel {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-height: calc(100dvh - 40px);
   display: flex;
@@ -883,6 +900,9 @@ textarea:disabled {
   background: var(--surface-2);
   box-shadow: var(--shadow-modal);
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 /* Spec 2.3 exact 3 widths at 1440px desktop */
 .modal-sm { max-width: 400px; }
@@ -890,6 +910,8 @@ textarea:disabled {
 .modal-lg { max-width: 720px; }
 
 .drawer-panel {
+  position: relative;
+  z-index: 1;
   width: min(640px, 100vw);
   height: 100dvh;
   display: flex;
@@ -898,6 +920,9 @@ textarea:disabled {
   box-shadow: var(--shadow-modal);
   border-inline-start: var(--hairline-width) solid var(--line-subtle);
   overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 .drawer-panel.drawer-wide {
   width: min(760px, 100vw);
@@ -932,6 +957,9 @@ textarea:disabled {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
@@ -961,6 +989,8 @@ textarea:disabled {
 
 /* Mobile Action Sheet (Spec 2.6) */
 .action-sheet {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 440px;
   display: flex;
@@ -1789,6 +1819,8 @@ textarea:disabled {
    ============================================================================ */
 
 .cmdk-box {
+  position: relative;
+  z-index: 1;
   width: min(560px, calc(100vw - 32px));
   border-radius: var(--radius-xl);
   background: var(--surface-2);
@@ -1796,6 +1828,7 @@ textarea:disabled {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  transform: translateZ(0);
 }
 .cmdk-input-wrap {
   display: flex;

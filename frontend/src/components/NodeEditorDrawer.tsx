@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { Plus, Sparkles, Trash2, Upload } from 'lucide-react'
 import { api } from '../api'
 import { PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
@@ -13,7 +13,7 @@ type GenerateKind = 'reality' | 'short_id' | 'mldsa65' | 'vless' | 'hysteria2' |
 
 const NODE_DRAFT_KEY = 'veilink_react_node_draft_v1'
 
-export function NodeEditorDrawer({
+export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   open,
   role,
   node,
@@ -1104,4 +1104,4 @@ export function NodeEditorDrawer({
       )}
     </Modal>
   )
-}
+})

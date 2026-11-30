@@ -8,6 +8,23 @@ Release。
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-11-30
+
+### Performance & Control-Plane Optimization
+
+- **大幅降低 Hub 状态轮询与 SSE 推送频率**（`node.rs` / `store.rs` / `httpapi.rs` / `ConsoleContext.tsx` / `NodesView.tsx` / `LogsView.tsx`）：
+  - 节点控制面稳态长轮询周期由 `1s` 提升至 `15s`（稳态请求量降低约 93%），同时在长轮询等待期间监听本地 `runtime.state_notified()` 与 `ring.notified()`，隧道建连/断连或产生新日志时立即主动上报，Hub 侧配置下发继续通过事件订阅毫秒级唤醒。
+  - Hub 端 `/api/v1/control/events` 按状态差异去重广播 SSE 事件，仅在节点上线/恢复、修订/错误/版本变更、主动刷新、活跃链路集合变化或流量增长时推送对应事件，消除无变化心跳引发的前端连环请求风暴。
+  - 前端对 SSE 事件增加合并防抖与冷却窗口，按当前视图按需请求 `/traffic` 与 `/mappings/status`，并在 SSE 已连接时将兜底同步周期放宽至 `30s`。
+- **修复套上 Cloudflare CDN 后修改节点/映射偶见保存返回缓慢问题**（`master.rs` / `httpapi.rs` / `api.ts` / `NodesView.tsx` / `ProxiesView.tsx`）：
+  - 前端保存、启停与删除操作改为直接用写接口返回对象（保留 `ReportedNode` 版本信息）同步乐观更新列表并立即关闭弹窗，不再阻塞等待 5 个只读接口串行往返；`api.ts` 增加 `15s` `AbortController` 超时保护与 `cache: 'no-store'`。
+  - Master 连接空闲超时由 `75s` 提升至 `620s`（覆盖 CDN 回源连接池复用窗口），启用 TCP Keepalive（`60s`）与 HTTP/1.1 `keep_alive`，并在 HTTP/2 SSE 响应上移除 RFC 9113 禁止的 `Connection: keep-alive` 头，消除非幂等 `PUT/POST` 命中源站刚断开回源连接的重连卡顿。
+
+### UI & Topology Fixes
+
+- **修复拓扑图同高度水平连线消失与客户端双圆点碰撞**（`TopologyCanvas.tsx`）：将连线 `<linearGradient>` 改为 `gradientUnits="userSpaceOnUse"`，修复网关与客户端处于同一垂直坐标（包围盒高度为 `0`）时 SVG `objectBoundingBox` 渐变失效导致连线完全不显示的问题；将客户端状态圆点移至卡片右侧外端，与左侧接入端口形成对称排布。
+- **修复编辑弹窗滑动偶见画面闪烁并移除流量列无意义进度条**（`app.css` / `NodeEditorDrawer.tsx` / `NodesView.tsx` / `ProxiesView.tsx`）：将背景遮罩与 `backdrop-filter: blur(4px)` 剥离至独立静态伪元素 `.overlay-backdrop::before`，为弹窗启用独立硬件合成层与 `overscroll-behavior: contain` / `scrollbar-gutter: stable`，并在弹窗打开期间暂停背景脉冲动画与 `2s` 时钟重绘；同时移除端口映射累计流量列无配额含义的占比进度条。
+
 ## [0.6.3] - 2026-11-30
 
 ### UI Fixes

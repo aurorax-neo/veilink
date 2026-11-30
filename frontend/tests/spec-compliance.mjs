@@ -381,3 +381,30 @@ test('Server clock calibration eliminates false clock-ahead warnings and all edi
   assert.equal(format.heartbeatOnline(deadNode), false)
   assert.deepEqual(JSON.parse(JSON.stringify(format.presence(deadNode))), { text: '心跳超时', tone: 'warn' })
 })
+
+test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients and mutations return without multi-roundtrip reload blocking', () => {
+  const topo = read('../src/components/TopologyCanvas.tsx')
+  assert.match(topo, /id="edgeLinked"\s+gradientUnits="userSpaceOnUse"/)
+  assert.match(topo, /id="edgePending"\s+gradientUnits="userSpaceOnUse"/)
+  assert.match(topo, /cx=\{nodeW - 13\}/)
+
+  const ctx = read('../src/context/ConsoleContext.tsx')
+  assert.match(ctx, /scheduleLive\('node',\s*1500\)/)
+  assert.match(ctx, /streamStateRef\.current === 'connected'\s*\?\s*30_000\s*:\s*12_000/)
+
+  const nodesView = read('../src/views/NodesView.tsx')
+  assert.match(nodesView, /upsertNode\(saved\)/)
+  assert.doesNotMatch(nodesView, /handleEditorSaved[\s\S]*?await reload\(\)/)
+
+  const proxiesView = read('../src/views/ProxiesView.tsx')
+  assert.match(proxiesView, /upsertMapping\(saved\)/)
+  assert.doesNotMatch(proxiesView, /saveMapping[\s\S]*?await reload\(\)/)
+  assert.doesNotMatch(proxiesView, /kpi-bar/)
+
+  const nodeEditor = read('../src/components/NodeEditorDrawer.tsx')
+  assert.match(nodeEditor, /export const NodeEditorDrawer = memo\(/)
+
+  const css = read('../src/styles/app.css')
+  assert.match(css, /\.overlay-backdrop::before\s*\{[\s\S]*?backdrop-filter:\s*blur\(4px\)/)
+  assert.match(css, /\.overlay-body\s*\{[\s\S]*?overscroll-behavior:\s*contain/)
+})

@@ -13,7 +13,7 @@ type LogSource = 'all' | 'master' | 'node'
 type LogLevel = '' | 'INFO' | 'WARN' | 'ERROR'
 
 export function LogsView() {
-  const { nodes, reloadNode, dict } = useConsole()
+  const { nodes, reloadNode, streamState, dict } = useConsole()
 
   const [source, setSource] = useState<LogSource>(() => {
     try {
@@ -105,9 +105,17 @@ export function LogsView() {
 
   useEffect(() => {
     activeRef.current = true
+    let logTimer: ReturnType<typeof setTimeout> | undefined
+    let lastLogFetch = 0
     void fetchLogs()
     const offLog = stream.on('log', () => {
-      if (activeRef.current) void fetchLogs({ silent: true })
+      if (!activeRef.current || logTimer) return
+      const delay = Math.max(350, 1200 - (Date.now() - lastLogFetch))
+      logTimer = window.setTimeout(() => {
+        logTimer = undefined
+        lastLogFetch = Date.now()
+        if (activeRef.current) void fetchLogs({ silent: true })
+      }, delay)
     })
     const unregister = registerPageRefresh(async () => {
       await fetchLogs()
@@ -128,6 +136,7 @@ export function LogsView() {
     })
     return () => {
       activeRef.current = false
+      if (logTimer) clearTimeout(logTimer)
       offLog()
       unregister()
     }
@@ -135,9 +144,10 @@ export function LogsView() {
 
   useEffect(() => {
     if (!autoRefresh) return
-    const timer = window.setInterval(() => void fetchLogs({ silent: true }), 5000)
+    const intervalMs = streamState === 'connected' ? 20_000 : 8_000
+    const timer = window.setInterval(() => void fetchLogs({ silent: true }), intervalMs)
     return () => window.clearInterval(timer)
-  }, [autoRefresh, fetchLogs])
+  }, [autoRefresh, streamState, fetchLogs])
 
   const changeSource = (next: LogSource) => {
     setSource(next)

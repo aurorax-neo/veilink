@@ -66,6 +66,8 @@ export function ProxiesView() {
     loading,
     error,
     reload,
+    upsertMapping,
+    removeMappingLocal,
     refreshMappingStatuses,
     toast,
     showSnackbar,
@@ -110,12 +112,16 @@ export function ProxiesView() {
   const activeRef = useRef(true)
   const mappingsRef = useRef(mappings)
   const nodesRef = useRef(nodes)
+  const drawerOpenRef = useRef(drawerOpen)
   mappingsRef.current = mappings
   nodesRef.current = nodes
+  drawerOpenRef.current = drawerOpen
 
   useEffect(() => {
     activeRef.current = true
-    const clock = window.setInterval(() => setNow(serverNowMs()), 2000)
+    const clock = window.setInterval(() => {
+      if (!drawerOpenRef.current) setNow(serverNowMs())
+    }, 2000)
     const unregister = registerPageRefresh(async () => {
       const ids = [...new Set(mappingsRef.current.flatMap((m) => [m.server_id, m.client_id]))].filter((id) => {
         const n = nodesRef.current.find((x) => x.id === id)
@@ -230,7 +236,7 @@ export function ProxiesView() {
           ? `${numLimit}Mbps`
           : `${Number((numLimit * 1000).toFixed(3))}Kbps`
         : ''
-    await api(draft.id ? `/mappings/${encodeURIComponent(draft.id)}` : '/mappings', draft.id ? 'PUT' : 'POST', {
+    const saved = await api<Mapping>(draft.id ? `/mappings/${encodeURIComponent(draft.id)}` : '/mappings', draft.id ? 'PUT' : 'POST', {
       name: draft.name.trim(),
       server_id: draft.serverId,
       client_id: draft.clientId,
@@ -247,7 +253,8 @@ export function ProxiesView() {
       enabled: draft.enabled,
     })
     if (!draft.id) discardDraft()
-    await reload()
+    upsertMapping(saved)
+    void reload({ silent: true }).catch(() => {})
     toast('端口映射已保存。')
     return true
   }
@@ -264,13 +271,15 @@ export function ProxiesView() {
     }
     triggerHaptic(12)
     try {
-      await api(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: !wasEnabled })
-      await reload()
+      const saved = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: !wasEnabled })
+      upsertMapping(saved)
+      void reload({ silent: true }).catch(() => {})
       showSnackbar(
         wasEnabled ? `已停用映射「${mapping.name}」` : `已启用映射「${mapping.name}」`,
         async () => {
-          await api(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: wasEnabled })
-          await reload()
+          const reverted = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: wasEnabled })
+          upsertMapping(reverted)
+          void reload({ silent: true }).catch(() => {})
           toast(`已撤销「${mapping.name}」的状态变更。`)
         },
         dict.common.undo,
@@ -283,7 +292,8 @@ export function ProxiesView() {
   const commitDelete = async () => {
     if (!deleteTarget) return
     await api(`/mappings/${encodeURIComponent(deleteTarget.id)}`, 'DELETE')
-    await reload()
+    removeMappingLocal(deleteTarget.id)
+    void reload({ silent: true }).catch(() => {})
     toast(`已永久删除映射「${deleteTarget.name}」。`)
   }
 
@@ -334,10 +344,6 @@ export function ProxiesView() {
   }
 
   const trafficMap = useMemo(() => new Map<string, TrafficRow>(traffic.map((r) => [r.mapping_id, r])), [traffic])
-  const maxTrafficBytes = useMemo(
-    () => Math.max(1, ...traffic.map((r) => (r.up_bytes || 0) + (r.down_bytes || 0))),
-    [traffic],
-  )
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -426,8 +432,6 @@ export function ProxiesView() {
                   {rows.map((m) => {
                     const st = tunnelState(m)
                     const tRow = trafficMap.get(m.id)
-                    const totalB = (tRow?.up_bytes || 0) + (tRow?.down_bytes || 0)
-                    const pct = tRow?.reported_at ? Math.max(4, Math.round((totalB / maxTrafficBytes) * 100)) : 0
                     const net = (m.network || 'tcp').toUpperCase()
                     return (
                       <tr key={m.id}>
@@ -481,12 +485,9 @@ export function ProxiesView() {
                           ) : !trafficLoaded ? (
                             <span className="cell-sub">读取中…</span>
                           ) : tRow?.reported_at ? (
-                            <div style={{ display: 'grid', gap: 4 }}>
+                            <div style={{ display: 'grid', gap: 2 }}>
                               <div className="tabular ltr-force" style={{ fontSize: 12.5 }}>
                                 ↑ {formatBytes(tRow.up_bytes)} / ↓ {formatBytes(tRow.down_bytes)}
-                              </div>
-                              <div className="kpi-bar" style={{ height: 3 }}>
-                                <div className="kpi-bar-fill" style={{ width: `${pct}%` }} />
                               </div>
                               <div className="cell-sub tabular">{formatTime(tRow.reported_at)}</div>
                             </div>
@@ -557,8 +558,6 @@ export function ProxiesView() {
               {rows.map((m) => {
                 const st = tunnelState(m)
                 const tRow = trafficMap.get(m.id)
-                const totalB = (tRow?.up_bytes || 0) + (tRow?.down_bytes || 0)
-                const pct = tRow?.reported_at ? Math.max(4, Math.round((totalB / maxTrafficBytes) * 100)) : 0
                 const net = (m.network || 'tcp').toUpperCase()
                 return (
                   <article key={m.id} className="mobile-card" role="listitem">
@@ -581,14 +580,9 @@ export function ProxiesView() {
                         {endpoint(m.listen_host, m.listen_port)} → {endpoint(m.target_host, m.target_port)}
                       </div>
                       {m.enabled && trafficLoaded && tRow?.reported_at && (
-                        <div style={{ display: 'grid', gap: 4 }}>
-                          <span className="cell-sub tabular ltr-force">
-                            ↑ {formatBytes(tRow.up_bytes)} / ↓ {formatBytes(tRow.down_bytes)}
-                          </span>
-                          <div className="kpi-bar" style={{ height: 3 }}>
-                            <div className="kpi-bar-fill" style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
+                        <span className="cell-sub tabular ltr-force">
+                          ↑ {formatBytes(tRow.up_bytes)} / ↓ {formatBytes(tRow.down_bytes)}
+                        </span>
                       )}
                     </div>
 

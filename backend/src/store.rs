@@ -1129,6 +1129,18 @@ impl Store {
         failed: bool,
         software: SoftwareReport,
     ) -> Result<i64, StoreError> {
+        self.heartbeat_software_with_change(id, credential, applied, failed, software)
+            .map(|(desired, _)| desired)
+    }
+
+    pub fn heartbeat_software_with_change(
+        &self,
+        id: &str,
+        credential: &str,
+        applied: i64,
+        failed: bool,
+        software: SoftwareReport,
+    ) -> Result<(i64, bool), StoreError> {
         let mut g = self.inner.lock();
         let mut st = {
             let conn = g.db.lock();
@@ -1158,6 +1170,13 @@ impl Store {
         } else {
             String::new()
         };
+        let came_online = n.last_seen <= 0 || now - n.last_seen >= 90;
+        let software_changed = g.software.get(id) != Some(&software);
+        let state_changed = refreshed
+            || came_online
+            || n.applied_revision != applied
+            || n.error != error
+            || software_changed;
         // Skip rewriting the whole state when nothing but a fresh last_seen changed;
         // the debounce stays well inside the 30s/90s online windows.
         let unchanged = !refreshed
@@ -1203,7 +1222,7 @@ impl Store {
             }
         }
         let _ = g.heartbeat_tx.send(id.to_string());
-        Ok(desired)
+        Ok((desired, state_changed))
     }
 
     pub fn report_links(
@@ -1212,6 +1231,16 @@ impl Store {
         credential: &str,
         bindings: &[String],
     ) -> Result<(), StoreError> {
+        self.report_links_with_change(id, credential, bindings)
+            .map(|_| ())
+    }
+
+    pub fn report_links_with_change(
+        &self,
+        id: &str,
+        credential: &str,
+        bindings: &[String],
+    ) -> Result<bool, StoreError> {
         let slice = if bindings.len() > 64 {
             &bindings[..64]
         } else {
@@ -1238,8 +1267,8 @@ impl Store {
                 next.insert(bid.clone());
             }
         }
-        g.links.insert(id.to_string(), next);
-        Ok(())
+        let prev = g.links.insert(id.to_string(), next.clone());
+        Ok(prev.as_ref() != Some(&next))
     }
 
     pub fn report_traffic(
@@ -1250,6 +1279,18 @@ impl Store {
         seq: u64,
         totals: HashMap<String, TrafficBytes>,
     ) -> Result<(), StoreError> {
+        self.report_traffic_with_change(id, credential, epoch, seq, totals)
+            .map(|_| ())
+    }
+
+    pub fn report_traffic_with_change(
+        &self,
+        id: &str,
+        credential: &str,
+        epoch: &str,
+        seq: u64,
+        totals: HashMap<String, TrafficBytes>,
+    ) -> Result<bool, StoreError> {
         let mut g = self.inner.lock();
         let st = {
             let conn = g.db.lock();
@@ -1316,13 +1357,14 @@ impl Store {
                 prev.seen.insert(keep);
             }
         }
+        let changed = prev.totals != totals;
         prev.seen.insert(epoch.to_string());
         prev.epoch = epoch.to_string();
         prev.seq = seq;
         prev.totals = totals;
         prev.at = Utc::now().with_timezone(&crate::auth::shanghai_tz());
         g.traffic.insert(id.to_string(), prev);
-        Ok(())
+        Ok(changed)
     }
 
     pub fn traffic_rows(&self) -> Result<Vec<TrafficRow>, StoreError> {

@@ -495,7 +495,7 @@ impl Api {
             if !authed {
                 return failure_response(StatusCode::UNAUTHORIZED, true);
             }
-            return self.serve_sse(&raw_query);
+            return self.serve_sse(&raw_query, req.version());
         }
         if path == "/api/v1/stream/token" && method == Method::POST {
             match self.token_store.issue() {
@@ -1187,7 +1187,7 @@ impl Api {
                 if body.applied_revision < 0 || body.applied_revision > 9_007_199_254_740_991 {
                     return failure_response(StatusCode::BAD_REQUEST, true);
                 }
-                let mut rev = match self.store.heartbeat_software(
+                let (mut rev, node_changed) = match self.store.heartbeat_software_with_change(
                     &body.node_id,
                     &body.credential,
                     body.applied_revision,
@@ -1213,17 +1213,21 @@ impl Api {
                         &v[..]
                     }
                 });
-                if let Err(e) =
-                    self.store
-                        .report_links(&body.node_id, &body.credential, link_slice)
+                let links_changed = match self
+                    .store
+                    .report_links_with_change(&body.node_id, &body.credential, link_slice)
                 {
-                    return match e {
-                        StoreError::Auth => auth_rejected(&self.auth_fails, &ip),
-                        StoreError::Invalid(_) => failure_response(StatusCode::BAD_REQUEST, true),
-                        _ => failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
-                    };
-                }
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        return match e {
+                            StoreError::Auth => auth_rejected(&self.auth_fails, &ip),
+                            StoreError::Invalid(_) => failure_response(StatusCode::BAD_REQUEST, true),
+                            _ => failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
+                        };
+                    }
+                };
 
+                let mut traffic_changed = false;
                 if let Some(ref traffic_map) = body.traffic {
                     if body.traffic_epoch.is_empty()
                         || body.traffic_seq < 1
@@ -1245,20 +1249,21 @@ impl Api {
                             },
                         );
                     }
-                    if let Err(e) = self.store.report_traffic(
+                    match self.store.report_traffic_with_change(
                         &body.node_id,
                         &body.credential,
                         &body.traffic_epoch,
                         body.traffic_seq,
                         totals,
                     ) {
-                        match e {
+                        Ok(changed) => traffic_changed = changed,
+                        Err(e) => match e {
                             StoreError::Invalid(_) => {}
                             StoreError::Auth => {
                                 return auth_rejected(&self.auth_fails, &ip)
                             }
                             _ => return failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
-                        }
+                        },
                     }
                 }
 
@@ -1271,19 +1276,23 @@ impl Api {
                         &serde_json::json!({ "source": "node", "node_id": body.node_id }),
                     );
                 }
-                self.stream_hub.publish(
-                    "node",
-                    &serde_json::json!({
-                        "id": body.node_id,
-                        "node_id": body.node_id,
-                        "applied_revision": body.applied_revision,
-                    }),
-                );
-                if body.links.is_some() || body.traffic.is_some() {
+                if node_changed {
+                    self.stream_hub.publish(
+                        "node",
+                        &serde_json::json!({
+                            "id": body.node_id,
+                            "node_id": body.node_id,
+                            "applied_revision": body.applied_revision,
+                        }),
+                    );
+                }
+                if links_changed {
                     self.stream_hub.publish(
                         "tunnel",
                         &serde_json::json!({ "node_id": body.node_id }),
                     );
+                }
+                if links_changed || traffic_changed {
                     self.stream_hub.publish(
                         "stats",
                         &serde_json::json!({ "node_id": body.node_id }),
@@ -1362,7 +1371,7 @@ impl Api {
         }
     }
 
-    fn serve_sse(&self, raw_query: &str) -> Response<Body> {
+    fn serve_sse(&self, raw_query: &str, version: axum::http::Version) -> Response<Body> {
         {
             let mut active = self.stream_hub.active_subs.lock();
             if *active >= MAX_STREAM_SUBS {
@@ -1393,14 +1402,16 @@ impl Api {
         let rx = self.stream_hub.tx.subscribe();
         let initial = format!("event: hello\ndata: {{\"time\":{}}}\n\n", Utc::now().timestamp());
         let s = async_stream(guard, rx, filter_types, initial);
-        let mut resp = Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
-            .header(header::CONNECTION, "keep-alive")
-            .header("X-Accel-Buffering", "no")
-            .body(Body::from_stream(s))
-            .unwrap();
+            .header("X-Accel-Buffering", "no");
+        // RFC 9113 §8.2.2 forbids hop-by-hop `Connection` headers in HTTP/2 responses.
+        if version < axum::http::Version::HTTP_2 {
+            builder = builder.header(header::CONNECTION, "keep-alive");
+        }
+        let mut resp = builder.body(Body::from_stream(s)).unwrap();
         set_security_headers(resp.headers_mut(), false);
         resp
     }
@@ -1584,15 +1595,18 @@ impl Api {
                     return match self.store.save_node(node) {
                         Ok(saved) => {
                             if had_listener {
-                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(150))
+                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(60))
                                     .await;
                             }
                             let latest = self
                                 .store
-                                .nodes()
+                                .reported_nodes()
                                 .ok()
-                                .and_then(|list| list.into_iter().find(|n| n.id == saved.id))
-                                .unwrap_or(saved);
+                                .and_then(|list| list.into_iter().find(|n| n.node.id == saved.id))
+                                .unwrap_or_else(|| ReportedNode {
+                                    node: saved,
+                                    ..Default::default()
+                                });
                             self.log_mgmt("nodes", method.as_str(), id);
                             json_response(StatusCode::OK, &latest, true)
                         }
@@ -1668,7 +1682,7 @@ impl Api {
                     return match self.store.set_node_disabled(id, input.disabled) {
                         Ok(()) => {
                             if had_listener {
-                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(150))
+                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(60))
                                     .await;
                             }
                             self.log_mgmt("nodes", method.as_str(), id);
@@ -1766,7 +1780,7 @@ impl Api {
                     return match self.store.save_mapping(m) {
                         Ok(mut saved) => {
                             if wait_srv || wait_cli {
-                                let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                                let _ = tokio::time::timeout(Duration::from_millis(60), async {
                                     let mut got_srv = !wait_srv;
                                     let mut got_cli = !wait_cli;
                                     while !(got_srv && got_cli) {
@@ -2198,7 +2212,7 @@ fn async_stream(
         }
     });
     let ping_stream = futures_util::stream::unfold(
-        tokio::time::interval(Duration::from_secs(25)),
+        tokio::time::interval(Duration::from_secs(20)),
         |mut interval| async move {
             interval.tick().await;
             Some((Ok(Bytes::from_static(b": ping\n\n")), interval))
@@ -3216,5 +3230,171 @@ mod tests {
         let cert = generate_certificate("[fd00:17::6]", 30).unwrap();
         assert!(cert.get("cert_pem").unwrap().contains("BEGIN CERTIFICATE"));
         assert!(cert.get("key_pem").unwrap().contains("BEGIN PRIVATE KEY"));
+    }
+
+    #[tokio::test]
+    async fn sse_deduplicates_unchanged_heartbeats_and_omits_h2_connection_header() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("sse.db").to_string_lossy().into_owned();
+        let key = dir.path().join("sse.key").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db, &key).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db.clone(),
+                html_dir: String::new(),
+            },
+        );
+
+        let status_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let secret = std::fs::read_to_string(dir.path().join(".install_secret"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let setup_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "install_secret": secret,
+                            "email": "admin@veilink.io",
+                            "password": "StrongPassword123!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        let setup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(setup_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+        // HTTP/2 SSE response must NOT carry hop-by-hop `Connection: keep-alive` (RFC 9113 §8.2.2)
+        let sse_h2 = api
+            .handle(
+                Request::builder()
+                    .version(axum::http::Version::HTTP_2)
+                    .method(Method::GET)
+                    .uri("/api/v1/stream")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(sse_h2.status(), StatusCode::OK);
+        assert!(sse_h2.headers().get(header::CONNECTION).is_none());
+        drop(sse_h2);
+
+        // HTTP/1.1 SSE response keeps `Connection: keep-alive`
+        let sse_h1 = api
+            .handle(
+                Request::builder()
+                    .version(axum::http::Version::HTTP_11)
+                    .method(Method::GET)
+                    .uri("/api/v1/stream")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(sse_h1.status(), StatusCode::OK);
+        assert_eq!(
+            sse_h1.headers().get(header::CONNECTION).unwrap(),
+            "keep-alive"
+        );
+        drop(sse_h1);
+
+        // Create a client node, enroll it, and verify SSE deduplicates unchanged heartbeats
+        let created = store
+            .save_node(Node {
+                name: "cli-1".into(),
+                role: "client".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let tok = store
+            .enroll_token(&created.id, Duration::from_secs(60))
+            .unwrap();
+        let cred = store.enroll(&created.id, &tok).unwrap();
+
+        let mut rx = api.stream_hub.tx.subscribe();
+
+        let send_hb = |rev: i64| {
+            let id = created.id.clone();
+            let cred = cred.clone();
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/control/events")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "node_id": id,
+                        "credential": cred,
+                        "applied_revision": rev,
+                        "software_version": "0.6.3",
+                        "software_commit": "abc1234",
+                        "links": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        // 1st heartbeat (first time coming online + software version reported): emits `node`
+        let r1 = api.handle(send_hb(created.desired_revision)).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let ev1 = rx.try_recv().expect("first heartbeat should emit node SSE");
+        assert_eq!(ev1.event_type, "node");
+        while rx.try_recv().is_ok() {}
+
+        // 2nd identical steady-state heartbeat: emits ZERO SSE events!
+        let r2 = api.handle(send_hb(created.desired_revision)).await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged steady-state heartbeat must not spam SSE events"
+        );
+
+        // Saving the node preserves `software_version` in the PUT response so optimistic UI updates never flicker
+        let put_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/nodes/{}", created.id))
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "cli-1-renamed",
+                            "role": "client"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(put_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(put_json["name"], "cli-1-renamed");
+        assert_eq!(put_json["software_version"], "0.6.3");
     }
 }

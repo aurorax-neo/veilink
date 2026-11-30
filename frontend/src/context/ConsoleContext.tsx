@@ -56,6 +56,10 @@ export interface ConsoleState {
 
   reload: (options?: { silent?: boolean }) => Promise<void>
   reloadNode: (id: string) => Promise<void>
+  upsertNode: (node: Node) => void
+  removeNodeLocal: (id: string) => void
+  upsertMapping: (mapping: Mapping) => void
+  removeMappingLocal: (id: string) => void
   refreshMappingStatuses: () => Promise<void>
   triggerPageRefresh: () => Promise<void>
 
@@ -124,7 +128,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const refreshingRef = useRef(false)
   const liveBusyRef = useRef(false)
   const phaseRef = useRef(phase)
+  const pageRef = useRef(page)
+  const streamStateRef = useRef(streamState)
   phaseRef.current = phase
+  pageRef.current = page
+  streamStateRef.current = streamState
   loadingRef.current = loading
   refreshingRef.current = refreshing
 
@@ -220,6 +228,34 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const upsertNode = useCallback((saved: Node) => {
+    setNodes((prev) => {
+      const idx = prev.findIndex((n) => n.id === saved.id)
+      if (idx === -1) return [...prev, saved]
+      const next = [...prev]
+      next[idx] = { ...prev[idx], ...saved }
+      return next
+    })
+  }, [])
+
+  const removeNodeLocal = useCallback((id: string) => {
+    setNodes((prev) => prev.filter((n) => n.id !== id))
+  }, [])
+
+  const upsertMapping = useCallback((saved: Mapping) => {
+    setMappings((prev) => {
+      const idx = prev.findIndex((m) => m.id === saved.id)
+      if (idx === -1) return [...prev, saved]
+      const next = [...prev]
+      next[idx] = { ...prev[idx], ...saved }
+      return next
+    })
+  }, [])
+
+  const removeMappingLocal = useCallback((id: string) => {
+    setMappings((prev) => prev.filter((m) => m.id !== id))
+  }, [])
+
   const reloadNode = useCallback(async (id: string) => {
     const ticket = genRef.current
     const list = await api<Node[] | null>('/nodes')
@@ -236,20 +272,32 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const ticket = ++genRef.current
       if (!options?.silent) setLoading(true)
       try {
-        const fetchedNodes = await api<Node[] | null>('/nodes')
-        if (ticket !== genRef.current) return
-        if (fetchedNodes !== null && !Array.isArray(fetchedNodes)) throw new ApiError('API 数据格式不正确。', 200)
         if (options?.silent) {
+          const curPage = pageRef.current
+          const needStatus = curPage === 'dashboard' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+          const needTraffic = curPage === 'dashboard' || curPage === 'proxies'
+          const [fetchedNodes, fetchedMappings] = await Promise.all([
+            api<Node[] | null>('/nodes'),
+            api<Mapping[] | null>('/mappings'),
+          ])
+          if (ticket !== genRef.current) return
+          if (fetchedNodes !== null && !Array.isArray(fetchedNodes)) throw new ApiError('API 数据格式不正确。', 200)
+          if (fetchedMappings !== null && !Array.isArray(fetchedMappings)) throw new ApiError('API 数据格式不正确。', 200)
           setNodes(fetchedNodes || [])
-          await Promise.all([loadTraffic(ticket), refreshMappingStatuses()])
+          setMappings(fetchedMappings || [])
+          await Promise.all([
+            needTraffic ? loadTraffic(ticket) : Promise.resolve(),
+            needStatus ? refreshMappingStatuses() : Promise.resolve(),
+          ])
           return
         }
-        const [fetchedMappings, fetchedAudit] = await Promise.all([
+        const [fetchedNodes, fetchedMappings, fetchedAudit] = await Promise.all([
+          api<Node[] | null>('/nodes'),
           api<Mapping[] | null>('/mappings'),
           api<Audit[] | null>('/audit'),
         ])
         if (ticket !== genRef.current) return
-        if (![fetchedMappings, fetchedAudit].every((x) => x === null || Array.isArray(x))) {
+        if (![fetchedNodes, fetchedMappings, fetchedAudit].every((x) => x === null || Array.isArray(x))) {
           throw new ApiError('API 数据格式不正确。', 200)
         }
         setNodes(fetchedNodes || [])
@@ -415,25 +463,105 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const stage = document.getElementById('main')
       if (stage) stage.scrollTop = 0
     }
-    const refreshLive = async () => {
-      if (phaseRef.current !== 'app' || document.visibilityState === 'hidden' || loadingRef.current || refreshingRef.current || liveBusyRef.current) return
+    let pendingNodes = false
+    let pendingTunnel = false
+    let pendingStats = false
+    let coalesceTimer: ReturnType<typeof setTimeout> | undefined
+    let lastSyncAt = 0
+
+    const flushLive = async () => {
+      if (phaseRef.current !== 'app' || document.visibilityState === 'hidden' || loadingRef.current || refreshingRef.current) {
+        pendingNodes = false
+        pendingTunnel = false
+        pendingStats = false
+        return
+      }
+      if (liveBusyRef.current) {
+        if (!coalesceTimer) {
+          coalesceTimer = window.setTimeout(() => {
+            coalesceTimer = undefined
+            void flushLive()
+          }, 400)
+        }
+        return
+      }
+      const doNodes = pendingNodes
+      const doTunnel = pendingTunnel
+      const doStats = pendingStats
+      pendingNodes = false
+      pendingTunnel = false
+      pendingStats = false
+      if (!doNodes && !doTunnel && !doStats) return
+
       liveBusyRef.current = true
+      lastSyncAt = Date.now()
+      const ticket = genRef.current
+      const curPage = pageRef.current
+      const needStatus = curPage === 'dashboard' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+      const needTraffic = curPage === 'dashboard' || curPage === 'proxies'
       try {
-        await reload({ silent: true })
-      } catch { /* ignore */ } finally {
+        const tasks: Array<Promise<unknown>> = []
+        if (doNodes) {
+          tasks.push(
+            api<Node[] | null>('/nodes').then((list) => {
+              if (ticket === genRef.current && phaseRef.current === 'app' && Array.isArray(list)) {
+                setNodes(list)
+              }
+            }),
+          )
+        }
+        if ((doTunnel || doNodes) && needStatus) {
+          tasks.push(refreshMappingStatuses())
+        }
+        if (doStats && needTraffic) {
+          tasks.push(loadTraffic(ticket))
+        }
+        await Promise.all(tasks)
+      } catch { /* ignore background sync errors */ } finally {
         liveBusyRef.current = false
       }
     }
+
+    const scheduleLive = (kind: 'node' | 'tunnel' | 'stats' | 'full', minIntervalMs = 1500) => {
+      if (phaseRef.current !== 'app' || document.visibilityState === 'hidden') return
+      if (kind === 'full') {
+        pendingNodes = true
+        pendingTunnel = true
+        pendingStats = true
+      } else if (kind === 'node') {
+        pendingNodes = true
+      } else if (kind === 'tunnel') {
+        pendingTunnel = true
+      } else if (kind === 'stats') {
+        pendingStats = true
+      }
+      if (coalesceTimer) return
+      const elapsed = Date.now() - lastSyncAt
+      const delay = Math.max(320, minIntervalMs - elapsed)
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = undefined
+        void flushLive()
+      }, delay)
+    }
+
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void refreshLive()
+      if (document.visibilityState === 'visible') scheduleLive('full', 0)
     }
 
     window.addEventListener('hashchange', onHash)
     document.addEventListener('visibilitychange', onVisible)
-    const timer = window.setInterval(() => { void refreshLive() }, 5000)
+    // When SSE is connected, events drive real-time updates so fallback polling only runs every 30s;
+    // when SSE is disconnected/reconnecting, poll every 12s.
+    const timer = window.setInterval(() => {
+      const intervalMs = streamStateRef.current === 'connected' ? 30_000 : 12_000
+      if (Date.now() - lastSyncAt >= intervalMs - 500) {
+        scheduleLive('full', 0)
+      }
+    }, 6_000)
     const offState = stream.onState(setStreamState)
-    const offNode = stream.on('node', () => { void refreshLive() })
-    const offTunnel = stream.on('tunnel', () => { void refreshLive() })
+    const offNode = stream.on('node', () => { scheduleLive('node', 1500) })
+    const offTunnel = stream.on('tunnel', () => { scheduleLive('tunnel', 1500) })
+    const offStats = stream.on('stats', () => { scheduleLive('stats', 4500) })
 
     void (async () => {
       try {
@@ -464,12 +592,14 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('hashchange', onHash)
       document.removeEventListener('visibilitychange', onVisible)
       window.clearInterval(timer)
+      if (coalesceTimer) clearTimeout(coalesceTimer)
       offState()
       offNode()
       offTunnel()
+      offStats()
       stream.disconnect()
     }
-  }, [enterApp, reload, resetAll])
+  }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll])
 
   const value: ConsoleState = {
     phase,
@@ -512,6 +642,10 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     setNotificationsOpen,
     reload,
     reloadNode,
+    upsertNode,
+    removeNodeLocal,
+    upsertMapping,
+    removeMappingLocal,
     refreshMappingStatuses,
     triggerPageRefresh,
     toast,

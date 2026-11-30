@@ -116,6 +116,13 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
                     continue;
                 };
                 let _ = tcp.set_nodelay(true);
+                {
+                    let sock_ref = socket2::SockRef::from(&tcp);
+                    let ka = socket2::TcpKeepalive::new()
+                        .with_time(Duration::from_secs(60))
+                        .with_interval(Duration::from_secs(15));
+                    let _ = sock_ref.set_tcp_keepalive(&ka);
+                }
                 let router = router.clone();
                 let tls_acceptor = tls_acceptor.clone();
                 conns.spawn(async move {
@@ -132,6 +139,7 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
                     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                     builder
                         .http1()
+                        .keep_alive(true)
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(15));
                     builder
@@ -169,7 +177,9 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
 
 const MAX_CONNECTIONS: usize = 4096;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+// Exceeds CDN / reverse-proxy origin keep-alive reuse windows (e.g. Cloudflare 400-600s)
+// so non-idempotent PUT/POST saves never hit a premature server-side idle socket reset.
+const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(620);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 struct IdleTimeoutIo<S> {
