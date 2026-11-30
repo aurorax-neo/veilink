@@ -441,4 +441,9 @@ test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients a
   const css = read('../src/styles/app.css')
   assert.match(css, /\.overlay-backdrop::before\s*\{[\s\S]*?backdrop-filter:\s*blur\(4px\)/)
   assert.match(css, /\.overlay-body\s*\{[\s\S]*?overscroll-behavior:\s*contain/)
+  assert.match(css, /\.switch-track\s*\{[\s\S]*?box-shadow:\s*inset 0 0 0 1px var\(--line-strong\)/)
+  assert.match(css, /\.switch-thumb\s*\{[\s\S]*?inset-block:\s*0;[\s\S]*?margin-block:\s*auto;[\s\S]*?inset-inline-start:\s*3px;/)
+
+  const controls = read('../src/components/ui/Controls.tsx')
+  assert.doesNotMatch(controls, /className="switch-track"[\s\S]{0,120}?style=\{\{/)
 })

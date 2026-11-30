@@ -28,13 +28,14 @@ const H3_FRAME_MAX_PUSH_ID: u64 = 0x0d;
 const H3_NO_ERROR: u32 = 0x100;
 
 const HY2_FRAME_TCP_REQUEST: u64 = 0x401;
+const HY2_FRAME_REV_TCP_REQUEST: u64 = 0x403;
 const HY2_MAX_PADDING_LEN: usize = 4096;
 const HY2_PADDING_CHARS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-const QUIC_STREAM_RWND: u32 = 8 * 1024 * 1024;
-const QUIC_CONN_RWND: u32 = 20 * 1024 * 1024;
-const QUIC_SEND_WND: u64 = 16 * 1024 * 1024;
+const QUIC_STREAM_RWND: u32 = 16 * 1024 * 1024;
+const QUIC_CONN_RWND: u32 = 32 * 1024 * 1024;
+const QUIC_SEND_WND: u64 = 32 * 1024 * 1024;
 const QUIC_DGRAM_BUF: usize = 4 * 1024 * 1024;
 
 pub fn format_hy2_addr(host: &str, port: u16) -> String {
@@ -146,9 +147,22 @@ impl AsyncWrite for QuicBidiStream {
     }
 }
 
+impl QuicBidiStream {
+    pub fn abort_reset(mut self) {
+        let _ = self.send.reset(1u32.into());
+        let _ = self.recv.stop(1u32.into());
+    }
+
+    pub fn into_box_stream(self) -> BoxStream {
+        Box::new(self)
+    }
+}
+
 fn build_quic_transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
-    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.congestion_controller_factory(Arc::new(super::quic_cc::TunnelBbrConfig::default()));
+    transport.initial_rtt(Duration::from_millis(120));
+    transport.time_threshold(1.05);
     transport.max_concurrent_bidi_streams(1024u32.into());
     transport.max_concurrent_uni_streams(256u32.into());
     transport.stream_receive_window(QUIC_STREAM_RWND.into());
@@ -489,6 +503,7 @@ pub struct Hy2ClientSession {
     endpoint: quinn::Endpoint,
     uni_abort: tokio::task::AbortHandle,
     pub udp_supported: bool,
+    pub rev_bi_supported: bool,
 }
 
 impl Drop for Hy2ClientSession {
@@ -577,6 +592,78 @@ impl Hy2ClientSession {
             owns_conn: false,
         }))
     }
+
+    /// Accepts a 0-RTT server-initiated reverse TCP stream (`HY2_FRAME_REV_TCP_REQUEST`).
+    /// No response frame is sent on the wire: the server already coalesced the target
+    /// address and any initial visitor bytes (e.g. TLS ClientHello) into Flight 1!
+    pub async fn accept_reverse_tcp_stream(
+        self: &Arc<Self>,
+    ) -> Result<(QuicBidiStream, String, u16), String> {
+        let (send, mut recv) = self.conn.accept_bi().await.map_err(|e| e.to_string())?;
+        let hs = tokio::time::timeout(Duration::from_secs(8), async {
+            let req_type = read_varint(&mut recv).await?;
+            if req_type != HY2_FRAME_REV_TCP_REQUEST {
+                return Err(format!(
+                    "unexpected hy2 reverse stream type 0x{:x}",
+                    req_type
+                ));
+            }
+            let addr_len = read_varint(&mut recv).await? as usize;
+            if addr_len == 0 || addr_len > 2048 {
+                return Err("invalid hy2 reverse address length".to_string());
+            }
+            let mut addr_buf = vec![0u8; addr_len];
+            recv.read_exact(&mut addr_buf)
+                .await
+                .map_err(|e| e.to_string())?;
+            let pad_len = read_varint(&mut recv).await? as usize;
+            if pad_len > HY2_MAX_PADDING_LEN {
+                return Err("hy2 reverse padding too long".to_string());
+            }
+            if pad_len > 0 {
+                let mut pad_buf = vec![0u8; pad_len];
+                recv.read_exact(&mut pad_buf)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let addr_str = String::from_utf8_lossy(&addr_buf);
+            parse_hy2_addr(&addr_str)
+        })
+        .await
+        .map_err(|_| "hy2 reverse stream header timeout".to_string())?;
+        let (host, port) = match hs {
+            Ok(v) => v,
+            Err(e) => {
+                let mut tmp = QuicBidiStream {
+                    send,
+                    recv,
+                    conn: self.conn.clone(),
+                    endpoint: None,
+                    uni_abort: None,
+                    keep: None,
+                    owns_conn: false,
+                };
+                let _ = tmp.send.reset(1u32.into());
+                let _ = tmp.recv.stop(1u32.into());
+                return Err(e);
+            }
+        };
+
+        let keep: Arc<dyn Send + Sync> = Arc::clone(self) as Arc<dyn Send + Sync>;
+        Ok((
+            QuicBidiStream {
+                send,
+                recv,
+                conn: self.conn.clone(),
+                endpoint: None,
+                uni_abort: None,
+                keep: Some(keep),
+                owns_conn: false,
+            },
+            host,
+            port,
+        ))
+    }
 }
 
 pub async fn hy2_connect_session(
@@ -626,6 +713,7 @@ pub async fn hy2_connect_session(
             (":authority", "hysteria"),
             ("hysteria-auth", binding.uuid.trim()),
             ("hysteria-cc-rx", "0"),
+            ("hysteria-rev", "1"),
             ("hysteria-padding", &pad),
         ]);
         if let Err(e) = write_h3_frame(&mut auth_send, H3_FRAME_HEADERS, &req_headers).await {
@@ -657,16 +745,22 @@ pub async fn hy2_connect_session(
             .find(|(k, _)| k.eq_ignore_ascii_case("hysteria-udp"))
             .map(|(_, v)| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        Ok((uni_abort, udp_supported))
+        let rev_bi_supported = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("hysteria-rev"))
+            .map(|(_, v)| v == "1")
+            .unwrap_or(false);
+        Ok((uni_abort, udp_supported, rev_bi_supported))
     })
     .await;
 
     match hs_res {
-        Ok(Ok((uni_abort, udp_supported))) => Ok(Arc::new(Hy2ClientSession {
+        Ok(Ok((uni_abort, udp_supported, rev_bi_supported))) => Ok(Arc::new(Hy2ClientSession {
             conn,
             endpoint: quic_ep,
             uni_abort,
             udp_supported,
+            rev_bi_supported,
         })),
         Ok(Err((maybe_abort, err))) => {
             if let Some(ab) = maybe_abort {
@@ -698,12 +792,69 @@ pub async fn hy2_connect(
 pub struct Hy2ServerSession {
     pub conn: quinn::Connection,
     pub binding: Binding,
+    pub rev_bi_supported: bool,
+    pub active_streams: Arc<AtomicUsize>,
+    pub last_data_ms: AtomicU64,
     uni_abort: tokio::task::AbortHandle,
 }
 
 impl Drop for Hy2ServerSession {
     fn drop(&mut self) {
         self.uni_abort.abort();
+    }
+}
+
+impl Hy2ServerSession {
+    /// Opens a 0-RTT server-initiated QUIC bidi stream directly to the client and coalesces
+    /// the target header + `initial_payload` (e.g. visitor TLS ClientHello) into Flight 1.
+    pub async fn open_reverse_tcp_stream(
+        self: &Arc<Self>,
+        target_host: &str,
+        target_port: u16,
+        initial_payload: &[u8],
+    ) -> Result<BoxStream, String> {
+        let (mut send, recv) =
+            tokio::time::timeout(Duration::from_secs(5), self.conn.open_bi())
+                .await
+                .map_err(|_| "hy2 reverse open_bi timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+        let addr = format_hy2_addr(target_host, target_port);
+        // Randomize padding length just like upstream Hysteria2 TCP requests while keeping
+        // `[header + padding + TLS ClientHello]` inside a single QUIC packet.
+        let req_pad = if initial_payload.is_empty() {
+            random_padding(64, 256)
+        } else {
+            random_padding(32, 128)
+        };
+        let mut first_flight =
+            Vec::with_capacity(16 + addr.len() + req_pad.len() + initial_payload.len());
+        append_varint(&mut first_flight, HY2_FRAME_REV_TCP_REQUEST);
+        append_varint(&mut first_flight, addr.len() as u64);
+        first_flight.extend_from_slice(addr.as_bytes());
+        append_varint(&mut first_flight, req_pad.len() as u64);
+        first_flight.extend_from_slice(req_pad.as_bytes());
+        if !initial_payload.is_empty() {
+            first_flight.extend_from_slice(initial_payload);
+        }
+        send.write_all(&first_flight)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        self.last_data_ms
+            .store(super::mono_now_ms(), Ordering::Relaxed);
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard(self.active_streams.clone());
+        let keep: Arc<dyn Send + Sync> =
+            Arc::new((Arc::clone(self), guard)) as Arc<dyn Send + Sync>;
+        Ok(Box::new(QuicBidiStream {
+            send,
+            recv,
+            conn: self.conn.clone(),
+            endpoint: None,
+            uni_abort: None,
+            keep: Some(keep),
+            owns_conn: false,
+        }))
     }
 }
 
@@ -743,6 +894,11 @@ pub async fn hy2_accept_authenticated(
             .find(|(k, _)| k == "hysteria-auth")
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
+        let rev_bi_supported = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("hysteria-rev"))
+            .map(|(_, v)| v == "1")
+            .unwrap_or(false);
         if method != "POST" || path != "/auth" || auth_val.is_empty() {
             return Err((
                 Some(uni_abort),
@@ -774,20 +930,24 @@ pub async fn hy2_accept_authenticated(
             (":status", "233"),
             ("hysteria-udp", "true"),
             ("hysteria-cc-rx", "auto"),
+            ("hysteria-rev", "1"),
             ("hysteria-padding", &resp_pad),
         ]);
         if let Err(e) = write_h3_frame(&mut auth_send, H3_FRAME_HEADERS, &resp_headers).await {
             return Err((Some(uni_abort), e));
         }
         let _ = auth_send.finish();
-        Ok((binding, uni_abort))
+        Ok((binding, uni_abort, rev_bi_supported))
     })
     .await;
 
     match hs_res {
-        Ok(Ok((binding, uni_abort))) => Ok(Arc::new(Hy2ServerSession {
+        Ok(Ok((binding, uni_abort, rev_bi_supported))) => Ok(Arc::new(Hy2ServerSession {
             conn,
             binding,
+            rev_bi_supported,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            last_data_ms: AtomicU64::new(0),
             uni_abort,
         })),
         Ok(Err((maybe_abort, err))) => {

@@ -755,6 +755,7 @@ pub struct VisionStream {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_write_len: usize,
+    vless_resp_rem: u8,
     read_uuid: bool,
     read_direct: bool,
     read_raw_buf: Vec<u8>,
@@ -833,77 +834,98 @@ impl AsyncRead for VisionStream {
                 return Poll::Ready(Ok(()));
             }
 
-            let need_hdr = (if this.read_uuid { 0 } else { 16 }) + 5;
-            let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
-            if raw_avail >= need_hdr {
-                if !this.read_uuid
-                    && this.read_raw_buf[this.read_raw_pos..this.read_raw_pos + 16]
-                        != this.user_uuid
-                {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "vision user uuid mismatch",
-                    )));
-                }
-                let hdr_off = this.read_raw_pos + if this.read_uuid { 0 } else { 16 };
-                let cmd = this.read_raw_buf[hdr_off];
-                if cmd != VISION_CMD_CONTINUE && cmd != VISION_CMD_END && cmd != VISION_CMD_DIRECT {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid vision command",
-                    )));
-                }
-                let content_len = u16::from_be_bytes([
-                    this.read_raw_buf[hdr_off + 1],
-                    this.read_raw_buf[hdr_off + 2],
-                ]) as usize;
-                let pad_len = u16::from_be_bytes([
-                    this.read_raw_buf[hdr_off + 3],
-                    this.read_raw_buf[hdr_off + 4],
-                ]) as usize;
-                let total_frame = need_hdr + content_len + pad_len;
-                if raw_avail >= total_frame {
-                    this.read_uuid = true;
-                    let content_start = hdr_off + 5;
-                    let content_end = content_start + content_len;
-                    this.read_raw_pos += total_frame;
-                    if cmd == VISION_CMD_END {
-                        this.read_direct = true;
-                    } else if cmd == VISION_CMD_DIRECT {
-                        this.read_direct = true;
-                        this.inner.enable_raw_read();
+            if this.vless_resp_rem > 0 {
+                let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
+                let need = this.vless_resp_rem as usize;
+                if raw_avail >= need {
+                    let resp_slice =
+                        &this.read_raw_buf[this.read_raw_pos..this.read_raw_pos + need];
+                    if resp_slice.iter().any(|&b| b != 0) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid vless response header",
+                        )));
                     }
-                    if content_len > 0 {
-                        let content_slice = &this.read_raw_buf[content_start..content_end];
-                        this.filter.filter_packet(content_slice);
-                        let direct = content_slice.len().min(buf.remaining());
-                        if direct > 0 {
-                            buf.put_slice(&content_slice[..direct]);
+                    this.read_raw_pos += need;
+                    this.vless_resp_rem = 0;
+                    continue;
+                }
+            } else {
+                let need_hdr = (if this.read_uuid { 0 } else { 16 }) + 5;
+                let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
+                if raw_avail >= need_hdr {
+                    if !this.read_uuid
+                        && this.read_raw_buf[this.read_raw_pos..this.read_raw_pos + 16]
+                            != this.user_uuid
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vision user uuid mismatch",
+                        )));
+                    }
+                    let hdr_off = this.read_raw_pos + if this.read_uuid { 0 } else { 16 };
+                    let cmd = this.read_raw_buf[hdr_off];
+                    if cmd != VISION_CMD_CONTINUE
+                        && cmd != VISION_CMD_END
+                        && cmd != VISION_CMD_DIRECT
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid vision command",
+                        )));
+                    }
+                    let content_len = u16::from_be_bytes([
+                        this.read_raw_buf[hdr_off + 1],
+                        this.read_raw_buf[hdr_off + 2],
+                    ]) as usize;
+                    let pad_len = u16::from_be_bytes([
+                        this.read_raw_buf[hdr_off + 3],
+                        this.read_raw_buf[hdr_off + 4],
+                    ]) as usize;
+                    let total_frame = need_hdr + content_len + pad_len;
+                    if raw_avail >= total_frame {
+                        this.read_uuid = true;
+                        let content_start = hdr_off + 5;
+                        let content_end = content_start + content_len;
+                        this.read_raw_pos += total_frame;
+                        if cmd == VISION_CMD_END {
+                            this.read_direct = true;
+                        } else if cmd == VISION_CMD_DIRECT {
+                            this.read_direct = true;
+                            this.inner.enable_raw_read();
                         }
-                        if direct < content_slice.len() {
-                            this.read_plain_buf.clear();
-                            this.read_plain_buf
-                                .extend_from_slice(&content_slice[direct..]);
-                            this.read_plain_pos = 0;
-                        }
-                        if this.read_raw_pos == this.read_raw_buf.len() {
+                        if content_len > 0 {
+                            let content_slice = &this.read_raw_buf[content_start..content_end];
+                            this.filter.filter_packet(content_slice);
+                            let direct = content_slice.len().min(buf.remaining());
+                            if direct > 0 {
+                                buf.put_slice(&content_slice[..direct]);
+                            }
+                            if direct < content_slice.len() {
+                                this.read_plain_buf.clear();
+                                this.read_plain_buf
+                                    .extend_from_slice(&content_slice[direct..]);
+                                this.read_plain_pos = 0;
+                            }
+                            if this.read_raw_pos == this.read_raw_buf.len() {
+                                this.read_raw_buf.clear();
+                                this.read_raw_pos = 0;
+                                if this.read_raw_buf.capacity() > 256 * 1024 {
+                                    this.read_raw_buf.shrink_to(65536);
+                                }
+                            }
+                            if direct > 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                        } else if this.read_raw_pos == this.read_raw_buf.len() {
                             this.read_raw_buf.clear();
                             this.read_raw_pos = 0;
                             if this.read_raw_buf.capacity() > 256 * 1024 {
                                 this.read_raw_buf.shrink_to(65536);
                             }
                         }
-                        if direct > 0 {
-                            return Poll::Ready(Ok(()));
-                        }
-                    } else if this.read_raw_pos == this.read_raw_buf.len() {
-                        this.read_raw_buf.clear();
-                        this.read_raw_pos = 0;
-                        if this.read_raw_buf.capacity() > 256 * 1024 {
-                            this.read_raw_buf.shrink_to(65536);
-                        }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -1070,6 +1092,21 @@ pub fn append_initial_camouflage(buf: &mut Vec<u8>, user_uuid: &[u8; 16]) {
 }
 
 pub fn wrap_vision_inner_started(inner: VisionInner, user_uuid: [u8; 16]) -> BoxStream {
+    wrap_vision_inner_started_with_vless_resp(inner, user_uuid, 0)
+}
+
+pub fn wrap_vision_inner_started_deferred_vless_resp(
+    inner: VisionInner,
+    user_uuid: [u8; 16],
+) -> BoxStream {
+    wrap_vision_inner_started_with_vless_resp(inner, user_uuid, 2)
+}
+
+fn wrap_vision_inner_started_with_vless_resp(
+    inner: VisionInner,
+    user_uuid: [u8; 16],
+    vless_resp_rem: u8,
+) -> BoxStream {
     Box::new(VisionStream {
         inner,
         user_uuid,
@@ -1080,6 +1117,7 @@ pub fn wrap_vision_inner_started(inner: VisionInner, user_uuid: [u8; 16]) -> Box
         write_buf: Vec::with_capacity(VISION_MAX_RECORD + 64),
         write_pos: 0,
         pending_write_len: 0,
+        vless_resp_rem,
         read_uuid: false,
         read_direct: false,
         read_raw_buf: Vec::with_capacity(65536),
@@ -1122,6 +1160,7 @@ pub fn wrap_vision_inner(
         write_buf,
         write_pos: 0,
         pending_write_len: 0,
+        vless_resp_rem: 0,
         read_uuid: false,
         read_direct: false,
         read_raw_buf: Vec::with_capacity(32768),

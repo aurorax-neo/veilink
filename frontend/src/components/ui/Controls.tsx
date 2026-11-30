@@ -82,7 +82,6 @@ export function Switch({
         disabled={disabled}
         className="switch-track"
         data-checked={checked ? 'true' : 'false'}
-        style={{ border: 0, padding: 0, cursor: disabled ? 'not-allowed' : 'pointer' }}
         onClick={() => {
           triggerHaptic(10)
           onChange(!checked)

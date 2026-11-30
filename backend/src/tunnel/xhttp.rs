@@ -1803,6 +1803,50 @@ impl H2XmuxPool {
         })
     }
 
+    fn shared(addr: SocketAddr, local: &LocalTLS, binding: &Binding) -> Arc<Self> {
+        type Key = (SocketAddr, [u8; 32]);
+        static POOLS: std::sync::OnceLock<parking_lot::Mutex<HashMap<Key, Arc<H2XmuxPool>>>> =
+            std::sync::OnceLock::new();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(binding.id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(binding.domain.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.transport_security.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.ca_pem.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.reality.public_key.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.reality.short_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.reality.server_names.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.reality.dest.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&[u8::from(local.xhttp.tls)]);
+        hasher.update(local.xhttp.host.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.xhttp.path.as_bytes());
+        let key: Key = (addr, *hasher.finalize().as_bytes());
+
+        let map_lock = POOLS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        let mut g = map_lock.lock();
+        if g.len() >= 128 && !g.contains_key(&key) {
+            g.retain(|_, p| {
+                if let Ok(mut cg) = p.conns.try_lock() {
+                    cg.retain(|c| !c.dead.load(Ordering::Relaxed));
+                    !cg.is_empty()
+                } else {
+                    true
+                }
+            });
+        }
+        g.entry(key)
+            .or_insert_with(H2XmuxPool::new)
+            .clone()
+    }
+
     async fn acquire<F, Fut>(
         &self,
         addr: SocketAddr,
@@ -2920,7 +2964,7 @@ where
     };
     let stream_ct = stream_uplink_content_type(local);
     let connect_transport = Arc::new(connect_transport);
-    let up_pool = H2XmuxPool::new();
+    let up_pool = H2XmuxPool::shared(up_addr, local, binding);
 
     if eff_mode == "stream-one" {
         let (mut h2_sender, guard) = up_pool
@@ -2974,7 +3018,7 @@ where
     let dn_pool = if shared_ep {
         up_pool.clone()
     } else {
-        H2XmuxPool::new()
+        H2XmuxPool::shared(dn_addr, &dn_ep, binding)
     };
 
     let (mut dn_sender, dn_guard) = dn_pool

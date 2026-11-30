@@ -8,6 +8,24 @@ Release。
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
+### Performance & Cross-Ocean Tunnel Optimization
+
+- **Hysteria2 服务端直开反向双向流，消除 `mux=false` 新连接额外 2 RTT**（`tunnel/hysteria2.rs` / `tunnel/mod.rs`）：
+  - 经 1-RTT `/auth` 恒定时间鉴权通过后的会话协商 `hysteria-rev: 1`（未授权主动探测者不可见），服务端接入访客连接并窥探首包（如 TLS `ClientHello`）后直接开启原生 QUIC 双向流（`0x403`），将目标地址、随机长度 Padding（`32..256B`）与首包载荷合并于同一 QUIC 首包发出，彻底消除原 `FRAME_DIAL_APP` → 客户端回拨 `0x401` → 阻塞等待响应 → `APP_STREAM_PREFACE` 的 4 次串行跨洋小包往返（`2 RTT`），并向下兼容旧版节点自动回退。
+- **TCP / XHTTP 全协议栈零额外 RTT 建连与按需热窗口待命流池**（`tunnel/mod.rs` / `tunnel/mux_proto.rs` / `tunnel/vision.rs` / `tunnel/xhttp.rs`）：
+  - TCP `mux=false` 新增按需热窗口反向待命流池（`APP_STANDBY_PREFACE`）：有真实业务访问时维持 `5` 分钟热池并附加随机建连间隔（`30..140ms`）与存活抖动（`135..195s`），无流量空闲期静默零重连；激活时将目标头与首包拆分为同次 `flush()` 内的两次独立写入，在实现 `0` 额外 RTT 首包转发的同时完整保留 `xtls-rprx-vision` 对内层 TLS `ClientHello`（`0x16 0x03`）的识别、`900–1400B` 长填充与 `VISION_CMD_DIRECT` 零拷贝裸流拼接。
+  - `smux`（`sing-mux`）与 `h2mux` 子流升级为异步延迟状态校验（`DeferredSingMuxStream` / `wrap_h2mux_client_stream`），子流开启即合并发送首帧载荷，消除等待对端 `0x00` 或 HTTP/2 `200 OK` 响应头的 `1 RTT` 阻塞；非 `vless-encryption` 数据子通道启用延迟剥离 VLESS `[0x00, 0x00]` 响应头，同时完整保留 `vless-encryption` 0-RTT 票据失效自动恢复。
+  - 修复 `XHTTP` 客户端 `H2XmuxPool` 每次拨号创建局部新池导致无法跨子通道复用的缺陷，改为按远端地址、传输安全与绑定指纹共享 `H2XmuxPool::shared`。
+- **抗高丢包低延迟 QUIC BBR 拥塞控制与连接池热会话优先调度**（`tunnel/quic_cc.rs` / `tunnel/hysteria2.rs` / `tunnel/mod.rs`）：
+  - 新增专为跨境高延迟链路设计的 `TunnelBbr` 拥塞控制器：补齐 `quinn-proto` 默认 BBR 未实现的静默期（Quiescence）跟踪并在轻载时自然刷新 `min_rtt`，彻底消除会话闲置超过 `10s` 后突发请求进入 `ProbeRtt`（压低至 `4*MTU` 并停顿 `200ms + 1 RTT`）引发的冷启动尖刺；提升初始窗口至 `64*MTU`、最小窗口 `32*MTU`，移除随机丢包下的保守锁窗并允许 `Startup` 与 `1.35×` `ProbeBw` 增益在 `20%` 随机丢包下持续爬坡。
+  - 重构多连接池（如 `pool=12`）会话选路（`pick_session` / `pick_hy2_session` / `acquire_mux_opener`）：由无差别轮询冷连接改为优先打包复用 `8s` 热窗口内有真实流量的热会话，单会话并发达到软上限后再平滑扩展至下一连接。
+
+### UI Fixes
+
+- **修复开关按钮（`<Switch>`）内部白色滑块上下不居中**（`Controls.tsx` / `app.css` / `spec-compliance.mjs`）：移除内联 `border: 0` 对外框盒模型的覆盖，改用内阴影描边（`inset 0 0 0 1px`）配合 `inset-block: 0; margin-block: auto` 垂直居中定位，确保滑块上下左右四边留白严格对称（均为 `3px`）。
+
 ## [0.7.0] - 2026-11-30
 
 ### Features

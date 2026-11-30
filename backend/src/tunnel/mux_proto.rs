@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -21,6 +21,7 @@ pub const PORT_APPLICATION: u16 = 1;
 pub const PORT_SING_MUX: u16 = 2;
 
 pub const APP_STREAM_PREFACE: &[u8; 22] = b"veilink-application/3\0";
+pub const APP_STANDBY_PREFACE: &[u8; 26] = b"veilink-app-standby/1\0\0\0\0\0";
 pub const SING_MUX_PREFACE: &[u8; 19] = b"veilink-sing-mux/1\0";
 
 // ============================================================================
@@ -283,13 +284,12 @@ impl SingMuxProto {
     }
 }
 
-pub async fn write_sing_mux_stream_request<W: AsyncWrite + Unpin>(
-    w: &mut W,
+pub fn encode_sing_mux_stream_request_into(
+    buf: &mut Vec<u8>,
     host: &str,
     port: u16,
     is_udp: bool,
 ) -> Result<(), String> {
-    let mut buf = Vec::with_capacity(8 + host.len());
     let flags: u16 = if is_udp { 0x0001 } else { 0x0000 };
     buf.extend_from_slice(&flags.to_be_bytes());
     if let Some(ip) = crate::config::parse_ip_host(host) {
@@ -312,6 +312,18 @@ pub async fn write_sing_mux_stream_request<W: AsyncWrite + Unpin>(
         buf.extend_from_slice(host.as_bytes());
     }
     buf.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub async fn write_sing_mux_stream_request<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    host: &str,
+    port: u16,
+    is_udp: bool,
+) -> Result<(), String> {
+    let mut buf = Vec::with_capacity(8 + host.len());
+    encode_sing_mux_stream_request_into(&mut buf, host, port, is_udp)?;
     w.write_all(&buf).await.map_err(|e| e.to_string())?;
     w.flush().await.map_err(|e| e.to_string())
 }
@@ -986,6 +998,213 @@ fn wrap_h2mux_stream(mut recv: h2::RecvStream, mut send: h2::SendStream<Bytes>) 
     Box::new(TaskedDuplex::new(local_s, vec![w_task, r_task]))
 }
 
+/// 0-RTT H2Mux client stream: begins streaming DATA frames immediately on `send` without
+/// blocking for the peer's HTTP/2 `200 OK` response headers (which `r_task` awaits lazily).
+fn wrap_h2mux_client_stream(
+    resp_fut: h2::client::ResponseFuture,
+    mut send: h2::SendStream<Bytes>,
+) -> BoxStream {
+    let (local_s, peer_s) = tokio::io::duplex(256 * 1024);
+    let (mut pr, mut pw) = tokio::io::split(peer_s);
+    let (wf_tx, mut wf_rx) = tokio::sync::watch::channel(false);
+
+    let w_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        let mut clean = false;
+        loop {
+            match pr.read(&mut buf).await {
+                Ok(0) => {
+                    clean = true;
+                    let _ = send.send_data(Bytes::new(), true);
+                    break;
+                }
+                Ok(n) => {
+                    if h2mux_send_data(&mut send, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !clean {
+            let _ = wf_tx.send(true);
+            send.send_reset(h2::Reason::CANCEL);
+        }
+    });
+
+    let w_abort = w_task.abort_handle();
+    let mut wf_rx_hdr = wf_rx.clone();
+    let r_task = tokio::spawn(async move {
+        let resp = match tokio::select! {
+            _ = async {
+                loop {
+                    if wf_rx_hdr.changed().await.is_err() {
+                        // Writer finished cleanly (half-close EOF) and dropped wf_tx:
+                        // keep waiting for peer's HTTP/2 200 response headers!
+                        std::future::pending::<()>().await;
+                    }
+                    if *wf_rx_hdr.borrow() {
+                        break;
+                    }
+                }
+            } => None,
+            r = tokio::time::timeout(Duration::from_secs(8), resp_fut) => {
+                match r {
+                    Ok(Ok(resp)) if resp.status().as_u16() == 200 => Some(resp),
+                    _ => None,
+                }
+            }
+        } {
+            Some(r) => r,
+            None => {
+                w_abort.abort();
+                return;
+            }
+        };
+        let mut recv = resp.into_body();
+        let mut read_errored = false;
+        loop {
+            tokio::select! {
+                _ = wf_rx.changed() => {
+                    if *wf_rx.borrow() {
+                        read_errored = true;
+                        break;
+                    }
+                }
+                res = recv.data() => {
+                    match res {
+                        Some(Ok(chunk)) => {
+                            let _ = recv.flow_control().release_capacity(chunk.len());
+                            if !chunk.is_empty() && pw.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => {
+                            read_errored = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if read_errored {
+            w_abort.abort();
+        }
+        let _ = pw.shutdown().await;
+    });
+
+    Box::new(TaskedDuplex::new(local_s, vec![w_task, r_task]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingMuxRespState {
+    PendingStatus,
+    Established,
+}
+
+/// 0-RTT sing-mux stream wrapper: lets the gateway immediately write visitor bytes right
+/// behind `sing_mux_stream_request` in Flight 1, while stripping the 1-byte `0x00` status
+/// (or surfacing `[0x01][u16 len][err]`) lazily on the first `poll_read`.
+struct DeferredSingMuxStream {
+    inner: BoxStream,
+    state: SingMuxRespState,
+    hdr_buf: Vec<u8>,
+    active_streams: Arc<AtomicUsize>,
+}
+
+impl Drop for DeferredSingMuxStream {
+    fn drop(&mut self) {
+        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl AsyncRead for DeferredSingMuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.state == SingMuxRespState::Established {
+            if !this.hdr_buf.is_empty() {
+                let n = this.hdr_buf.len().min(buf.remaining());
+                buf.put_slice(&this.hdr_buf[..n]);
+                this.hdr_buf.drain(..n);
+                return Poll::Ready(Ok(()));
+            }
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
+
+        loop {
+            if !this.hdr_buf.is_empty() {
+                if this.hdr_buf[0] == 0x00 {
+                    this.hdr_buf.drain(..1);
+                    this.state = SingMuxRespState::Established;
+                    if !this.hdr_buf.is_empty() && buf.remaining() > 0 {
+                        let n = this.hdr_buf.len().min(buf.remaining());
+                        buf.put_slice(&this.hdr_buf[..n]);
+                        this.hdr_buf.drain(..n);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+                if this.hdr_buf.len() >= 3 {
+                    let msg_len = u16::from_be_bytes([this.hdr_buf[1], this.hdr_buf[2]]) as usize;
+                    if msg_len > 4096 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "sing-mux error message too long",
+                        )));
+                    }
+                    if this.hdr_buf.len() >= 3 + msg_len {
+                        let msg = String::from_utf8_lossy(&this.hdr_buf[3..3 + msg_len]).to_string();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!("sing-mux rejected stream: {}", msg),
+                        )));
+                    }
+                }
+            }
+
+            let mut tmp = [0u8; 4096];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "sing-mux closed before stream response",
+                        )));
+                    }
+                    this.hdr_buf.extend_from_slice(filled);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for DeferredSingMuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 // ============================================================================
 // Unified SingMuxOpener (Gateway) & Responder (Client)
 // ============================================================================
@@ -1010,6 +1229,8 @@ enum SingMuxOpenerInner {
 
 pub struct SingMuxOpener {
     pub proto: SingMuxProto,
+    pub active_streams: Arc<AtomicUsize>,
+    pub last_data_ms: AtomicU64,
     inner: SingMuxOpenerInner,
 }
 
@@ -1100,7 +1321,12 @@ impl SingMuxOpener {
                 }
             }
         };
-        Ok(Arc::new(Self { proto, inner }))
+        Ok(Arc::new(Self {
+            proto,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            last_data_ms: AtomicU64::new(0),
+            inner,
+        }))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1168,14 +1394,7 @@ impl SingMuxOpener {
                     let mut g = sender.lock().await;
                     *g = ready_mut;
                 }
-                let resp = tokio::time::timeout(Duration::from_secs(8), resp_fut)
-                    .await
-                    .map_err(|_| "h2mux response timeout".to_string())?
-                    .map_err(|e| format!("h2mux response: {}", e))?;
-                if resp.status().as_u16() != 200 {
-                    return Err(format!("h2mux unexpected status {}", resp.status()));
-                }
-                Ok(wrap_h2mux_stream(resp.into_body(), send_body))
+                Ok(wrap_h2mux_client_stream(resp_fut, send_body))
             }
         }
     }
@@ -1185,15 +1404,35 @@ impl SingMuxOpener {
         target_host: &str,
         target_port: u16,
     ) -> Result<BoxStream, String> {
+        self.open_tcp_substream_with_initial(target_host, target_port, &[])
+            .await
+    }
+
+    pub async fn open_tcp_substream_with_initial(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        initial_payload: &[u8],
+    ) -> Result<BoxStream, String> {
         let mut sub = self.open_raw_substream().await?;
-        write_sing_mux_stream_request(&mut sub, target_host, target_port, false).await?;
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            read_sing_mux_stream_response(&mut sub),
-        )
-        .await
-        .map_err(|_| "sing-mux stream response timeout".to_string())??;
-        Ok(sub)
+        let mut first_flight = Vec::with_capacity(12 + target_host.len() + initial_payload.len());
+        encode_sing_mux_stream_request_into(&mut first_flight, target_host, target_port, false)?;
+        if !initial_payload.is_empty() {
+            first_flight.extend_from_slice(initial_payload);
+        }
+        sub.write_all(&first_flight)
+            .await
+            .map_err(|e| e.to_string())?;
+        sub.flush().await.map_err(|e| e.to_string())?;
+        self.last_data_ms
+            .store(super::mono_now_ms(), Ordering::Relaxed);
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(DeferredSingMuxStream {
+            inner: sub,
+            state: SingMuxRespState::PendingStatus,
+            hdr_buf: Vec::new(),
+            active_streams: self.active_streams.clone(),
+        }))
     }
 }
 

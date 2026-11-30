@@ -15,7 +15,7 @@ Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-late
 | `hyper`、`hyper-util`、`h2` | HTTP/1.1 与 HTTP/2 协议栈及 `h2mux` | MIT |
 | `rustls`、`tokio-rustls`、`hyper-rustls`、`rustls-pemfile`、`rustls-pki-types` | TLS 1.2/1.3 协议栈与 PEM 解析 | Apache-2.0 OR ISC OR MIT |
 | `webpki-roots` | Mozilla 根证书集 | MPL-2.0 |
-| `quinn` | QUIC 传输层实现（用于 Hysteria2 与 HTTP/3） | MIT OR Apache-2.0 |
+| `quinn`、`quinn-proto` | QUIC 传输层与状态机实现（用于 Hysteria2 与 HTTP/3） | MIT OR Apache-2.0 |
 | `rusqlite`（含 `bundled` SQLite） | SQLite 数据库存储驱动 | MIT（SQLite 核心为 Public Domain） |
 | `x25519-dalek`、`ed25519-dalek` | X25519 密钥交换与 Ed25519 签名 | BSD-3-Clause |
 | `ml-kem`、`fips204` | ML-KEM-768 与 ML-DSA-65 后量子密码算法 | Apache-2.0 OR MIT |

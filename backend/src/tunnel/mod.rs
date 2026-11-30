@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Cursor};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -21,6 +21,7 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 pub mod hysteria2;
 pub mod mux_proto;
+pub mod quic_cc;
 pub mod reality;
 pub mod reality_hello;
 pub mod vision;
@@ -92,8 +93,14 @@ const FLOW_VISION: &str = "xtls-rprx-vision";
 const VLESS_SCHEME: &str = "mlkem768x25519plus";
 const VLESS_PLAIN: &str = "none";
 const XHTTP_MAX_DATA_CHUNKS: usize = 32;
+const WARM_DATA_WINDOW_MS: u64 = 8_000;
+const HY2_SOFT_STREAMS_PER_CONN: usize = 8;
+const MUX_SOFT_STREAMS_PER_CONN: usize = 8;
+const STANDBY_POOL_TARGET: usize = 3;
+const STANDBY_SERVER_MAX_AGE_MS: u64 = 120_000;
+const STANDBY_HOT_WINDOW_MS: u64 = 300_000;
 
-fn mono_now_ms() -> u64 {
+pub(crate) fn mono_now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     60_000
         + EPOCH
@@ -2724,6 +2731,7 @@ struct SessionHandle {
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<(u8, Vec<u8>)>>>>,
     next_id: Arc<AtomicU32>,
     last_rx_ms: Arc<AtomicU64>,
+    last_data_ms: Arc<AtomicU64>,
     unanswered_pings: Arc<AtomicU32>,
     ping_sent_ms: Arc<AtomicU64>,
     active_streams: Arc<AtomicUsize>,
@@ -2746,6 +2754,7 @@ impl SessionHandle {
                 streams,
                 next_id: Arc::new(AtomicU32::new(1)),
                 last_rx_ms: Arc::new(AtomicU64::new(mono_now_ms())),
+                last_data_ms: Arc::new(AtomicU64::new(0)),
                 unanswered_pings: Arc::new(AtomicU32::new(0)),
                 ping_sent_ms: Arc::new(AtomicU64::new(0)),
                 active_streams: Arc::new(AtomicUsize::new(0)),
@@ -2754,6 +2763,11 @@ impl SessionHandle {
             },
             kill_rx,
         )
+    }
+
+    #[inline]
+    fn touch_data(&self) {
+        self.last_data_ms.store(mono_now_ms(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -2835,6 +2849,7 @@ impl SessionHandle {
         let (tx, rx) = mpsc::channel(STREAM_CHAN_CAP);
         map.insert(id, tx);
         self.active_streams.store(map.len(), Ordering::Relaxed);
+        self.touch_data();
         Some((id, rx))
     }
 
@@ -2847,9 +2862,12 @@ impl SessionHandle {
 
 type SessionMap = Arc<Mutex<HashMap<String, Vec<SessionHandle>>>>;
 
-/// Selects the healthiest, least-loaded session for a binding.
+/// Selects the healthiest, warmest, least-loaded session for a binding.
+/// Avoids blind round-robin across idle pool connections (`pool=12`), which previously kept
+/// every socket data-idle >10s and triggered QUIC BBR `ProbeRtt` / TCP `slow_start_after_idle`
+/// stalls on every sparse request, while still spilling immediately to idle sessions whenever
+/// concurrent streams arrive (`score > 0`).
 fn pick_session(sessions: &SessionMap, binding_id: &str) -> Option<SessionHandle> {
-    static RR: AtomicUsize = AtomicUsize::new(0);
     let now_ms = mono_now_ms();
     let guard = sessions.lock().unwrap();
     let list = guard.get(binding_id)?;
@@ -2867,12 +2885,9 @@ fn pick_session(sessions: &SessionMap, binding_id: &str) -> Option<SessionHandle
     let has_any_fresh = alive.iter().any(|h| {
         now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS
     });
-    let start = RR.fetch_add(1, Ordering::Relaxed);
-    let n = alive.len();
     let mut best: Option<&SessionHandle> = None;
-    let mut best_score = usize::MAX;
-    for offset in 0..n {
-        let h = alive[(start + offset) % n];
+    let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX);
+    for (idx, &h) in alive.iter().enumerate() {
         let is_fresh =
             now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS;
         let suspect = h.is_suspect(now_ms);
@@ -2888,15 +2903,57 @@ fn pick_session(sessions: &SessionMap, binding_id: &str) -> Option<SessionHandle
             0
         };
         let score = h.load_score().saturating_add(ping_penalty);
-        if score < best_score {
-            best_score = score;
+        let last_data = h.last_data_ms.load(Ordering::Relaxed);
+        let is_warm =
+            last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+        let key = (score, !is_warm, u64::MAX.saturating_sub(last_data), idx);
+        if key < best_key {
+            best_key = key;
             best = Some(h);
-            if score == 0 {
-                break;
-            }
         }
     }
     best.or_else(|| alive.first().copied()).cloned()
+}
+
+/// Selects the warmest healthy Hysteria2 QUIC server session for a binding.
+/// Because QUIC bidirectional streams do not suffer cross-stream head-of-line blocking,
+/// streams pack onto the warmest active QUIC connection up to `HY2_SOFT_STREAMS_PER_CONN`
+/// so new requests inherit its warm BBR bandwidth estimate instead of waking cold pool
+/// connections, then spill cleanly across additional pool sessions under heavy concurrency.
+fn pick_hy2_session(
+    hy2_sessions: &Arc<Mutex<HashMap<String, Vec<Arc<hysteria2::Hy2ServerSession>>>>>,
+    binding_id: &str,
+    require_rev_bi: bool,
+) -> Option<Arc<hysteria2::Hy2ServerSession>> {
+    let now_ms = mono_now_ms();
+    let mut guard = hy2_sessions.lock().unwrap();
+    let list = guard.get_mut(binding_id)?;
+    list.retain(|x| x.conn.close_reason().is_none());
+    if list.is_empty() {
+        return None;
+    }
+    let any_rev_bi = list.iter().any(|x| x.rev_bi_supported);
+    if require_rev_bi && !any_rev_bi {
+        return None;
+    }
+    let mut best: Option<&Arc<hysteria2::Hy2ServerSession>> = None;
+    let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX, usize::MAX);
+    for (idx, sess) in list.iter().enumerate() {
+        if any_rev_bi && !sess.rev_bi_supported {
+            continue;
+        }
+        let active = sess.active_streams.load(Ordering::Relaxed);
+        let tier = active / HY2_SOFT_STREAMS_PER_CONN;
+        let last_data = sess.last_data_ms.load(Ordering::Relaxed);
+        let is_warm =
+            last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+        let key = (tier, !is_warm, u64::MAX.saturating_sub(last_data), active, idx);
+        if key < best_key {
+            best_key = key;
+            best = Some(sess);
+        }
+    }
+    best.cloned()
 }
 
 /// Unregister a finished session and drop its stream senders so that every
@@ -3207,7 +3264,7 @@ impl ServerRuntime {
             transports: HashMap::new(),
             mappings: HashMap::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            pending_apps: Arc::new(Mutex::new(HashMap::new())),
+            pending_apps: PendingAppHub::new(),
             mux_pool: Arc::new(Mutex::new(HashMap::new())),
             mux_notify: Arc::new(tokio::sync::Notify::new()),
             hy2_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -3256,10 +3313,7 @@ impl ServerRuntime {
             .lock()
             .unwrap()
             .retain(|(bid, _), _| keep_ids.contains(bid));
-        self.pending_apps
-            .lock()
-            .unwrap()
-            .retain(|(bid, _), _| keep_ids.contains(bid));
+        self.pending_apps.retain_bindings(keep_ids);
         let mut unlinked_any = false;
         {
             let mut lg = linked.lock().unwrap();
@@ -3375,6 +3429,34 @@ impl ClientSharedTable {
                 && mapping_net(&m.network) == "tcp"
                 && m.effective_mux_type().unwrap_or_default() == proto_str
         })
+    }
+
+    fn has_non_mux_tcp(&self, binding_id: &str) -> bool {
+        self.mappings.read().iter().any(|m| {
+            m.enabled
+                && m.binding_id == binding_id
+                && mapping_net(&m.network) == "tcp"
+                && m.effective_mux_type().unwrap_or_default().is_empty()
+        })
+    }
+
+    fn enabled_mux_protos(&self, binding_id: &str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for m in self.mappings.read().iter() {
+            if m.enabled && m.binding_id == binding_id && mapping_net(&m.network) == "tcp" {
+                if let Some(p) = m
+                    .effective_mux_type()
+                    .ok()
+                    .and_then(|s| mux_proto::SingMuxProto::from_mux_type(&s))
+                {
+                    let name = p.as_str();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn find_mux_substream(
@@ -3962,7 +4044,87 @@ async fn connect_outer_stream(
         .into_box_stream())
 }
 
-type PendingAppMap = Arc<Mutex<HashMap<(String, u32), tokio::sync::oneshot::Sender<BoxStream>>>>;
+struct PendingAppHub {
+    pending: Mutex<HashMap<(String, u32), tokio::sync::oneshot::Sender<BoxStream>>>,
+    standby: Mutex<HashMap<String, VecDeque<(BoxStream, u64)>>>,
+}
+
+impl PendingAppHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(HashMap::new()),
+            standby: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn insert_pending(&self, binding_id: String, req_id: u32, tx: tokio::sync::oneshot::Sender<BoxStream>) {
+        self.pending.lock().unwrap().insert((binding_id, req_id), tx);
+    }
+
+    fn remove_pending(
+        &self,
+        binding_id: &str,
+        req_id: u32,
+    ) -> Option<tokio::sync::oneshot::Sender<BoxStream>> {
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(&(binding_id.to_string(), req_id))
+    }
+
+    fn push_standby(&self, binding_id: &str, stream: BoxStream) {
+        let now = mono_now_ms();
+        let mut g = self.standby.lock().unwrap();
+        let q = g.entry(binding_id.to_string()).or_default();
+        while let Some(&(_, created)) = q.front() {
+            if now.saturating_sub(created) > STANDBY_SERVER_MAX_AGE_MS || q.len() >= 8 {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.push_back((stream, now));
+    }
+
+    fn pop_fresh_standby(&self, binding_id: &str, max_age_ms: u64) -> Option<BoxStream> {
+        let now = mono_now_ms();
+        let mut g = self.standby.lock().unwrap();
+        let q = g.get_mut(binding_id)?;
+        while let Some((s, created)) = q.pop_front() {
+            if now.saturating_sub(created) <= max_age_ms {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn prune_expired_standby(&self, binding_id: &str, max_age_ms: u64) {
+        let now = mono_now_ms();
+        let mut g = self.standby.lock().unwrap();
+        if let Some(q) = g.get_mut(binding_id) {
+            while let Some(&(_, created)) = q.front() {
+                if now.saturating_sub(created) > max_age_ms {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn retain_bindings(&self, keep_ids: &HashSet<String>) {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|(bid, _), _| keep_ids.contains(bid));
+        self.standby
+            .lock()
+            .unwrap()
+            .retain(|bid, _| keep_ids.contains(bid));
+    }
+}
+
+type PendingAppMap = Arc<PendingAppHub>;
 type MuxPoolMap = Arc<Mutex<HashMap<(String, String), Vec<Arc<mux_proto::SingMuxOpener>>>>>;
 
 async fn accept_reverse_subchannel(
@@ -3982,15 +4144,24 @@ async fn accept_reverse_subchannel(
             {
                 return;
             }
+            if &hdr == mux_proto::APP_STANDBY_PREFACE {
+                if tokio::time::timeout(Duration::from_secs(5), async {
+                    stream.write_all(&[0x01]).await?;
+                    stream.flush().await
+                })
+                .await
+                .map_or(true, |r| r.is_err())
+                {
+                    return;
+                }
+                pending_apps.push_standby(&binding.id, stream);
+                return;
+            }
             if &hdr[..22] != mux_proto::APP_STREAM_PREFACE {
                 return;
             }
             let req_id = u32::from_be_bytes([hdr[22], hdr[23], hdr[24], hdr[25]]);
-            let tx_opt = pending_apps
-                .lock()
-                .unwrap()
-                .remove(&(binding.id.clone(), req_id));
-            if let Some(tx) = tx_opt {
+            if let Some(tx) = pending_apps.remove_pending(&binding.id, req_id) {
                 let _ = tx.send(stream);
             }
         }
@@ -4301,12 +4472,17 @@ async fn serve_established_session(
         write_done_tx,
     );
     let handle_ping = handle.clone();
+    let pa_ping = pending_apps.clone();
+    let bid_ping = binding.id.clone();
     let ping_task = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await;
         loop {
             ping_interval.tick().await;
+            if let Some(ref pa) = pa_ping {
+                pa.prune_expired_standby(&bid_ping, STANDBY_SERVER_MAX_AGE_MS);
+            }
             handle_ping.note_ping_sent();
             if handle_ping
                 .sender
@@ -4334,7 +4510,7 @@ async fn serve_established_session(
                     FRAME_DATA | FRAME_HALF | FRAME_RESET => {
                         if kind == FRAME_RESET {
                             if let Some(ref pa) = pending_apps {
-                                pa.lock().unwrap().remove(&(binding.id.clone(), id));
+                                pa.remove_pending(&binding.id, id);
                             }
                         }
                         demux_stream_frame(
@@ -4495,6 +4671,7 @@ fn start_server_transport(
                                             list.retain(|x| x.conn.close_reason().is_none());
                                             list.push(hy2_sess.clone());
                                         }
+                                        notify_c.notify_waiters();
                                         let dgram_conn = hy2_sess.conn.clone();
                                         let mut dgram_stop = conn_stop.clone();
                                         let dgram_task = tokio::spawn(async move {
@@ -4929,14 +5106,12 @@ fn start_server_mapping(
                                     last_target = Some(cur_target);
                                 }
                                 if is_hy2_server {
-                                    let hy2_sess_opt = {
-                                        let mut g = hy2_sessions_u.lock().unwrap();
-                                        g.get_mut(&m_cur.binding_id).and_then(|list| {
-                                            list.retain(|x| x.conn.close_reason().is_none());
-                                            list.first().cloned()
-                                        })
-                                    };
+                                    let hy2_sess_opt =
+                                        pick_hy2_session(&hy2_sessions_u, &m_cur.binding_id, false);
                                     if let Some(hy2_sess) = hy2_sess_opt {
+                                        hy2_sess
+                                            .last_data_ms
+                                            .store(mono_now_ms(), Ordering::Relaxed);
                                         let now_inst = std::time::Instant::now();
                                         if peer_hy2_sids.len() >= 1024 && !peer_hy2_sids.contains_key(&peer_addr) {
                                             let mut expired_sids = Vec::new();
@@ -5139,6 +5314,7 @@ fn start_server_mapping(
             let _ = std_ln.set_nonblocking(true);
             if let Ok(tokio_ln) = TcpListener::from_std(std_ln) {
                 let sessions_clone = server.sessions.clone();
+                let hy2_sessions_tcp = server.hy2_sessions.clone();
                 let pending_apps_c = server.pending_apps.clone();
                 let mux_pool_c = server.mux_pool.clone();
                 let mux_notify_c = server.mux_notify.clone();
@@ -5159,6 +5335,7 @@ fn start_server_mapping(
                                 let m_clone = route_ref.read().clone();
                                 let mux_t = m_clone.effective_mux_type().unwrap_or_default();
                                 let sessions_req = sessions_clone.clone();
+                                let hy2_req = hy2_sessions_tcp.clone();
                                 let pa_req = pending_apps_c.clone();
                                 let mp_req = mux_pool_c.clone();
                                 let mn_req = mux_notify_c.clone();
@@ -5169,6 +5346,83 @@ fn start_server_mapping(
                                 let up_lim = up_lim_ref.clone();
                                 let dn_lim = dn_lim_ref.clone();
                                 tokio::spawn(async move {
+                                    let peek_cap = up_lim.read().read_size(16384);
+                                    let init_bytes =
+                                        match peek_initial_visitor_bytes(&pub_stream, peek_cap).await {
+                                            Ok(Some(v)) => v,
+                                            Ok(None) | Err(_) => return,
+                                        };
+
+                                    // Fast Path 1: Hysteria2 0-RTT server-initiated QUIC bidi stream
+                                    // Coalesces [HY2_FRAME_REV_TCP_REQUEST + visitor ClientHello] into
+                                    // Flight 1 — eliminates all 2.0 extra cross-ocean RTTs!
+                                    if is_hy2_server && mux_t.is_empty() {
+                                        if pick_hy2_session(&hy2_req, &m_clone.binding_id, false)
+                                            .is_none()
+                                        {
+                                            let deadline =
+                                                tokio::time::Instant::now() + Duration::from_millis(1500);
+                                            while tokio::time::Instant::now() < deadline {
+                                                let notified = notify_req.notified();
+                                                tokio::select! {
+                                                    _ = stop_req.changed() => return,
+                                                    _ = notified => {}
+                                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                                }
+                                                if pick_hy2_session(&hy2_req, &m_clone.binding_id, false)
+                                                    .is_some()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let mut hy2_opened: Option<BoxStream> = None;
+                                        for _ in 0..2 {
+                                            let Some(hy2_sess) =
+                                                pick_hy2_session(&hy2_req, &m_clone.binding_id, true)
+                                            else {
+                                                break;
+                                            };
+                                            if !init_bytes.is_empty() {
+                                                let cur_lim = up_lim.read().clone();
+                                                cur_lim.wait(init_bytes.len()).await;
+                                            }
+                                            match hy2_sess
+                                                .open_reverse_tcp_stream(
+                                                    &m_clone.target_host,
+                                                    m_clone.target_port as u16,
+                                                    &init_bytes,
+                                                )
+                                                .await
+                                            {
+                                                Ok(s) => {
+                                                    if !init_bytes.is_empty() {
+                                                        traffic_conn.add(
+                                                            &m_clone.id,
+                                                            init_bytes.len(),
+                                                            0,
+                                                        );
+                                                    }
+                                                    hy2_opened = Some(s);
+                                                    break;
+                                                }
+                                                Err(_) => continue,
+                                            }
+                                        }
+                                        if let Some(remote_stream) = hy2_opened {
+                                            relay_raw_streams_gateway(
+                                                pub_stream,
+                                                remote_stream,
+                                                up_lim,
+                                                dn_lim,
+                                                traffic_conn,
+                                                &m_clone.id,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
+
                                     let mut sess_opt = pick_session(&sessions_req, &m_clone.binding_id);
                                     if sess_opt.is_none() {
                                         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
@@ -5189,46 +5443,123 @@ fn start_server_mapping(
                                     sess.maybe_probe_on_open();
 
                                     let remote_stream: BoxStream = if mux_t.is_empty() {
-                                        let mut req_id = seq_req.fetch_add(1, Ordering::Relaxed);
-                                        if req_id == 0 {
-                                            req_id = seq_req.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        let (tx, rx_app) = tokio::sync::oneshot::channel();
-                                        pa_req
-                                            .lock()
-                                            .unwrap()
-                                            .insert((m_clone.binding_id.clone(), req_id), tx);
-                                        let mut dial_payload = Vec::with_capacity(2 + m_clone.target_host.len());
-                                        dial_payload.extend_from_slice(&(m_clone.target_port as u16).to_be_bytes());
-                                        dial_payload.extend_from_slice(m_clone.target_host.as_bytes());
-                                        if sess
-                                            .sender
-                                            .send_ctrl(FRAME_DIAL_APP, req_id, dial_payload)
-                                            .await
-                                            .is_err()
-                                        {
-                                            pa_req
-                                                .lock()
-                                                .unwrap()
-                                                .remove(&(m_clone.binding_id.clone(), req_id));
-                                            return;
-                                        }
-                                        match tokio::select! {
-                                            _ = stop_req.changed() => Err(()),
-                                            res = tokio::time::timeout(Duration::from_secs(8), rx_app) => {
-                                                res.map_err(|_| ()).and_then(|r| r.map_err(|_| ()))
+                                        // Fast Path 2: Claim a pre-warmed standby reverse stream (0-RTT!)
+                                        let mut standby_claimed: Option<BoxStream> = None;
+                                        if !is_hy2_server && m_clone.target_host.len() <= 253 {
+                                            while let Some(mut sb) = pa_req.pop_fresh_standby(
+                                                &m_clone.binding_id,
+                                                STANDBY_SERVER_MAX_AGE_MS,
+                                            ) {
+                                                if !init_bytes.is_empty() {
+                                                    let cur_lim = up_lim.read().clone();
+                                                    cur_lim.wait(init_bytes.len()).await;
+                                                }
+                                                let mut act_meta =
+                                                    Vec::with_capacity(4 + m_clone.target_host.len());
+                                                act_meta.push(0x02);
+                                                act_meta.extend_from_slice(
+                                                    &(m_clone.target_port as u16).to_be_bytes(),
+                                                );
+                                                act_meta.push(m_clone.target_host.len() as u8);
+                                                act_meta.extend_from_slice(
+                                                    m_clone.target_host.as_bytes(),
+                                                );
+                                                // Write `act_meta` and `init_bytes` as two distinct
+                                                // `poll_write` calls before `flush()` so `VisionStream`
+                                                // sees `init_bytes[0..2] == [0x16, 0x03]` (inner TLS
+                                                // ClientHello) at offset 0 of its frame, preserving
+                                                // 900-1400B Vision inner-TLS padding & VISION_CMD_DIRECT
+                                                // splice while still flushing both in one 0-RTT flight!
+                                                if tokio::time::timeout(Duration::from_secs(5), async {
+                                                    sb.write_all(&act_meta).await?;
+                                                    if !init_bytes.is_empty() {
+                                                        sb.write_all(&init_bytes).await?;
+                                                    }
+                                                    sb.flush().await
+                                                })
+                                                .await
+                                                .is_ok_and(|r| r.is_ok())
+                                                {
+                                                    if !init_bytes.is_empty() {
+                                                        traffic_conn.add(
+                                                            &m_clone.id,
+                                                            init_bytes.len(),
+                                                            0,
+                                                        );
+                                                    }
+                                                    standby_claimed = Some(sb);
+                                                    break;
+                                                }
                                             }
-                                        } {
-                                            Ok(s) => s,
-                                            Err(()) => {
-                                                pa_req
-                                                    .lock()
-                                                    .unwrap()
-                                                    .remove(&(m_clone.binding_id.clone(), req_id));
+                                        }
+
+                                        if let Some(sb_stream) = standby_claimed {
+                                            sb_stream
+                                        } else {
+                                            sess.touch_data();
+                                            let mut req_id = seq_req.fetch_add(1, Ordering::Relaxed);
+                                            if req_id == 0 {
+                                                req_id = seq_req.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            let (tx, rx_app) = tokio::sync::oneshot::channel();
+                                            pa_req.insert_pending(
+                                                m_clone.binding_id.clone(),
+                                                req_id,
+                                                tx,
+                                            );
+                                            let mut dial_payload =
+                                                Vec::with_capacity(2 + m_clone.target_host.len());
+                                            dial_payload.extend_from_slice(
+                                                &(m_clone.target_port as u16).to_be_bytes(),
+                                            );
+                                            dial_payload
+                                                .extend_from_slice(m_clone.target_host.as_bytes());
+                                            if sess
+                                                .sender
+                                                .send_ctrl(FRAME_DIAL_APP, req_id, dial_payload)
+                                                .await
+                                                .is_err()
+                                            {
+                                                pa_req.remove_pending(&m_clone.binding_id, req_id);
                                                 return;
                                             }
+                                            let mut s = match tokio::select! {
+                                                _ = stop_req.changed() => Err(()),
+                                                res = tokio::time::timeout(Duration::from_secs(8), rx_app) => {
+                                                    res.map_err(|_| ()).and_then(|r| r.map_err(|_| ()))
+                                                }
+                                            } {
+                                                Ok(s) => s,
+                                                Err(()) => {
+                                                    pa_req.remove_pending(&m_clone.binding_id, req_id);
+                                                    return;
+                                                }
+                                            };
+                                            if !init_bytes.is_empty() {
+                                                let cur_lim = up_lim.read().clone();
+                                                cur_lim.wait(init_bytes.len()).await;
+                                                traffic_conn.add(
+                                                    &m_clone.id,
+                                                    init_bytes.len(),
+                                                    0,
+                                                );
+                                                if tokio::time::timeout(
+                                                    STREAM_SOCKET_WRITE_TIMEOUT,
+                                                    async {
+                                                        s.write_all(&init_bytes).await?;
+                                                        s.flush().await
+                                                    },
+                                                )
+                                                .await
+                                                .map_or(true, |r| r.is_err())
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                            s
                                         }
                                     } else {
+                                        // Fast Path 3: 0-RTT sing-mux substream with coalesced ClientHello
                                         let desired_pool = m_clone.pool.clamp(1, 16) as usize;
                                         let Some(opener) = acquire_mux_opener(
                                             &mp_req,
@@ -5243,13 +5574,18 @@ fn start_server_mapping(
                                         else {
                                             return;
                                         };
-                                        match opener
-                                            .open_tcp_substream(
+                                        if !init_bytes.is_empty() {
+                                            let cur_lim = up_lim.read().clone();
+                                            cur_lim.wait(init_bytes.len()).await;
+                                        }
+                                        let sub_res = opener
+                                            .open_tcp_substream_with_initial(
                                                 &m_clone.target_host,
                                                 m_clone.target_port as u16,
+                                                &init_bytes,
                                             )
-                                            .await
-                                        {
+                                            .await;
+                                        let sub = match sub_res {
                                             Ok(sub) => sub,
                                             Err(_) => {
                                                 {
@@ -5258,7 +5594,9 @@ fn start_server_mapping(
                                                         m_clone.binding_id.clone(),
                                                         mux_t.clone(),
                                                     )) {
-                                                        list.retain(|o| !Arc::ptr_eq(o, &opener) && !o.is_closed());
+                                                        list.retain(|o| {
+                                                            !Arc::ptr_eq(o, &opener) && !o.is_closed()
+                                                        });
                                                     }
                                                 }
                                                 let Some(retry_op) = acquire_mux_opener(
@@ -5275,9 +5613,10 @@ fn start_server_mapping(
                                                     return;
                                                 };
                                                 match retry_op
-                                                    .open_tcp_substream(
+                                                    .open_tcp_substream_with_initial(
                                                         &m_clone.target_host,
                                                         m_clone.target_port as u16,
+                                                        &init_bytes,
                                                     )
                                                     .await
                                                 {
@@ -5285,7 +5624,11 @@ fn start_server_mapping(
                                                     Err(_) => return,
                                                 }
                                             }
+                                        };
+                                        if !init_bytes.is_empty() {
+                                            traffic_conn.add(&m_clone.id, init_bytes.len(), 0);
                                         }
+                                        sub
                                     };
 
                                     relay_raw_streams_gateway(
@@ -5592,8 +5935,10 @@ fn spawn_client_worker(
             let dial_ep = &eps_clone[ep_cursor % eps_clone.len()];
             ep_cursor = ep_cursor.wrapping_add(1);
 
+            let standby_hot_until = Arc::new(AtomicU64::new(0));
+            let standby_wake = Arc::new(tokio::sync::Notify::new());
             let maybe_connected: Result<
-                (BoxStream, ClientSubchannelDialer, Option<tokio::task::AbortHandle>),
+                (BoxStream, ClientSubchannelDialer, Vec<tokio::task::AbortHandle>),
                 String,
             > = if cfg_clone.hysteria2.enabled() {
                 match resolve_socket_addrs(&dial_ep.host, dial_ep.port).await {
@@ -5613,22 +5958,28 @@ fn spawn_client_worker(
                                         .await
                                     {
                                         Ok(ctrl_s) => {
-                                            let udp_abort =
-                                                if hy2_sess.udp_supported {
-                                                    Some(spawn_hy2_client_udp_responder(
-                                                        hy2_sess.clone(),
-                                                        b_clone.clone(),
-                                                        shared.clone(),
-                                                        rx.clone(),
-                                                    ))
-                                                } else {
-                                                    None
-                                                };
+                                            let mut aux_aborts = Vec::with_capacity(2);
+                                            if hy2_sess.udp_supported {
+                                                aux_aborts.push(spawn_hy2_client_udp_responder(
+                                                    hy2_sess.clone(),
+                                                    b_clone.clone(),
+                                                    shared.clone(),
+                                                    rx.clone(),
+                                                ));
+                                            }
+                                            if hy2_sess.rev_bi_supported {
+                                                aux_aborts.push(spawn_hy2_client_rev_acceptor(
+                                                    hy2_sess.clone(),
+                                                    b_clone.clone(),
+                                                    shared.clone(),
+                                                    rx.clone(),
+                                                ));
+                                            }
                                             let dialer = ClientSubchannelDialer::Hy2(
                                                 hy2_sess,
                                                 b_clone.clone(),
                                             );
-                                            ok_res = Some((ctrl_s, dialer, udp_abort));
+                                            ok_res = Some((ctrl_s, dialer, aux_aborts));
                                             break;
                                         }
                                         Err(e) => last_e = e,
@@ -5668,12 +6019,55 @@ fn spawn_client_worker(
                         gw_addr: gw_addr.clone(),
                         vless_enc_cli: enc_cli.clone(),
                     };
-                    (ctrl_s, dialer, None)
+                    let mut aux_aborts = Vec::new();
+                    if worker_idx == 0 {
+                        // Seed initial active window so newly started clients warm standby once,
+                        // then go completely silent when idle instead of periodic reconnect churn.
+                        standby_hot_until.store(
+                            mono_now_ms().saturating_add(STANDBY_SERVER_MAX_AGE_MS),
+                            Ordering::Relaxed,
+                        );
+                        aux_aborts.push(spawn_client_standby_maintainer(
+                            b_clone.clone(),
+                            shared.clone(),
+                            dialer.clone(),
+                            standby_hot_until.clone(),
+                            standby_wake.clone(),
+                            rx.clone(),
+                        ));
+                        let mux_protos = shared.enabled_mux_protos(&b_clone.id);
+                        if !mux_protos.is_empty() {
+                            let b_mux = b_clone.clone();
+                            let sh_mux = shared.clone();
+                            let dl_mux = dialer.clone();
+                            let rx_mux = rx.clone();
+                            aux_aborts.push(
+                                tokio::spawn(async move {
+                                    for (i, mux_p) in mux_protos.into_iter().enumerate() {
+                                        let mut jb = [0u8; 2];
+                                        rand::rng().fill_bytes(&mut jb);
+                                        let jitter_ms =
+                                            25 + (u16::from_le_bytes(jb) as u64 % 85) + (i as u64 * 40);
+                                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                                        handle_client_dial_mux(
+                                            mux_p.as_bytes().to_vec(),
+                                            &b_mux,
+                                            &sh_mux,
+                                            dl_mux.clone(),
+                                            rx_mux.clone(),
+                                        );
+                                    }
+                                })
+                                .abort_handle(),
+                            );
+                        }
+                    }
+                    (ctrl_s, dialer, aux_aborts)
                 })
             };
 
             match maybe_connected {
-                Ok((stream, sub_dialer, hy2_udp_abort)) => {
+                Ok((stream, sub_dialer, aux_aborts)) => {
                     let prev_fails = fail_streak;
                     fail_streak = 0;
                     let (prev_workers, newly_linked) = {
@@ -5751,6 +6145,11 @@ fn spawn_client_worker(
                                     }
                                     FRAME_PONG => {}
                                     FRAME_DIAL_APP => {
+                                        standby_hot_until.store(
+                                            mono_now_ms().saturating_add(STANDBY_HOT_WINDOW_MS),
+                                            Ordering::Relaxed,
+                                        );
+                                        standby_wake.notify_one();
                                         handle_client_dial_app(
                                             id,
                                             payload,
@@ -5795,7 +6194,7 @@ fn spawn_client_worker(
                             }
                         }
                     }
-                    if let Some(ab) = hy2_udp_abort {
+                    for ab in aux_aborts {
                         ab.abort();
                     }
                     ping_task.abort();
@@ -6123,6 +6522,38 @@ impl ClientSubchannelDialer {
     }
 }
 
+async fn peek_initial_visitor_bytes(
+    pub_stream: &TcpStream,
+    max_len: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let cap = max_len.clamp(1, 16384);
+    let mut buf = vec![0u8; cap];
+    match pub_stream.try_read(&mut buf) {
+        Ok(0) => return Ok(None),
+        Ok(n) => {
+            buf.truncate(n);
+            return Ok(Some(buf));
+        }
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    if tokio::time::timeout(Duration::from_millis(2), pub_stream.readable())
+        .await
+        .is_ok_and(|r| r.is_ok())
+    {
+        match pub_stream.try_read(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(Vec::new()))
+}
+
 async fn acquire_mux_opener(
     mux_pool: &MuxPoolMap,
     mux_notify: &Arc<tokio::sync::Notify>,
@@ -6132,26 +6563,43 @@ async fn acquire_mux_opener(
     desired_pool: usize,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Option<Arc<mux_proto::SingMuxOpener>> {
-    static MUX_RR: AtomicUsize = AtomicUsize::new(0);
     let key = (binding_id.to_string(), mux_type.to_string());
     let mut requested = false;
 
     let check_existing = |need_more: &mut bool| -> Option<Arc<mux_proto::SingMuxOpener>> {
+        let now_ms = mono_now_ms();
         let mut g = mux_pool.lock().unwrap();
         let list = g.entry(key.clone()).or_default();
         list.retain(|o| !o.is_closed());
         *need_more = list.len() < desired_pool;
         if list.is_empty() {
-            None
-        } else {
-            let idx = MUX_RR.fetch_add(1, Ordering::Relaxed) % list.len();
-            Some(list[idx].clone())
+            return None;
         }
+        let mut best: Option<&Arc<mux_proto::SingMuxOpener>> = None;
+        let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX, usize::MAX);
+        for (idx, opener) in list.iter().enumerate() {
+            let active = opener.active_streams.load(Ordering::Relaxed);
+            let tier = if mux_type == crate::model::MUX_TYPE_H2MUX {
+                active / MUX_SOFT_STREAMS_PER_CONN
+            } else {
+                active
+            };
+            let last_data = opener.last_data_ms.load(Ordering::Relaxed);
+            let is_warm =
+                last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+            let k = (tier, !is_warm, u64::MAX.saturating_sub(last_data), active, idx);
+            if k < best_key {
+                best_key = k;
+                best = Some(opener);
+            }
+        }
+        best.cloned()
     };
 
     let mut need_more = false;
     if let Some(existing) = check_existing(&mut need_more) {
-        if need_more {
+        if need_more && existing.active_streams.load(Ordering::Relaxed) > 0 {
+            sess.touch_data();
             sess.sender
                 .send_ctrl_bg(FRAME_DIAL_MUX, 0, mux_type.as_bytes().to_vec());
         }
@@ -6163,6 +6611,7 @@ async fn acquire_mux_opener(
         let notified = mux_notify.notified();
         if !requested {
             requested = true;
+            sess.touch_data();
             if sess
                 .sender
                 .send_ctrl(FRAME_DIAL_MUX, 0, mux_type.as_bytes().to_vec())
@@ -6377,6 +6826,215 @@ async fn relay_raw_streams_client(
     let _ = tokio::join!(target_to_tunnel, tunnel_to_target);
 }
 
+fn spawn_hy2_client_rev_acceptor(
+    hy2_sess: Arc<hysteria2::Hy2ClientSession>,
+    binding: Binding,
+    shared: Arc<ClientSharedTable>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                accepted = hy2_sess.accept_reverse_tcp_stream() => {
+                    let Ok((rev_stream, host, port)) = accepted else {
+                        if hy2_sess.is_closed() {
+                            break;
+                        }
+                        continue;
+                    };
+                    let Some((m, _)) = shared.find_dial_app(&binding.id, &host, port as i64) else {
+                        rev_stream.abort_reset();
+                        continue;
+                    };
+                    let mid = m.id;
+                    let shared_c = shared.clone();
+                    tokio::spawn(async move {
+                        let Ok(addrs) = resolve_socket_addrs(&host, port as i64).await else {
+                            rev_stream.abort_reset();
+                            return;
+                        };
+                        let Ok(Ok(target_stream)) = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            TcpStream::connect(addrs.as_slice()),
+                        )
+                        .await
+                        else {
+                            rev_stream.abort_reset();
+                            return;
+                        };
+                        configure_tcp_stream(&target_stream);
+                        relay_raw_streams_client(
+                            target_stream,
+                            rev_stream.into_box_stream(),
+                            shared_c,
+                            mid,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    })
+    .abort_handle()
+}
+
+fn spawn_client_standby_maintainer(
+    binding: Binding,
+    shared: Arc<ClientSharedTable>,
+    sub_dialer: ClientSubchannelDialer,
+    hot_until_ms: Arc<AtomicU64>,
+    wake_notify: Arc<tokio::sync::Notify>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(STANDBY_POOL_TARGET));
+        let peer_unsupported = Arc::new(AtomicBool::new(false));
+        loop {
+            if *stop_rx.borrow() || peer_unsupported.load(Ordering::Relaxed) {
+                break;
+            }
+            if !shared.has_non_mux_tcp(&binding.id) {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                continue;
+            }
+            // Do NOT churn idle TLS connections 24/7 when no user traffic is active!
+            while mono_now_ms() > hot_until_ms.load(Ordering::Relaxed) {
+                let notified = wake_notify.notified();
+                tokio::select! {
+                    _ = stop_rx.changed() => return,
+                    _ = notified => break,
+                }
+            }
+            let permit = tokio::select! {
+                _ = stop_rx.changed() => break,
+                res = sem.clone().acquire_owned() => {
+                    let Ok(p) = res else { break };
+                    p
+                }
+            };
+            if peer_unsupported.load(Ordering::Relaxed) {
+                break;
+            }
+            // Natural browser-like jitter (30..140ms) between auxiliary connection dials
+            let mut jb = [0u8; 2];
+            rand::rng().fill_bytes(&mut jb);
+            let stagger_ms = 30 + (u16::from_le_bytes(jb) as u64 % 110);
+            let idle_jitter_secs = 135 + ((u16::from_le_bytes(jb) >> 4) as u64 % 60);
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+            }
+
+            let b_st = binding.clone();
+            let sh_st = shared.clone();
+            let dl_st = sub_dialer.clone();
+            let unsup = peer_unsupported.clone();
+            let hot_ref = hot_until_ms.clone();
+            let wake_ref = wake_notify.clone();
+            let mut rx_st = stop_rx.clone();
+            tokio::spawn(async move {
+                let mut permit_opt = Some(permit);
+                let Ok(mut stream) = dl_st.dial_port(mux_proto::PORT_APPLICATION).await else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return;
+                };
+                if tokio::time::timeout(Duration::from_secs(8), async {
+                    stream
+                        .write_all(mux_proto::APP_STANDBY_PREFACE)
+                        .await?;
+                    stream.flush().await
+                })
+                .await
+                .map_or(true, |r| r.is_err())
+                {
+                    return;
+                }
+                let mut reg_ack = [0u8; 1];
+                match tokio::time::timeout(Duration::from_secs(8), stream.read_exact(&mut reg_ack))
+                    .await
+                {
+                    Ok(Ok(_)) if reg_ack[0] == 0x01 => {}
+                    Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        // Peer is v0.7.0 (closed unknown preface on PORT_APPLICATION cleanly)
+                        unsup.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return;
+                    }
+                }
+
+                let mut cmd = [0u8; 1];
+                let activated = tokio::select! {
+                    _ = rx_st.changed() => false,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(idle_jitter_secs),
+                        stream.read_exact(&mut cmd),
+                    ) => {
+                        matches!(res, Ok(Ok(_)) if cmd[0] == 0x02)
+                    }
+                };
+                if !activated {
+                    return;
+                }
+                // Real visitor traffic arrived! Extend the active warm window by 5 minutes and
+                // release semaphore permit immediately so background replenishment starts now.
+                hot_ref.store(
+                    mono_now_ms().saturating_add(STANDBY_HOT_WINDOW_MS),
+                    Ordering::Relaxed,
+                );
+                wake_ref.notify_one();
+                drop(permit_opt.take());
+
+                let mut meta_head = [0u8; 3];
+                if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut meta_head))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    return;
+                }
+                let port = u16::from_be_bytes([meta_head[0], meta_head[1]]) as i64;
+                let hlen = meta_head[2] as usize;
+                if hlen == 0 {
+                    return;
+                }
+                let mut hbuf = vec![0u8; hlen];
+                if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut hbuf))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    return;
+                }
+                let Ok(host) = String::from_utf8(hbuf) else {
+                    return;
+                };
+                let Some((m, _)) = sh_st.find_dial_app(&b_st.id, &host, port) else {
+                    return;
+                };
+                let Ok(addrs) = resolve_socket_addrs(&host, port).await else {
+                    return;
+                };
+                let Ok(Ok(target_stream)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    TcpStream::connect(addrs.as_slice()),
+                )
+                .await
+                else {
+                    return;
+                };
+                configure_tcp_stream(&target_stream);
+                relay_raw_streams_client(target_stream, stream, sh_st, m.id).await;
+            });
+        }
+    })
+    .abort_handle()
+}
+
 fn spawn_hy2_client_udp_responder(
     hy2_sess: Arc<hysteria2::Hy2ClientSession>,
     binding: Binding,
@@ -6579,6 +7237,80 @@ async fn dial_client_session_addr(
     }
 }
 
+/// 0-RTT VLESS client stream wrapper: allows the client to transmit application/subchannel
+/// preface bytes immediately in the same flight as the VLESS request header without waiting
+/// 1 full RTT for the server's 2-byte `[0, 0]` response header.
+struct DeferredVlessRespStream {
+    inner: BoxStream,
+    rem: u8,
+}
+
+impl DeferredVlessRespStream {
+    fn new(inner: BoxStream) -> Self {
+        Self { inner, rem: 2 }
+    }
+}
+
+impl AsyncRead for DeferredVlessRespStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while this.rem > 0 {
+            let mut hdr = [0u8; 2];
+            let need = this.rem as usize;
+            let mut rbuf = tokio::io::ReadBuf::new(&mut hdr[..need]);
+            match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                std::task::Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "vless closed before response header",
+                        )));
+                    }
+                    if filled.iter().any(|&b| b != 0) {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid vless response header",
+                        )));
+                    }
+                    this.rem -= filled.len() as u8;
+                }
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DeferredVlessRespStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dial_client_session_once(
     remote_addr: SocketAddr,
@@ -6639,6 +7371,7 @@ async fn dial_client_session_once(
         .await?
     };
 
+    let has_vless_enc = vless_enc_cli.is_some();
     if let Some(enc) = vless_enc_cli {
         let enc_s = tokio::time::timeout(Duration::from_secs(8), enc.handshake(outer.into_box_stream()))
             .await
@@ -6695,6 +7428,7 @@ async fn dial_client_session_once(
         }
     }
 
+    let defer_vless_resp = !has_vless_enc && port != mux_proto::PORT_CONTROL;
     let flow = normalize_flow(&client_cfg.flow).unwrap_or_default();
     {
         let mut io = VisionInnerIo(&mut outer);
@@ -6708,18 +7442,30 @@ async fn dial_client_session_once(
         }
         io.flush().await.map_err(|e| e.to_string())?;
 
-        let mut resp = [0u8; 2];
-        tokio::time::timeout(Duration::from_secs(8), io.read_exact(&mut resp))
-            .await
-            .map_err(|_| "vless response timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-        if resp != [0, 0] {
-            return Err("invalid vless response header".to_string());
+        if !defer_vless_resp {
+            let mut resp = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(8), io.read_exact(&mut resp))
+                .await
+                .map_err(|_| "vless response timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if resp != [0, 0] {
+                return Err("invalid vless response header".to_string());
+            }
         }
     }
 
     if flow == FLOW_VISION {
-        Ok(vision::wrap_vision_inner_started(outer, uuid_bytes))
+        if defer_vless_resp {
+            Ok(vision::wrap_vision_inner_started_deferred_vless_resp(
+                outer, uuid_bytes,
+            ))
+        } else {
+            Ok(vision::wrap_vision_inner_started(outer, uuid_bytes))
+        }
+    } else if defer_vless_resp {
+        Ok(Box::new(DeferredVlessRespStream::new(
+            outer.into_box_stream(),
+        )))
     } else {
         Ok(outer.into_box_stream())
     }
@@ -10548,5 +11294,628 @@ mod tests {
         tcp_echo_task.abort();
         udp_echo_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hy2_zero_extra_rtt_pool12_warm_packing_and_20pct_loss_seek() {
+        let reserve_tcp = || -> i64 {
+            static P: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(26100);
+            loop {
+                let port = P.fetch_add(1, Ordering::Relaxed);
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return port as i64;
+                }
+            }
+        };
+        let reserve_udp = || -> i64 {
+            static P: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(26600);
+            loop {
+                let port = P.fetch_add(1, Ordering::Relaxed);
+                if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                    return port as i64;
+                }
+            }
+        };
+
+        // Target service: if request starts with "SEEK2M", streams 2 MiB deterministic bytes;
+        // otherwise echoes the request immediately (simulating ServerHello).
+        let target_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_ln.local_addr().unwrap().port() as i64;
+        let payload_2m: Arc<Vec<u8>> =
+            Arc::new((0..(2 * 1024 * 1024)).map(|i| (i * 31 + 7) as u8).collect());
+        let p2m_srv = payload_2m.clone();
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_ln.accept().await {
+                let _ = s.set_nodelay(true);
+                let blob = p2m_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 64];
+                    let Ok(n) = s.read(&mut req).await else { return };
+                    if n >= 6 && &req[..6] == b"SEEK2M" {
+                        let _ = s.write_all(&blob).await;
+                        let _ = s.shutdown().await;
+                    } else if n >= 6 && &req[..6] == b"SEEK8K" {
+                        let _ = s.write_all(&blob[..8192]).await;
+                        let _ = s.shutdown().await;
+                    } else if n > 0 {
+                        let _ = s.write_all(&req[..n]).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // Cross-ocean UDP impairment relay: 85ms each way = 170ms RTT + dynamic random loss (permille)
+        let one_way = Duration::from_millis(85);
+        let loss_permille = Arc::new(AtomicU32::new(0));
+        let active_cli_ports: Arc<Mutex<HashSet<u16>>> = Arc::new(Mutex::new(HashSet::new()));
+        let hy2_srv_port = reserve_udp();
+        let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy_port = proxy_sock.local_addr().unwrap().port() as i64;
+        let srv_sa: SocketAddr = format!("127.0.0.1:{hy2_srv_port}").parse().unwrap();
+
+        let loss_up = loss_permille.clone();
+        let ports_track = active_cli_ports.clone();
+        let proxy_c = proxy_sock.clone();
+        let udp_proxy_task = tokio::spawn(async move {
+            let mut peers: HashMap<SocketAddr, mpsc::UnboundedSender<(std::time::Instant, Vec<u8>)>> =
+                HashMap::new();
+            let mut buf = vec![0u8; 65535];
+            let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut should_drop = |permille: u32| -> bool {
+                if permille == 0 {
+                    return false;
+                }
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                (rng_state % 1000) < permille as u64
+            };
+            while let Ok((n, cli_sa)) = proxy_c.recv_from(&mut buf).await {
+                if n > 90 {
+                    ports_track.lock().unwrap().insert(cli_sa.port());
+                }
+                let tx = peers
+                    .entry(cli_sa)
+                    .or_insert_with(|| {
+                        let (up_tx, mut up_rx) =
+                            mpsc::unbounded_channel::<(std::time::Instant, Vec<u8>)>();
+                        let proxy_back = proxy_c.clone();
+                        let loss_dn = loss_up.clone();
+                        let ports_dn = ports_track.clone();
+                        tokio::spawn(async move {
+                            let up_sock =
+                                Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                            up_sock.connect(srv_sa).await.unwrap();
+                            let up_send = up_sock.clone();
+                            tokio::spawn(async move {
+                                while let Some((due, pkt)) = up_rx.recv().await {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(due))
+                                        .await;
+                                    let _ = up_send.send(&pkt).await;
+                                }
+                            });
+                            let (dn_tx, mut dn_rx) =
+                                mpsc::unbounded_channel::<(std::time::Instant, Vec<u8>)>();
+                            tokio::spawn(async move {
+                                while let Some((due, pkt)) = dn_rx.recv().await {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(due))
+                                        .await;
+                                    let _ = proxy_back.send_to(&pkt, cli_sa).await;
+                                }
+                            });
+                            let mut rbuf = vec![0u8; 65535];
+                            let mut dn_rng: u64 = 0x517c_c1b7_2722_0a95 ^ (cli_sa.port() as u64);
+                            while let Ok(rn) = up_sock.recv(&mut rbuf).await {
+                                if rn > 55 {
+                                    ports_dn.lock().unwrap().insert(cli_sa.port());
+                                }
+                                let pm = loss_dn.load(Ordering::Relaxed);
+                                if pm > 0 {
+                                    dn_rng ^= dn_rng << 13;
+                                    dn_rng ^= dn_rng >> 7;
+                                    dn_rng ^= dn_rng << 17;
+                                    if (dn_rng % 1000) < pm as u64 {
+                                        continue;
+                                    }
+                                }
+                                let _ = dn_tx.send((
+                                    std::time::Instant::now() + one_way,
+                                    rbuf[..rn].to_vec(),
+                                ));
+                            }
+                        });
+                        up_tx
+                    })
+                    .clone();
+                let pm = loss_up.load(Ordering::Relaxed);
+                if !should_drop(pm) {
+                    let _ = tx.send((std::time::Instant::now() + one_way, buf[..n].to_vec()));
+                }
+            }
+        });
+
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert("127.0.0.1");
+        let hy2_local = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            transport_security: "tls".to_string(),
+            cert_pem,
+            key_pem,
+            ca_pem,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: hy2_srv_port,
+            hysteria2: Hysteria2 {
+                password: "hy2-ocean-password".to_string(),
+            },
+            ..Default::default()
+        };
+        let srv_node = Node {
+            id: "relay-111".to_string(),
+            name: "relay-111".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: proxy_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-ocean".to_string(),
+                name: "ocean".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+                enabled: true,
+            }],
+            tunnel: hy2_local.clone(),
+            ..Default::default()
+        };
+        let mut srv_for_cli = srv_node.clone();
+        srv_for_cli.tunnel =
+            derive_client_tunnel(&LocalTLS::default(), &hy2_local, &srv_node).unwrap();
+        let cli_node = Node {
+            id: "us-ccsa".to_string(),
+            name: "us-ccsa".to_string(),
+            role: "client".to_string(),
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-hy2-ocean".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: cli_node.id.clone(),
+            uuid: "550e8400-e29b-41d4-a716-446655440099".to_string(),
+            domain: "ocean.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-ocean".to_string(),
+            ..Default::default()
+        };
+        let map_port = reserve_tcp();
+        let mapping = Mapping {
+            id: "map-2093".to_string(),
+            name: "vless-over-hy2".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: cli_node.id.clone(),
+            binding_id: bind.id.clone(),
+            connect_endpoint_id: "ep-ocean".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: map_port,
+            target_host: "127.0.0.1".to_string(),
+            target_port,
+            network: "tcp".to_string(),
+            mux: false,
+            pool: 12,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let srv_rt = Runtime::new(hy2_local);
+        let cli_rt = Runtime::new(LocalTLS::default());
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv_node.clone(),
+                nodes: vec![srv_node],
+                bindings: vec![bind.clone()],
+                mappings: vec![mapping.clone()],
+            })
+            .unwrap();
+        cli_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: cli_node,
+                nodes: vec![srv_for_cli],
+                bindings: vec![bind.clone()],
+                mappings: vec![mapping],
+            })
+            .unwrap();
+
+        // Wait for all 12 pool sessions to finish connecting over the 170ms RTT link
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(srv_rt.linked_bindings().contains(&bind.id));
+
+        // 1. Verify 0-extra-RTT TTFB (~170ms = 1.0 RTT, NOT 3.0 RTTs = 510ms+) AND pool=12 warm packing!
+        active_cli_ports.lock().unwrap().clear();
+        let mut ttfbs_ms = Vec::new();
+        for seq in 0..6u32 {
+            let t0 = std::time::Instant::now();
+            let mut s = TcpStream::connect(format!("127.0.0.1:{map_port}"))
+                .await
+                .unwrap();
+            let _ = s.set_nodelay(true);
+            let hello = format!("ClientHello-seq-{seq:02}");
+            s.write_all(hello.as_bytes()).await.unwrap();
+            let mut reply = vec![0u8; hello.len()];
+            tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(reply, hello.as_bytes());
+            ttfbs_ms.push(elapsed.as_millis());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let used_ports = active_cli_ports.lock().unwrap().len();
+        eprintln!(
+            "[Hy2 170ms RTT mux=false pool=12] 6 sequential TTFBs (ms) = {:?}, distinct UDP pool sessions touched = {}",
+            ttfbs_ms, used_ports
+        );
+        for &ms in &ttfbs_ms {
+            assert!(
+                ms < 285,
+                "Hy2 mux=false TTFB over 170ms RTT must be ~1 RTT (<285ms, vs 510ms+ before), got {}ms",
+                ms
+            );
+        }
+        assert_eq!(
+            used_ports, 1,
+            "pool=12 sequential requests must pack onto 1 warm QUIC session instead of round-robinning across cold idle sessions"
+        );
+
+        // 2. Sit completely idle >10.5s (past Quinn BBR's old 10s min_rtt expiry!) and verify
+        // immediate wakeup TTFB stays ~1 RTT (~177ms) with ZERO 370-550ms ProbeRtt freeze!
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        {
+            let idle_t0 = std::time::Instant::now();
+            let mut s_idle = TcpStream::connect(format!("127.0.0.1:{map_port}"))
+                .await
+                .unwrap();
+            let _ = s_idle.set_nodelay(true);
+            s_idle.write_all(b"SEEK8K").await.unwrap();
+            let mut idle_echo = Vec::with_capacity(8192);
+            tokio::time::timeout(Duration::from_secs(3), s_idle.read_to_end(&mut idle_echo))
+                .await
+                .unwrap()
+                .unwrap();
+            let idle_wakeup_ms = idle_t0.elapsed().as_millis();
+            eprintln!(
+                "[Hy2 170ms RTT after 10.5s idle] 8 KiB burst round-trip = {}ms",
+                idle_wakeup_ms
+            );
+            assert_eq!(idle_echo.len(), 8192);
+            assert!(
+                idle_wakeup_ms < 290,
+                "post-10.5s-idle wakeup must NOT enter Quinn ProbeRtt stall (~550ms+), got {}ms",
+                idle_wakeup_ms
+            );
+        }
+
+        // 3. Enable 20% random packet loss in BOTH directions (36% per-RTT drop rate!):
+        // verify 7-sample TTFB median stays ~1-2 RTTs (<420ms vs 1.2-2.8s before) AND full 2 MiB seek!
+        loss_permille.store(200, Ordering::Relaxed);
+        let mut loss_ttfbs = Vec::with_capacity(7);
+        for i in 0..7u32 {
+            let t0 = std::time::Instant::now();
+            let mut s = TcpStream::connect(format!("127.0.0.1:{map_port}"))
+                .await
+                .unwrap();
+            let _ = s.set_nodelay(true);
+            let msg = format!("LossHello-{i:02}");
+            s.write_all(msg.as_bytes()).await.unwrap();
+            let mut rep = vec![0u8; msg.len()];
+            tokio::time::timeout(Duration::from_secs(6), s.read_exact(&mut rep))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rep, msg.as_bytes());
+            loss_ttfbs.push(t0.elapsed().as_millis());
+        }
+        loss_ttfbs.sort_unstable();
+        let median_loss_ttfb = loss_ttfbs[loss_ttfbs.len() / 2];
+
+        let seek_start = std::time::Instant::now();
+        let mut s = TcpStream::connect(format!("127.0.0.1:{map_port}"))
+            .await
+            .unwrap();
+        let _ = s.set_nodelay(true);
+        s.write_all(b"SEEK2M").await.unwrap();
+        let mut got = Vec::with_capacity(payload_2m.len());
+        let mut chunk = [0u8; 32768];
+        let mut seek_ttfb_ms = 0u128;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut chunk))
+                .await
+                .expect("2 MiB seek under 20% loss timed out")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            if got.is_empty() {
+                seek_ttfb_ms = seek_start.elapsed().as_millis();
+            }
+            got.extend_from_slice(&chunk[..n]);
+        }
+        let total_seek_ms = seek_start.elapsed().as_millis();
+        eprintln!(
+            "[Hy2 170ms RTT + 20% bilateral loss] 7 TTFBs sorted (ms) = {:?} (p50 = {}ms), 2 MiB seek TTFB = {}ms, total 2 MiB = {}ms",
+            loss_ttfbs, median_loss_ttfb, seek_ttfb_ms, total_seek_ms
+        );
+        assert_eq!(got.len(), payload_2m.len());
+        assert_eq!(got, *payload_2m);
+        assert!(
+            median_loss_ttfb < 450,
+            "median TTFB under 170ms RTT + 20% bilateral loss must stay ~1-2 RTTs (<450ms vs 1.2-2.8s before), got sorted {:?}",
+            loss_ttfbs
+        );
+
+        let _ = cli_rt.close();
+        let _ = srv_rt.close();
+        udp_proxy_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tcp_standby_and_mux_zero_extra_rtt_over_160ms_rtt() {
+        let reserve_tcp = || -> i64 {
+            static P: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(27100);
+            loop {
+                let port = P.fetch_add(1, Ordering::Relaxed);
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return port as i64;
+                }
+            }
+        };
+
+        let target_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_ln.local_addr().unwrap().port() as i64;
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_ln.accept().await {
+                let _ = s.set_nodelay(true);
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+
+        // 160ms RTT (80ms each way) order-preserving TCP fiber delay proxy
+        let one_way = Duration::from_millis(80);
+        let srv_transport_port = reserve_tcp();
+        let proxy_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_ln.local_addr().unwrap().port() as i64;
+        let srv_addr_str = format!("127.0.0.1:{srv_transport_port}");
+        let tcp_proxy_task = tokio::spawn(async move {
+            while let Ok((cli_s, _)) = proxy_ln.accept().await {
+                let _ = cli_s.set_nodelay(true);
+                let dst = srv_addr_str.clone();
+                tokio::spawn(async move {
+                    let Ok(srv_s) = TcpStream::connect(&dst).await else { return };
+                    let _ = srv_s.set_nodelay(true);
+                    let (cr, cw) = cli_s.into_split();
+                    let (sr, sw) = srv_s.into_split();
+                    let pipe = |mut r: tokio::net::tcp::OwnedReadHalf,
+                                mut w: tokio::net::tcp::OwnedWriteHalf| async move {
+                        let (tx, mut rx) =
+                            mpsc::unbounded_channel::<Option<(std::time::Instant, Vec<u8>)>>();
+                        let writer = tokio::spawn(async move {
+                            while let Some(item) = rx.recv().await {
+                                match item {
+                                    Some((due, data)) => {
+                                        tokio::time::sleep_until(tokio::time::Instant::from_std(due))
+                                            .await;
+                                        if w.write_all(&data).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = w.shutdown().await;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        let mut buf = [0u8; 32768];
+                        loop {
+                            match r.read(&mut buf).await {
+                                Ok(0) => {
+                                    let _ = tx.send(None);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let _ = tx.send(Some((
+                                        std::time::Instant::now() + one_way,
+                                        buf[..n].to_vec(),
+                                    )));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = writer.await;
+                    };
+                    let _ = tokio::join!(pipe(cr, sw), pipe(sr, cw));
+                });
+            }
+        });
+
+        let (x_priv, x_pub) = generate_x25519().unwrap();
+        let srv_local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "tls".to_string(),
+            flow: FLOW_VISION.to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_transport_port,
+            reality: Reality {
+                dest: "127.0.0.1:9".to_string(),
+                private_key: x_priv,
+                public_key: x_pub,
+                short_id: "0102030405060708".to_string(),
+                server_names: "www.cloudflare.com".to_string(),
+                fingerprint: "chrome".to_string(),
+                max_time_diff: "2m".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let srv_node = Node {
+            id: "srv-tcp-ocean".to_string(),
+            name: "srv-tcp-ocean".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: proxy_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-tcp".to_string(),
+                name: "tcp-ocean".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+                enabled: true,
+            }],
+            tunnel: srv_local.clone(),
+            ..Default::default()
+        };
+        let mut srv_for_cli = srv_node.clone();
+        srv_for_cli.tunnel =
+            derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv_node).unwrap();
+        let cli_node = Node {
+            id: "cli-tcp-ocean".to_string(),
+            name: "cli-tcp-ocean".to_string(),
+            role: "client".to_string(),
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-tcp-ocean".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: cli_node.id.clone(),
+            uuid: "550e8400-e29b-41d4-a716-4466554400aa".to_string(),
+            domain: "tcpocean.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-tcp".to_string(),
+            ..Default::default()
+        };
+
+        let port_nomux = reserve_tcp();
+        let port_smux = reserve_tcp();
+        let port_h2mux = reserve_tcp();
+        let mappings = vec![
+            Mapping {
+                id: "m-nomux".to_string(),
+                name: "nomux".to_string(),
+                server_id: srv_node.id.clone(),
+                client_id: cli_node.id.clone(),
+                binding_id: bind.id.clone(),
+                connect_endpoint_id: "ep-tcp".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: port_nomux,
+                target_host: "127.0.0.1".to_string(),
+                target_port,
+                network: "tcp".to_string(),
+                mux: false,
+                pool: 4,
+                enabled: true,
+                ..Default::default()
+            },
+            Mapping {
+                id: "m-smux".to_string(),
+                name: "smux".to_string(),
+                server_id: srv_node.id.clone(),
+                client_id: cli_node.id.clone(),
+                binding_id: bind.id.clone(),
+                connect_endpoint_id: "ep-tcp".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: port_smux,
+                target_host: "127.0.0.1".to_string(),
+                target_port,
+                network: "tcp".to_string(),
+                mux: true,
+                mux_type: "smux".to_string(),
+                pool: 4,
+                enabled: true,
+                ..Default::default()
+            },
+            Mapping {
+                id: "m-h2mux".to_string(),
+                name: "h2mux".to_string(),
+                server_id: srv_node.id.clone(),
+                client_id: cli_node.id.clone(),
+                binding_id: bind.id.clone(),
+                connect_endpoint_id: "ep-tcp".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: port_h2mux,
+                target_host: "127.0.0.1".to_string(),
+                target_port,
+                network: "tcp".to_string(),
+                mux: true,
+                mux_type: "h2mux".to_string(),
+                pool: 4,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let srv_rt = Runtime::new(srv_local);
+        let cli_rt = Runtime::new(LocalTLS::default());
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv_node.clone(),
+                nodes: vec![srv_node],
+                bindings: vec![bind.clone()],
+                mappings: mappings.clone(),
+            })
+            .unwrap();
+        cli_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: cli_node,
+                nodes: vec![srv_for_cli],
+                bindings: vec![bind.clone()],
+                mappings,
+            })
+            .unwrap();
+
+        // Allow session + standby pool + eager smux/h2mux carriers to pre-warm over 160ms RTT
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(srv_rt.linked_bindings().contains(&bind.id));
+
+        for (label, port) in [
+            ("TCP REALITY+Vision mux=false (standby)", port_nomux),
+            ("TCP REALITY+Vision mux=smux (0-RTT)", port_smux),
+            ("TCP REALITY+Vision mux=h2mux (0-RTT)", port_h2mux),
+        ] {
+            let mut mode_ttfbs = Vec::new();
+            for seq in 0..3u32 {
+                let t0 = std::time::Instant::now();
+                let mut s = TcpStream::connect(format!("127.0.0.1:{port}"))
+                    .await
+                    .unwrap();
+                let _ = s.set_nodelay(true);
+                let msg = format!("Hello-{label}-{seq}");
+                s.write_all(msg.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut got))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let ms = t0.elapsed().as_millis();
+                assert_eq!(got, msg.as_bytes());
+                mode_ttfbs.push(ms);
+            }
+            eprintln!("[{label} @ 160ms RTT] 3 consecutive TTFBs (ms) = {:?}", mode_ttfbs);
+            for &ms in &mode_ttfbs {
+                assert!(
+                    ms < 275,
+                    "{label} TTFB over 160ms RTT must be ~1 RTT (<275ms), got {}ms",
+                    ms
+                );
+            }
+        }
+
+        let _ = cli_rt.close();
+        let _ = srv_rt.close();
+        tcp_proxy_task.abort();
+        target_task.abort();
     }
 }

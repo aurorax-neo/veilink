@@ -1,6 +1,6 @@
 [package]
 name = "veilink"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 build = "build.rs"
 
@@ -38,6 +38,7 @@ ml-kem = { version = "0.3", features = ["getrandom"] }
 p256 = { version = "0.13", features = ["ecdh"] }
 parking_lot = "0.12"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "0.11", default-features = false }
 rand = "0.9"
 rcgen = "0.13"
 regex = "1"
