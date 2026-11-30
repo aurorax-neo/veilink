@@ -207,3 +207,104 @@ test('Mapping validation detects tunnel port conflict and enabled overlap', () =
   )
   assert.equal(ok, null)
 })
+
+test('Full IPv4, IPv6, bracketed IPv6, and dual-stack validation and payload normalization', () => {
+  const { format, payload } = loadModules()
+
+  assert.equal(format.endpoint('fd00:17::6', 8444), '[fd00:17::6]:8444')
+  assert.equal(format.endpoint('[fd00:17::6]', 8444), '[fd00:17::6]:8444')
+  assert.equal(format.endpoint('::', 8444), '[::]:8444')
+  assert.equal(format.endpoint('[::]', 8444), '[::]:8444')
+  assert.equal(format.endpoint('0.0.0.0', 8444), '0.0.0.0:8444')
+
+  assert.equal(format.looksLikeIP('::'), true)
+  assert.equal(format.looksLikeIP('[::]'), true)
+  assert.equal(format.looksLikeIP('fd00:17::6'), true)
+  assert.equal(format.looksLikeIP('[fd00:17::6]'), true)
+  assert.equal(format.looksLikeIP('[127.0.0.1]'), false)
+
+  const { draft, endpoints, originalTunnel } = payload.nodeToDraft(undefined, 'gw-v6')
+  Object.assign(draft, {
+    name: 'DualStack GW',
+    listen: '[::]',
+    listenPort: '8444',
+    protocol: 'vless',
+    transport: 'tcp',
+    security: 'tls',
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+  })
+  endpoints[0].host = '[fd00:17::6]'
+  endpoints[0].port = 8444
+  const out = payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel)
+  assert.equal(out.tunnel.listen_host, '::')
+  assert.equal(out.address, 'fd00:17::6')
+  assert.equal(out.connect_endpoints[0].host, 'fd00:17::6')
+
+  // Dual-stack `::` conflicts with IPv4 `0.0.0.0` on same port, whereas IPv4 `0.0.0.0` coexists with unicast IPv6 `fd00:17::6`
+  const nodesV4Wild = [
+    {
+      id: 'srv-v4',
+      name: 'GW-V4',
+      role: 'server',
+      address: '1.2.3.4',
+      port: 8444,
+      connect_endpoints: [{ id: 'ep1', name: 'Primary', host: '1.2.3.4', port: 8444, enabled: true }],
+      tunnel: { listen_host: '0.0.0.0', listen_port: 8444 },
+      revoked: false,
+      desired_revision: 1,
+      applied_revision: 1,
+      last_seen: Math.floor(Date.now() / 1000),
+      error: '',
+    },
+    {
+      id: 'cli-1',
+      name: 'Client',
+      role: 'client',
+      address: '',
+      port: 0,
+      revoked: false,
+      desired_revision: 1,
+      applied_revision: 1,
+      last_seen: Math.floor(Date.now() / 1000),
+      error: '',
+    },
+  ]
+  const dualOverlap = format.validateMapping(
+    {
+      name: 'DualConflict',
+      serverId: 'srv-v4',
+      clientId: 'cli-1',
+      connectEndpointId: 'ep1',
+      pool: 1,
+      listenHost: '::',
+      listenPort: '8444',
+      targetHost: '::1',
+      targetPort: '8080',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodesV4Wild,
+    [],
+  )
+  assert.match(dualOverlap || '', /本地隧道监听冲突/)
+
+  const unicastV6Coexist = format.validateMapping(
+    {
+      name: 'UnicastV6',
+      serverId: 'srv-v4',
+      clientId: 'cli-1',
+      connectEndpointId: 'ep1',
+      pool: 1,
+      listenHost: '[fd00:17::6]',
+      listenPort: '8444',
+      targetHost: '[fd00:17::9]',
+      targetPort: '8080',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodesV4Wild,
+    [],
+  )
+  assert.equal(unicastV6Coexist, null)
+})

@@ -104,8 +104,18 @@ export function formatBytes(n: number): string {
   return `${(n / 1024 ** unit).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`
 }
 
+export function stripIpBrackets(host: string): string {
+  const trimmed = host.trim()
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1)
+    if (inner.includes(':') && /^[0-9a-fA-F:.]+$/.test(inner)) return inner
+  }
+  return trimmed
+}
+
 export function endpoint(host: string, port: number): string {
-  const shown = host.includes(':') ? `[${host}]` : host
+  const clean = stripIpBrackets(host)
+  const shown = clean.includes(':') ? `[${clean}]` : clean
   return `${shown}:${port}`
 }
 
@@ -288,13 +298,17 @@ export function relativeAge(unix: number, now = serverNowMs()): string {
 }
 
 export function looksLikeIP(value: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return value.split('.').every((part) => Number(part) <= 255)
-  return value.includes(':') && /^[0-9a-fA-F:.]+$/.test(value)
+  return normalizedIP(value) !== null
 }
 
 function normalizedIP(value: string): string | null {
-  const input = value.trim().toLowerCase()
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(input)) return input.split('.').map((part) => String(Number(part))).join('.')
+  const raw = value.trim().toLowerCase()
+  const input = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw
+  if (raw.startsWith('[') && !input.includes(':')) return null
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(input)) {
+    const octets = input.split('.').map(Number)
+    return octets.every((n) => n >= 0 && n <= 255) ? octets.join('.') : null
+  }
   if (!input.includes(':') || !/^[0-9a-f:.]+$/.test(input)) return null
   const parts = input.split('::')
   if (parts.length > 2) return null
@@ -321,15 +335,21 @@ function listenOverlap(a: string, b: string): boolean {
   const first = normalizedIP(a)
   const second = normalizedIP(b)
   if (!first || !second) return false
-  const wildcard = (value: string) => value === '0.0.0.0' || value === '0000:0000:0000:0000:0000:0000:0000:0000'
-  return first === second || wildcard(first) || wildcard(second)
+  if (first === second) return true
+  const isV6Wild = (value: string) => value === '0000:0000:0000:0000:0000:0000:0000:0000'
+  const isV4 = (value: string) => value.includes('.')
+  // `::` binds dual-stack (IPv4 + IPv6) and overlaps both families;
+  // `0.0.0.0` overlaps all IPv4 addresses while coexisting with unicast IPv6 (`IPV6_V6ONLY=true`).
+  if (isV6Wild(first) || isV6Wild(second)) return true
+  if ((first === '0.0.0.0' && isV4(second)) || (second === '0.0.0.0' && isV4(first))) return true
+  return false
 }
 
 function validHost(value: string, allowName: boolean): boolean {
-  const host = value.trim()
+  const host = stripIpBrackets(value)
   if (!host || host.length > 253 || /[\s/\\@]/.test(host) || host.includes('://')) return false
   if (looksLikeIP(host)) return true
-  return allowName && !host.includes(':')
+  return allowName && !host.includes(':') && !host.includes('[') && !host.includes(']')
 }
 
 function portNumber(value: string): number | null {
@@ -449,7 +469,7 @@ export function validateMapping(
     return '所选连接地址已停用、删除或不属于此服务端，请重新选择。'
   }
   if (!Number.isInteger(input.pool) || input.pool < 1 || input.pool > 32) return 'Pool 范围为 1–32。'
-  if (!looksLikeIP(input.listenHost.trim())) return '公网监听地址必须是 IP。0.0.0.0 表示全部 IPv4 接口。'
+  if (!looksLikeIP(input.listenHost.trim())) return '公网监听地址必须是 IP。0.0.0.0 表示全部 IPv4，:: 表示双栈全部 IPv4/IPv6 接口。'
   const listenPort = portNumber(input.listenPort)
   const targetPort = portNumber(input.targetPort)
   if (listenPort === null || targetPort === null) return '端口须在 1 到 65535 之间。'

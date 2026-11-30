@@ -40,7 +40,7 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
         None
     };
 
-    let listener = TcpListener::bind(&c.listen_addr)
+    let listener = bind_master_tcp(&c.listen_addr)
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(bound) = listener.local_addr() {
@@ -303,13 +303,13 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
     } else {
         c.embedded_server.port
     };
-    let mut addr = c.embedded_server.address.clone();
+    let mut addr = config::normalize_ip_host(&c.embedded_server.address);
     if addr.is_empty() {
         let (h, _) = split_host_port(&c.listen_addr);
         if h.is_empty() || h == "0.0.0.0" || h == "::" {
             addr = "127.0.0.1".to_string();
         } else {
-            addr = h;
+            addr = config::normalize_ip_host(&h);
         }
     }
     let n = s
@@ -566,6 +566,32 @@ fn split_host_port(addr: &str) -> (String, String) {
         return (h.to_string(), p.to_string());
     }
     (addr.to_string(), String::new())
+}
+
+async fn bind_master_tcp(addr: &str) -> std::io::Result<TcpListener> {
+    let sa = if let Ok(sa) = addr.parse::<SocketAddr>() {
+        sa
+    } else {
+        tokio::net::lookup_host(addr)
+            .await?
+            .next()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid listen_addr"))?
+    };
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(sa),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    let _ = sock.set_reuse_address(true);
+    if let SocketAddr::V6(v6) = sa {
+        // Unspecified `[::]` listens dual-stack (IPv4 + IPv6); specific IPv6 stays v6-only.
+        let _ = sock.set_only_v6(!v6.ip().is_unspecified());
+    }
+    sock.bind(&sa.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    let std_ln: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_ln)
 }
 use std::future::Future;
 use std::pin::Pin;

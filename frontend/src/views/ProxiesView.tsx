@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeftRight, ArrowRight, Edit3, MoreHorizontal, Plus, Power, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
-import { byNameAndId, endpoint, formatBytes, formatTime, heartbeatOnline, isOfflineNode, nodeName, serverNowMs, triggerHaptic, validateMapping, type Tone } from '../format'
+import { byNameAndId, endpoint, formatBytes, formatTime, heartbeatOnline, isOfflineNode, nodeName, serverNowMs, stripIpBrackets, triggerHaptic, validateMapping, type Tone } from '../format'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
@@ -239,9 +239,9 @@ export function ProxiesView() {
       mux_type: draft.network === 'tcp' ? draft.muxType : '',
       connect_endpoint_id: draft.connectEndpointId,
       bandwidth_limit: formattedLimit,
-      listen_host: draft.listenHost.trim(),
+      listen_host: stripIpBrackets(draft.listenHost),
       listen_port: Number(draft.listenPort),
-      target_host: draft.targetHost.trim(),
+      target_host: stripIpBrackets(draft.targetHost),
       target_port: Number(draft.targetPort),
       network: draft.network,
       enabled: draft.enabled,
@@ -752,7 +752,7 @@ export function ProxiesView() {
         <div className="form-grid-2">
           <div className="field">
             <label className="field-label" htmlFor="map-lhost">公网监听 IP</label>
-            <input id="map-lhost" className="mono ltr-force" type="text" required value={draft.listenHost} onChange={(e) => setDraft((p) => ({ ...p, listenHost: e.target.value }))} />
+            <input id="map-lhost" className="mono ltr-force" type="text" required placeholder="0.0.0.0 或 ::" value={draft.listenHost} onChange={(e) => setDraft((p) => ({ ...p, listenHost: e.target.value }))} />
           </div>
           <div className="field">
             <label className="field-label" htmlFor="map-lport">公网监听端口</label>

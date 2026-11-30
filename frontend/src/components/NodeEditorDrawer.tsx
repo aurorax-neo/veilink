@@ -324,7 +324,7 @@ export function NodeEditorDrawer({
                   className="mono ltr-force"
                   type="text"
                   value={draft.listen}
-                  placeholder="0.0.0.0"
+                  placeholder="0.0.0.0 或 ::"
                   onChange={(e) => updateDraft('listen', e.target.value)}
                 />
               </div>

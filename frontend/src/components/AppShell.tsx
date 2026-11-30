@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
+import { endpoint } from '../format'
 import { LOCALES } from '../i18n'
 import type { PageId } from '../types'
 import { NotificationCenter } from './NotificationCenter'
@@ -184,7 +185,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       id: `node-${n.id}`,
       group: n.role === 'server' ? '公网网关' : '内网节点',
       label: n.name,
-      hint: n.address ? `${n.address}:${n.port}` : n.id.slice(0, 12),
+      hint: n.address ? endpoint(n.address, n.port) : n.id.slice(0, 12),
       icon: n.role === 'server' ? <Server size={15} /> : <Laptop size={15} />,
       onSelect: () => navigate(n.role === 'server' ? 'servers' : 'clients'),
     }))

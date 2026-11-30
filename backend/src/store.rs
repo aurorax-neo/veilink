@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -552,6 +551,15 @@ impl Store {
                 }
                 n.mode = normalized_mode;
                 n.embedded = embedded;
+                n.address = config::normalize_ip_host(&n.address);
+                if !n.tunnel.listen_host.trim().is_empty() {
+                    n.tunnel.listen_host = config::normalize_ip_host(&n.tunnel.listen_host);
+                } else {
+                    n.tunnel.listen_host.clear();
+                }
+                for ep in &mut n.connect_endpoints {
+                    ep.host = config::normalize_ip_host(&ep.host);
+                }
                 if n.role == "client"
                     && (n.tunnel != LocalTLS::default() || n.client_tunnel.is_some())
                 {
@@ -1440,6 +1448,8 @@ impl Store {
     }
 
     pub fn save_mapping(&self, mut m: Mapping) -> Result<Mapping, StoreError> {
+        m.listen_host = config::normalize_ip_host(&m.listen_host);
+        m.target_host = config::normalize_ip_host(&m.target_host);
         m.bandwidth_limit = m.bandwidth_limit.trim().to_string();
         if let Ok(0) = crate::model::bandwidth_bytes(&m.bandwidth_limit) {
             m.bandwidth_limit.clear();
@@ -2294,7 +2304,7 @@ fn validate_connect_endpoints(n: &Node) -> Result<(), StoreError> {
 }
 
 pub fn host_ok(h: &str) -> bool {
-    if h.parse::<IpAddr>().is_ok() {
+    if config::parse_ip_host(h).is_some() {
         return true;
     }
     if h.is_empty() || h.len() > 253 || h.to_ascii_lowercase() != h {
@@ -2316,21 +2326,17 @@ pub fn host_ok(h: &str) -> bool {
 }
 
 fn listen_host_for_store(h: &str) -> &str {
-    if h.is_empty() {
-        "127.0.0.1"
-    } else {
-        h
-    }
+    tunnel::listen_host(h)
 }
 
 fn listen_overlap(a: &str, b: &str) -> bool {
-    let Ok(a_ip) = listen_host_for_store(a).parse::<IpAddr>() else {
+    let Some(a_ip) = config::parse_ip_host(listen_host_for_store(a)) else {
         return false;
     };
-    let Ok(b_ip) = listen_host_for_store(b).parse::<IpAddr>() else {
+    let Some(b_ip) = config::parse_ip_host(listen_host_for_store(b)) else {
         return false;
     };
-    a_ip == b_ip || a_ip.is_unspecified() || b_ip.is_unspecified()
+    tunnel::listen_overlap_ips(a_ip, b_ip)
 }
 
 fn mapping_net(s: &str) -> &str {
@@ -2436,7 +2442,7 @@ fn validate_state(st: &State) -> Result<(), StoreError> {
             || !(1..=65535).contains(&m.listen_port)
             || !(1..=65535).contains(&m.target_port)
             || !host_ok(&m.target_host)
-            || m.listen_host.parse::<IpAddr>().is_err()
+            || config::parse_ip_host(&m.listen_host).is_none()
         {
             return Err(StoreError::Invalid(String::new()));
         }
@@ -2539,7 +2545,7 @@ pub fn validate_tunnel(role: &str, local: &LocalTLS) -> Result<(), StoreError> {
     if role == "server" && !local.encryption.is_empty() && local.encryption != "none" {
         return Err(StoreError::Invalid(String::new()));
     }
-    if !local.listen_host.is_empty() && local.listen_host.parse::<IpAddr>().is_err() {
+    if !local.listen_host.is_empty() && config::parse_ip_host(&local.listen_host).is_none() {
         return Err(StoreError::Invalid(String::new()));
     }
     if !(0..=65535).contains(&local.listen_port) {
@@ -3048,6 +3054,122 @@ mod tests {
         store.set_node_disabled(&cli.id, false).unwrap();
         assert!(is_synced(&cli.id), "legacy exported offline node must backfill fingerprint before disable");
         assert!(is_synced(&srv.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv4_ipv6_and_dual_stack_host_validation_and_overlap() {
+        let dir = std::env::temp_dir().join(format!("veilink-ipv6-store-{}", crate::auth::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("veilink.db");
+        let key_path = dir.join("veilink.key");
+        let store = Store::open(db.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+
+        let (priv_k, _) = crate::tunnel::generate_x25519().unwrap();
+        // Bracketed IPv6 inputs normalize to canonical bare IPv6 on save
+        let srv = store
+            .save_node(Node {
+                name: "DualStack-GW".to_string(),
+                role: "server".to_string(),
+                address: "[fd00:17::6]".to_string(),
+                port: 8444,
+                tunnel: LocalTLS {
+                    protocol: "vless".to_string(),
+                    listen_host: "[::]".to_string(),
+                    listen_port: 8444,
+                    reality: crate::model::Reality {
+                        dest: "[2606:4700::1]:443".to_string(),
+                        private_key: priv_k,
+                        short_ids: "01020304".to_string(),
+                        server_names: "www.microsoft.com".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(srv.address, "fd00:17::6");
+        assert_eq!(srv.tunnel.listen_host, "::");
+        assert_eq!(srv.connect_endpoints[0].host, "fd00:17::6");
+
+        let cli = store
+            .save_node(Node {
+                name: "V6-Client".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Mapping on dual-stack `[::]` conflicts with `0.0.0.0` or `::1` on same port (8444)
+        let clash_v4 = store.save_mapping(Mapping {
+            name: "clash-v4".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 8444,
+            target_host: "::1".to_string(),
+            target_port: 8080,
+            network: "tcp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(clash_v4.is_err(), "0.0.0.0:8444 must collide with dual-stack [::]:8444");
+
+        // Mapping on a separate port with bracketed IPv6 listen_host & target_host succeeds and normalizes
+        let m_v6 = store
+            .save_mapping(Mapping {
+                name: "v6-web".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                listen_host: "[fd00:17::6]".to_string(),
+                listen_port: 9443,
+                target_host: "[::1]".to_string(),
+                target_port: 8080,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(m_v6.listen_host, "fd00:17::6");
+        assert_eq!(m_v6.target_host, "::1");
+
+        // IPv4 wildcard `0.0.0.0` on port 9443 coexists with unicast IPv6 `fd00:17::6` on port 9443
+        let m_v4 = store
+            .save_mapping(Mapping {
+                name: "v4-web".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 9443,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 8080,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(m_v4.listen_host, "0.0.0.0");
+
+        // Dual-stack `::` on port 9443 MUST conflict with existing 0.0.0.0 / fd00:17::6
+        let clash_dual = store.save_mapping(Mapping {
+            name: "clash-dual".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            listen_host: "::".to_string(),
+            listen_port: 9443,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 8080,
+            network: "tcp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(clash_dual.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

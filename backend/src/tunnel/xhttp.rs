@@ -634,19 +634,28 @@ fn validate_incoming_padding(
     }
 }
 
+fn format_http_authority_host(h: &str) -> String {
+    let clean = crate::config::normalize_ip_host(h);
+    if clean.contains(':') && !clean.starts_with('[') {
+        format!("[{}]", clean)
+    } else {
+        clean
+    }
+}
+
 fn validate_request_host_and_headers(
     local: &LocalTLS,
     req_host: &str,
     _req_headers: &HashMap<String, String>,
 ) -> bool {
-    let expected_host = local.xhttp.host.trim();
+    let expected_host = crate::config::normalize_ip_host(&local.xhttp.host);
     if !expected_host.is_empty() {
         let clean_host = if let Some(stripped) = req_host.strip_prefix('[') {
             stripped.split(']').next().unwrap_or(req_host)
         } else {
             req_host.split(':').next().unwrap_or(req_host)
         };
-        if !clean_host.eq_ignore_ascii_case(expected_host) {
+        if !clean_host.eq_ignore_ascii_case(&expected_host) {
             return false;
         }
     }
@@ -2215,9 +2224,9 @@ where
     let up_method = effective_uplink_method(local);
     let up_base = normalize_xhttp_path(&local.xhttp.path);
     let up_host = if !local.xhttp.host.trim().is_empty() {
-        local.xhttp.host.trim().to_string()
+        format_http_authority_host(&local.xhttp.host)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        format_http_authority_host(&binding.domain)
     } else {
         "localhost".to_string()
     };
@@ -2304,9 +2313,9 @@ where
     };
     let dn_base = normalize_xhttp_path(&dn_ep.xhttp.path);
     let dn_host = if !dn_ep.xhttp.host.trim().is_empty() {
-        dn_ep.xhttp.host.trim().to_string()
+        format_http_authority_host(&dn_ep.xhttp.host)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        format_http_authority_host(&binding.domain)
     } else {
         "localhost".to_string()
     };
@@ -2598,9 +2607,9 @@ async fn xhttp_client_connect_h3(
     up_host: &str,
 ) -> Result<BoxStream, String> {
     let sni = if !gw_addr.trim().is_empty() {
-        gw_addr.trim().to_string()
+        crate::config::normalize_ip_host(gw_addr)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        crate::config::normalize_ip_host(&binding.domain)
     } else {
         "localhost".to_string()
     };
@@ -2648,9 +2657,9 @@ async fn xhttp_client_connect_h3(
     let (dn_addr, dn_ep) = dn_target.unwrap_or_else(|| (up_addr, local.clone()));
     let dn_base = normalize_xhttp_path(&dn_ep.xhttp.path);
     let dn_host = if !dn_ep.xhttp.host.trim().is_empty() {
-        dn_ep.xhttp.host.trim().to_string()
+        format_http_authority_host(&dn_ep.xhttp.host)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        format_http_authority_host(&binding.domain)
     } else {
         "localhost".to_string()
     };
@@ -2955,9 +2964,9 @@ where
     };
     let dn_base = normalize_xhttp_path(&dn_ep.xhttp.path);
     let dn_host = if !dn_ep.xhttp.host.trim().is_empty() {
-        dn_ep.xhttp.host.trim().to_string()
+        format_http_authority_host(&dn_ep.xhttp.host)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        format_http_authority_host(&binding.domain)
     } else {
         "localhost".to_string()
     };

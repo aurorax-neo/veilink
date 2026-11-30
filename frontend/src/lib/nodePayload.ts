@@ -1,4 +1,4 @@
-import { validateNode, validatePEM } from '../format'
+import { stripIpBrackets, validateNode, validatePEM } from '../format'
 import type { ConnectEndpoint, Node, TunnelConfig, XhttpConfig } from '../types'
 
 export type MetaPlacement = 'path' | 'query' | 'header' | 'cookie'
@@ -723,19 +723,19 @@ export function buildNodeSavePayload(
     tunnel.decryption = draft.enc.trim()
   }
   if (isFlowAllowed(draft) && draft.flow) tunnel.flow = draft.flow
-  if (draft.listen.trim()) tunnel.listen_host = draft.listen.trim()
+  if (draft.listen.trim()) tunnel.listen_host = stripIpBrackets(draft.listen)
   tunnel.listen_port = Number(draft.listenPort)
 
   return {
     name: draft.name.trim(),
     role,
     ...modeField,
-    address: primary!.host.trim(),
+    address: stripIpBrackets(primary!.host),
     port: Number(primary!.port),
     connect_endpoints: workingEndpoints.map((ep) => ({
       id: ep.id,
       name: ep.name.trim(),
-      host: ep.host.trim(),
+      host: stripIpBrackets(ep.host),
       port: Number(ep.port),
       enabled: ep.enabled,
     })),

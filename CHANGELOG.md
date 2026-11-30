@@ -8,6 +8,20 @@ Release。
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-11-30
+
+### Bug Fixes & Full IPv4/IPv6 Dual-Stack Support
+
+- **彻底修复 IPv6 监听拼接错误并实现真双栈监听**（`tunnel/mod.rs` / `master.rs` / `config.rs`）：
+  - 修复 `start_server_transport`、`start_server_mapping` 及 `resolve_socket_addrs` 直接 `format!("{}:{}", host, port)` 将 `::` 拼成非法地址 `:::8444` 导致 IPv6 监听失败的缺陷，全仓统一改用 `config::join_host_port` 自动为 IPv6 补齐中括号。
+  - 在 TCP/UDP 隧道监听（`bind_tcp_with_retry` / `bind_udp_with_retry`）与 Master 监听（`bind_master_tcp`）中对 IPv6 套接字显式设置 `set_only_v6(!v6.ip().is_unspecified())`：监听 `::` 时强制启用跨平台真双栈（同时接入 IPv4 与 IPv6，不受 `net.ipv6.bindv6only=1` 限制），监听单播 IPv6（如 `fd00:17::6`、`::1`）时设为 `IPV6_V6ONLY`，与同端口 `0.0.0.0` 安全共存。
+- **前后端统一支持裸 IPv6 与带括号 IPv6 输入、规范化及双栈冲突判定**（`config.rs` / `store.rs` / `format.ts` / `nodePayload.ts` / `ProxiesView.tsx` / `NodeEditorDrawer.tsx` / `AppShell.tsx`）：
+  - 新增 `parse_ip_host`、`normalize_ip_host` 与前端 `stripIpBrackets`，在节点地址、多入口连接地址、本地监听地址与映射目标地址处同时接受裸 IPv6（`::`、`fd00:17::6`）与带括号 IPv6（`[::]`、`[fd00:17::6]`）并统一去括号持久化；拒绝非法带括号 IPv4，展示层 `endpoint()` 避免产生 `[[::1]]:8444` 双重括号。
+  - 前后端端口重叠检测（`listen_overlap` / `listenOverlap`）对齐双栈语义：`::` 与任意 IPv4/IPv6 同端口冲突，`0.0.0.0` 仅覆盖 IPv4 与 `::` 而允许与单播 IPv6 共存。
+- **全协议栈与控制面 IPv6 补齐**（`httpapi.rs` / `node.rs` / `xhttp.rs` / `hysteria2.rs` / `mux_proto.rs` / `tunnel/mod.rs`）：
+  - `httpapi.rs` 在双栈监听下自动将 IPv4-mapped IPv6（`::ffff:a.b.c.d`）解映射回 IPv4，保证本地反代 XFF 信任与按 IP 限流准确生效；支持为带括号 IPv6（如 `[::1]`）直接签发 IP SAN 自签证书。
+  - `node.rs` 控制面客户端与 UDP 回退 DNS 解析升级为同时查询 `A` + `AAAA` 记录并支持 IPv6 DNS 服务器；REALITY `check_dest` 支持带括号 IPv6（如 `[2606:4700::1]:443`）；补齐 XHTTP（H1/H2/H3 Authority）、Hysteria2 QUIC SNI、VLESS 与 XUDP/`sing-mux` 对 IPv6 地址的完整格式化与编码支持。
+
 ## [0.6.1] - 2026-11-28
 
 ### Bug Fixes & Runtime Stability

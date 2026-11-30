@@ -270,7 +270,7 @@ pub fn xhttp_effective_mode(x: &XHTTP, reality_enabled: bool) -> &'static str {
 }
 
 pub fn host_ok(h: &str) -> bool {
-    if h.parse::<IpAddr>().is_ok() {
+    if crate::config::parse_ip_host(h).is_some() {
         return true;
     }
     if h.is_empty() || h.len() > 253 || h.to_ascii_lowercase() != h {
@@ -291,10 +291,32 @@ pub fn host_ok(h: &str) -> bool {
 }
 
 pub fn listen_host(h: &str) -> &str {
-    if h.is_empty() {
-        "127.0.0.1"
-    } else {
-        h
+    let trimmed = h.trim();
+    if trimmed.is_empty() {
+        return "127.0.0.1";
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner;
+        }
+    }
+    trimmed
+}
+
+pub fn listen_overlap_ips(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        // Dual-stack wildcard `::` listens on both IPv4 and IPv6
+        (IpAddr::V6(v6), _) | (_, IpAddr::V6(v6)) if v6.is_unspecified() => true,
+        // IPv4 wildcard `0.0.0.0` overlaps all IPv4 addresses, but coexists with unicast IPv6 (`IPV6_V6ONLY=true`)
+        (IpAddr::V4(v4), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V4(v4))
+            if v4.is_unspecified() =>
+        {
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1368,10 +1390,9 @@ fn parse_short_ids(single: &str, list: &str) -> Result<Vec<[u8; 8]>, String> {
 
 fn check_dest(dest: &str) -> Result<(), String> {
     let dest = dest.trim();
-    let (host, port) = dest
-        .rsplit_once(':')
-        .ok_or_else(|| "REALITY dest must be host:port".to_string())?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let (host, port) = crate::config::split_host_port(dest)
+        .map_err(|_| "REALITY dest must be host:port".to_string())?;
+    let host = host.trim();
     if host.is_empty() {
         return Err("REALITY dest must be host:port".to_string());
     }
@@ -1980,10 +2001,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
             let network = mapping_net(&m.network).to_string();
             for (eh, ep, en) in &listeners {
                 let eip: IpAddr = eh.parse().unwrap();
-                if *en == network
-                    && *ep == m.listen_port
-                    && (ip == eip || ip.is_unspecified() || eip.is_unspecified())
-                {
+                if *en == network && *ep == m.listen_port && listen_overlap_ips(ip, eip) {
                     return bad("overlapping listeners");
                 }
             }
@@ -2122,7 +2140,7 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
         if !m.enabled {
             continue;
         }
-        let domain = if m.target_host.parse::<IpAddr>().is_ok() {
+        let domain = if crate::config::parse_ip_host(&m.target_host).is_some() {
             vec![format!("ip:{}", m.target_host)]
         } else {
             vec![format!("full:{}", m.target_host)]
@@ -2233,7 +2251,7 @@ fn encode_vless_request_into(
     buf.extend_from_slice(&addons);
     buf.push(1); // cmd = TCP
     buf.extend_from_slice(&port.to_be_bytes());
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = crate::config::parse_ip_host(host) {
         match ip {
             IpAddr::V4(v4) => {
                 buf.push(1);
@@ -3254,6 +3272,10 @@ fn bind_tcp_with_retry(addr: &str) -> std::io::Result<std::net::TcpListener> {
     let _ = sock.set_reuse_address(true);
     #[cfg(unix)]
     let _ = sock.set_reuse_port(true);
+    if let SocketAddr::V6(v6) = sa {
+        // `[::]` binds dual-stack (IPv4 + IPv6); specific IPv6 addresses bind v6-only.
+        let _ = sock.set_only_v6(!v6.ip().is_unspecified());
+    }
     sock.bind(&sa.into())?;
     sock.listen(1024)?;
     Ok(sock.into())
@@ -3269,6 +3291,10 @@ fn bind_udp_with_retry(addr: &str) -> std::io::Result<std::net::UdpSocket> {
     let _ = sock.set_reuse_address(true);
     #[cfg(unix)]
     let _ = sock.set_reuse_port(true);
+    if let SocketAddr::V6(v6) = sa {
+        // `[::]` binds dual-stack (IPv4 + IPv6); specific IPv6 addresses bind v6-only.
+        let _ = sock.set_only_v6(!v6.ip().is_unspecified());
+    }
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.bind(&sa.into())?;
@@ -3504,9 +3530,9 @@ async fn connect_outer_vision_inner(
     gw_addr: String,
 ) -> Result<vision::VisionInner, String> {
     let cert_verify_name = if !gw_addr.trim().is_empty() {
-        gw_addr.trim().to_string()
+        crate::config::normalize_ip_host(&gw_addr)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        crate::config::normalize_ip_host(&binding.domain)
     } else {
         "localhost".to_string()
     };
@@ -4035,7 +4061,7 @@ fn start_server_transport(
 
     let mut transport_ln: Option<std::net::TcpListener> = None;
     let mut transport_udp: Option<std::net::UdpSocket> = None;
-    let addr = format!("{}:{}", listen_host(&local.listen_host), local.listen_port);
+    let addr = crate::config::join_host_port(listen_host(&local.listen_host), local.listen_port);
     if local.hysteria2.enabled() || (local.xhttp.enabled() && local.xhttp.http_version == "3") {
         let sock = bind_udp_with_retry(&addr)
             .map_err(|e| format!("bind transport udp {}: {}", addr, e))?;
@@ -4514,7 +4540,7 @@ fn start_server_mapping(
 ) -> Result<ServerMappingHandle, String> {
     let net = mapping_net(&m.network).to_string();
     let host_key = listen_host(&m.listen_host).to_string();
-    let addr = format!("{}:{}", host_key, m.listen_port);
+    let addr = crate::config::join_host_port(&host_key, m.listen_port);
     let listen_key = (host_key, m.listen_port, net.clone(), is_hy2_server);
     let (stop_tx, stop_rx) = watch::channel(false);
     let route = Arc::new(parking_lot::RwLock::new(m.clone()));
@@ -5560,11 +5586,7 @@ fn invalidate_dns_cache(host: &str, port: i64) {
 }
 
 async fn resolve_socket_addrs(host: &str, port: i64) -> Result<Vec<SocketAddr>, String> {
-    let addr_str = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]:{}", host, port)
-    } else {
-        format!("{}:{}", host, port)
-    };
+    let addr_str = crate::config::join_host_port(host, port);
     if let Ok(sa) = addr_str.parse::<SocketAddr>() {
         return Ok(vec![sa]);
     }
@@ -9185,5 +9207,347 @@ mod tests {
         let _ = cli_rt.close();
         let _ = srv_rt.close();
         target_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ipv6_and_dual_stack_tcp_udp_vless_hysteria2_round_trip() {
+        // Reserve free IPv6-capable ports via `[::]:0`
+        let reserve_v6_tcp = || -> i64 {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            let _ = sock.set_only_v6(false);
+            let sa: SocketAddr = "[::]:0".parse().unwrap();
+            sock.bind(&sa.into()).unwrap();
+            let ln: std::net::TcpListener = sock.into();
+            ln.local_addr().unwrap().port() as i64
+        };
+        let reserve_v6_udp = || -> i64 {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            let _ = sock.set_only_v6(false);
+            let sa: SocketAddr = "[::]:0".parse().unwrap();
+            sock.bind(&sa.into()).unwrap();
+            let u: std::net::UdpSocket = sock.into();
+            u.local_addr().unwrap().port() as i64
+        };
+
+        // IPv6 TCP + UDP echo targets on [::1]
+        let tcp_target = TcpListener::bind("[::1]:0").await.unwrap();
+        let tcp_target_port = tcp_target.local_addr().unwrap().port() as i64;
+        let tcp_echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_target.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        let udp_target = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
+        let udp_target_port = udp_target.local_addr().unwrap().port() as i64;
+        let udp_target_c = udp_target.clone();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_target_c.recv_from(&mut buf).await {
+                let _ = udp_target_c.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // 1) VLESS server listening on dual-stack `::` (accepts IPv6 client + dual-stack TCP & UDP mappings)
+        let (dec_cfg, _, _, _) = generate_vless_enc().unwrap();
+        let vless_port = reserve_v6_tcp();
+        let map_tcp_port = reserve_v6_tcp();
+        let map_udp_port = reserve_v6_udp();
+
+        let srv_local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "plain".to_string(),
+            decryption: dec_cfg,
+            listen_host: "::".to_string(),
+            listen_port: vless_port,
+            ..Default::default()
+        };
+        let srv = Node {
+            id: "srv-dual".to_string(),
+            name: "srv-dual".to_string(),
+            role: "server".to_string(),
+            address: "::1".to_string(),
+            port: vless_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-v6".to_string(),
+                name: "v6".to_string(),
+                host: "::1".to_string(),
+                port: vless_port,
+                enabled: true,
+            }],
+            tunnel: srv_local.clone(),
+            ..Default::default()
+        };
+        let mut srv_for_cli = srv.clone();
+        srv_for_cli.tunnel = derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv).unwrap();
+        let cli = Node {
+            id: "cli-dual".to_string(),
+            name: "cli-dual".to_string(),
+            role: "client".to_string(),
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-dual".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            uuid: "550e8400-e29b-41d4-a716-446655440066".to_string(),
+            domain: "dual.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-v6".to_string(),
+        };
+        let m_tcp = Mapping {
+            id: "map-dual-tcp".to_string(),
+            name: "dual-tcp".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            binding_id: bind.id.clone(),
+            connect_endpoint_id: "ep-v6".to_string(),
+            listen_host: "::".to_string(),
+            listen_port: map_tcp_port,
+            target_host: "::1".to_string(),
+            target_port: tcp_target_port,
+            network: "tcp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let m_udp = Mapping {
+            id: "map-dual-udp".to_string(),
+            name: "dual-udp".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            binding_id: bind.id.clone(),
+            connect_endpoint_id: "ep-v6".to_string(),
+            listen_host: "[::]".to_string(),
+            listen_port: map_udp_port,
+            target_host: "::1".to_string(),
+            target_port: udp_target_port,
+            network: "udp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let srv_rt = Runtime::new(srv_local.clone());
+        let cli_rt = Runtime::new(LocalTLS::default());
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv.clone(),
+                nodes: vec![srv.clone()],
+                bindings: vec![bind.clone()],
+                mappings: vec![m_tcp.clone(), m_udp.clone()],
+            })
+            .unwrap();
+        cli_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: cli.clone(),
+                nodes: vec![srv_for_cli],
+                bindings: vec![bind.clone()],
+                mappings: vec![m_tcp.clone(), m_udp.clone()],
+            })
+            .unwrap();
+
+        let mut linked = false;
+        for _ in 0..80 {
+            if srv_rt.linked_bindings().contains(&bind.id)
+                && cli_rt.linked_bindings().contains(&bind.id)
+            {
+                linked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(linked, "VLESS IPv6/dual-stack tunnel did not link");
+
+        // Verify BOTH IPv6 `[::1]` AND IPv4 `127.0.0.1` connect through dual-stack `::` TCP mapping!
+        for connect_addr in [
+            format!("[::1]:{}", map_tcp_port),
+            format!("127.0.0.1:{}", map_tcp_port),
+        ] {
+            let mut s = TcpStream::connect(&connect_addr).await.unwrap_or_else(|e| {
+                panic!("dual-stack tcp connect to {} failed: {}", connect_addr, e)
+            });
+            let msg = format!("dual-tcp-{}", connect_addr);
+            s.write_all(msg.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }
+
+        // Verify BOTH IPv6 `[::1]` AND IPv4 `127.0.0.1` echo through dual-stack `[::]` UDP mapping!
+        for (bind_local, dest_addr) in [
+            ("[::]:0", format!("[::1]:{}", map_udp_port)),
+            ("0.0.0.0:0", format!("127.0.0.1:{}", map_udp_port)),
+        ] {
+            let sock = tokio::net::UdpSocket::bind(bind_local).await.unwrap();
+            sock.connect(&dest_addr).await.unwrap();
+            let msg = format!("dual-udp-{}", dest_addr);
+            sock.send(msg.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("dual-stack udp recv timeout via {}", dest_addr))
+                .unwrap();
+            assert_eq!(&buf[..n], msg.as_bytes());
+        }
+
+        let _ = cli_rt.close();
+        let _ = srv_rt.close();
+
+        // 2) Hysteria2 QUIC server on pure IPv6 `::1` with IPv6 certificate SAN, TCP + UDP mappings
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert("::1");
+        let hy2_port = reserve_v6_udp();
+        let hy2_tcp_port = reserve_v6_tcp();
+        let hy2_udp_port = reserve_v6_udp();
+        let hy2_local = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            transport_security: "tls".to_string(),
+            cert_pem,
+            key_pem,
+            ca_pem,
+            listen_host: "::1".to_string(),
+            listen_port: hy2_port,
+            hysteria2: Hysteria2 {
+                password: "hy2-v6-password".to_string(),
+            },
+            ..Default::default()
+        };
+        let hy2_srv = Node {
+            id: "srv-hy2-v6".to_string(),
+            name: "srv-hy2-v6".to_string(),
+            role: "server".to_string(),
+            address: "::1".to_string(),
+            port: hy2_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-hy2-v6".to_string(),
+                name: "hy2-v6".to_string(),
+                host: "::1".to_string(),
+                port: hy2_port,
+                enabled: true,
+            }],
+            tunnel: hy2_local.clone(),
+            ..Default::default()
+        };
+        let mut hy2_srv_for_cli = hy2_srv.clone();
+        hy2_srv_for_cli.tunnel =
+            derive_client_tunnel(&LocalTLS::default(), &hy2_local, &hy2_srv).unwrap();
+        let hy2_bind = Binding {
+            id: "bind-hy2-v6".to_string(),
+            server_id: hy2_srv.id.clone(),
+            client_id: cli.id.clone(),
+            uuid: "550e8400-e29b-41d4-a716-446655440077".to_string(),
+            domain: "hy2v6.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-hy2-v6".to_string(),
+        };
+        let hy2_m_tcp = Mapping {
+            id: "map-hy2-v6-tcp".to_string(),
+            name: "hy2-v6-tcp".to_string(),
+            server_id: hy2_srv.id.clone(),
+            client_id: cli.id.clone(),
+            binding_id: hy2_bind.id.clone(),
+            connect_endpoint_id: "ep-hy2-v6".to_string(),
+            listen_host: "::1".to_string(),
+            listen_port: hy2_tcp_port,
+            target_host: "::1".to_string(),
+            target_port: tcp_target_port,
+            network: "tcp".to_string(),
+            pool: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let hy2_m_udp = Mapping {
+            id: "map-hy2-v6-udp".to_string(),
+            name: "hy2-v6-udp".to_string(),
+            server_id: hy2_srv.id.clone(),
+            client_id: cli.id.clone(),
+            binding_id: hy2_bind.id.clone(),
+            connect_endpoint_id: "ep-hy2-v6".to_string(),
+            listen_host: "::1".to_string(),
+            listen_port: hy2_udp_port,
+            target_host: "::1".to_string(),
+            target_port: udp_target_port,
+            network: "udp".to_string(),
+            pool: 2,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let hy2_srv_rt = Runtime::new(hy2_local);
+        let hy2_cli_rt = Runtime::new(LocalTLS::default());
+        hy2_srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: hy2_srv.clone(),
+                nodes: vec![hy2_srv.clone()],
+                bindings: vec![hy2_bind.clone()],
+                mappings: vec![hy2_m_tcp.clone(), hy2_m_udp.clone()],
+            })
+            .unwrap();
+        hy2_cli_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: cli,
+                nodes: vec![hy2_srv_for_cli],
+                bindings: vec![hy2_bind.clone()],
+                mappings: vec![hy2_m_tcp, hy2_m_udp],
+            })
+            .unwrap();
+
+        let mut hy2_linked = false;
+        for _ in 0..80 {
+            if hy2_srv_rt.linked_bindings().contains(&hy2_bind.id)
+                && hy2_cli_rt.linked_bindings().contains(&hy2_bind.id)
+            {
+                hy2_linked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(hy2_linked, "Hysteria2 IPv6 tunnel did not link");
+
+        let mut hs = TcpStream::connect(format!("[::1]:{}", hy2_tcp_port))
+            .await
+            .unwrap();
+        hs.write_all(b"hy2-ipv6-tcp-ok").await.unwrap();
+        hs.shutdown().await.unwrap();
+        let mut hgot = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), hs.read_to_end(&mut hgot))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hgot, b"hy2-ipv6-tcp-ok");
+
+        let hu = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        hu.connect(format!("[::1]:{}", hy2_udp_port)).await.unwrap();
+        hu.send(b"hy2-ipv6-udp-ok").await.unwrap();
+        let mut hbuf = [0u8; 256];
+        let hn = tokio::time::timeout(Duration::from_secs(5), hu.recv(&mut hbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&hbuf[..hn], b"hy2-ipv6-udp-ok");
+
+        let _ = hy2_cli_rt.close();
+        let _ = hy2_srv_rt.close();
+        tcp_echo_task.abort();
+        udp_echo_task.abort();
     }
 }

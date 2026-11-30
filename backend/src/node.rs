@@ -171,25 +171,24 @@ impl HttpControlClient {
                     .ok_or_else(|| "missing host in master_addr".to_string())?
                     .to_string();
                 let port = u.port_or_known_default().unwrap_or(80);
-                let connect = if host.contains(':') && !host.starts_with('[') {
-                    format!("[{}]:{}", host, port)
-                } else {
-                    format!("{}:{}", host, port)
-                };
+                let connect = crate::config::join_host_port(&host, port);
                 let hdr_host = if !c.control_server_name.trim().is_empty() {
                     c.control_server_name.trim().to_string()
                 } else {
                     host.clone()
                 };
                 let host_hdr = match u.port() {
-                    Some(p) => format!("{}:{}", hdr_host, p),
-                    None => hdr_host,
+                    Some(p) => crate::config::join_host_port(&hdr_host, p),
+                    None => {
+                        let clean = crate::config::normalize_ip_host(&hdr_host);
+                        if clean.contains(':') {
+                            format!("[{}]", clean)
+                        } else {
+                            clean
+                        }
+                    }
                 };
-                let sni = host
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(&host)
-                    .to_string();
+                let sni = crate::config::normalize_ip_host(&host);
                 let bp = u.path().trim_end_matches('/').to_string();
                 (sch, connect, host_hdr, sni, bp)
             } else {
@@ -203,13 +202,16 @@ impl HttpControlClient {
                     let sni_host = c.control_server_name.trim();
                     match port_only.as_deref() {
                         Some(p) if !p.is_empty() && p != "443" && p != "80" => {
-                            if sni_host.contains(':') && !sni_host.starts_with('[') {
-                                format!("[{}]:{}", sni_host, p)
+                            crate::config::join_host_port(sni_host, p)
+                        }
+                        _ => {
+                            let clean = crate::config::normalize_ip_host(sni_host);
+                            if clean.contains(':') {
+                                format!("[{}]", clean)
                             } else {
-                                format!("{}:{}", sni_host, p)
+                                clean
                             }
                         }
-                        _ => sni_host.to_string(),
                     }
                 } else {
                     raw.to_string()
@@ -218,13 +220,13 @@ impl HttpControlClient {
                     sch,
                     raw.to_string(),
                     host_hdr,
-                    host_only,
+                    crate::config::normalize_ip_host(&host_only),
                     String::new(),
                 )
             };
 
         let server_name = if !c.control_server_name.is_empty() {
-            c.control_server_name.clone()
+            crate::config::normalize_ip_host(&c.control_server_name)
         } else {
             default_sni
         };
@@ -631,29 +633,42 @@ pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAd
         .unwrap_or("443")
         .parse()
         .map_err(|_| ControlError::Transport("invalid port".to_string()))?;
-    if let Ok(ip) = host.parse::< std::net::IpAddr >() {
+    if let Some(ip) = crate::config::parse_ip_host(&host) {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let query = build_dns_a_query(&host)
+    let query_a = build_dns_query(&host, 1)
         .ok_or_else(|| ControlError::Transport("invalid dns host".to_string()))?;
-    for dns_srv in ["119.29.29.29:53", "180.76.76.76:53", "1.1.1.1:53"] {
-        let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+    let query_aaaa = build_dns_query(&host, 28)
+        .ok_or_else(|| ControlError::Transport("invalid dns host".to_string()))?;
+    let mut found: Vec<SocketAddr> = Vec::new();
+    for (bind_addr, dns_srv) in [
+        ("0.0.0.0:0", "119.29.29.29:53"),
+        ("0.0.0.0:0", "180.76.76.76:53"),
+        ("0.0.0.0:0", "1.1.1.1:53"),
+        ("[::]:0", "[2606:4700:4700::1111]:53"),
+        ("[::]:0", "[2400:3200::1]:53"),
+    ] {
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
             continue;
         };
-        if sock.send_to(&query, dns_srv).await.is_err() {
-            continue;
-        }
-        let mut buf = [0u8; 512];
-        if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await
-        {
-            let ips = parse_dns_a_response(&buf[..n]);
-            if !ips.is_empty() {
-                return Ok(ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(std::net::IpAddr::V4(ip), port))
-                    .collect());
+        for query in [&query_a, &query_aaaa] {
+            if sock.send_to(query, dns_srv).await.is_err() {
+                continue;
             }
+            let mut buf = [0u8; 512];
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await
+            {
+                for ip in parse_dns_ip_response(&buf[..n]) {
+                    let sa = SocketAddr::new(ip, port);
+                    if !found.contains(&sa) {
+                        found.push(sa);
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            return Ok(found);
         }
     }
     Err(ControlError::Transport(
@@ -661,13 +676,16 @@ pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAd
     ))
 }
 
-fn build_dns_a_query(domain: &str) -> Option<Vec<u8>> {
+fn build_dns_query(domain: &str, qtype: u16) -> Option<Vec<u8>> {
     let domain = domain.trim_end_matches('.');
     if domain.is_empty() {
         return None;
     }
     let mut pkt = Vec::with_capacity(64);
-    pkt.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let txid = if qtype == 28 { [0x12, 0x35] } else { [0x12, 0x34] };
+    pkt.extend_from_slice(&[
+        txid[0], txid[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
     for label in domain.split('.') {
         let b = label.as_bytes();
         if b.is_empty() || b.len() > 63 {
@@ -677,8 +695,25 @@ fn build_dns_a_query(domain: &str) -> Option<Vec<u8>> {
         pkt.extend_from_slice(b);
     }
     pkt.push(0);
-    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x01]);
     Some(pkt)
+}
+
+#[cfg(test)]
+fn build_dns_a_query(domain: &str) -> Option<Vec<u8>> {
+    build_dns_query(domain, 1)
+}
+
+#[cfg(test)]
+fn parse_dns_a_response(buf: &[u8]) -> Vec<std::net::Ipv4Addr> {
+    parse_dns_ip_response(buf)
+        .into_iter()
+        .filter_map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect()
 }
 
 fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
@@ -703,7 +738,7 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-fn parse_dns_a_response(buf: &[u8]) -> Vec<std::net::Ipv4Addr> {
+fn parse_dns_ip_response(buf: &[u8]) -> Vec<std::net::IpAddr> {
     if buf.len() < 12 || (buf[3] & 0x0F) != 0 {
         return Vec::new();
     }
@@ -735,13 +770,17 @@ fn parse_dns_a_response(buf: &[u8]) -> Vec<std::net::Ipv4Addr> {
         if pos + rdlen > buf.len() {
             break;
         }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            out.push(std::net::Ipv4Addr::new(
+        if rclass == 1 && rtype == 1 && rdlen == 4 {
+            out.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                 buf[pos],
                 buf[pos + 1],
                 buf[pos + 2],
                 buf[pos + 3],
-            ));
+            )));
+        } else if rclass == 1 && rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[pos..pos + 16]);
+            out.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
         }
         pos += rdlen;
     }
@@ -1692,5 +1731,22 @@ mod tests {
         let _ = srv_jh.await;
         let _ = cli_jh.await;
         assert!(ok, "tunnel should work via exported bootstrap_state even when hub is unreachable");
+    }
+
+    #[test]
+    fn test_parse_dns_aaaa_ipv6_response() {
+        // Minimal DNS response for `v6.example.com` with 1 AAAA answer = `fd00:17::6`
+        let q = build_dns_query("v6.example.com", 28).unwrap();
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6] = 0x00;
+        resp[7] = 0x01; // ANCOUNT = 1
+        // Answer: pointer to offset 12 (0xC0, 0x0C), TYPE=AAAA (28), CLASS=IN (1), TTL=60, RDLENGTH=16
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10]);
+        let expected: std::net::Ipv6Addr = "fd00:17::6".parse().unwrap();
+        resp.extend_from_slice(&expected.octets());
+        let ips = parse_dns_ip_response(&resp);
+        assert_eq!(ips, vec![std::net::IpAddr::V6(expected)]);
     }
 }

@@ -588,9 +588,9 @@ pub async fn hy2_connect_session(
     let quic_ep = create_quic_client_endpoint(remote_addr, local)?;
 
     let sni = if !gw_addr.trim().is_empty() {
-        gw_addr.trim().to_string()
+        crate::config::normalize_ip_host(gw_addr)
     } else if !binding.domain.trim().is_empty() {
-        binding.domain.trim().to_string()
+        crate::config::normalize_ip_host(&binding.domain)
     } else {
         "localhost".to_string()
     };

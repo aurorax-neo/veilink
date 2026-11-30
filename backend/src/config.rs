@@ -423,11 +423,30 @@ pub fn split_host_port(addr: &str) -> Result<(String, String), String> {
     Ok((host.to_string(), port.to_string()))
 }
 
+pub fn parse_ip_host(h: &str) -> Option<IpAddr> {
+    let trimmed = h.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    trimmed.parse::<IpAddr>().ok()
+}
+
+pub fn normalize_ip_host(h: &str) -> String {
+    let trimmed = h.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn join_host_port(host: &str, port: impl std::fmt::Display) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
+    let clean = normalize_ip_host(host);
+    if clean.contains(':') && !clean.starts_with('[') {
+        format!("[{clean}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{clean}:{port}")
     }
 }
 
@@ -435,7 +454,7 @@ pub fn valid_listen_host(h: &str) -> bool {
     if h.is_empty() {
         return true;
     }
-    if h.parse::<IpAddr>().is_ok() {
+    if parse_ip_host(h).is_some() {
         return true;
     }
     if h.len() > 253 {

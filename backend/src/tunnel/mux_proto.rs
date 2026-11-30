@@ -59,7 +59,7 @@ pub fn compute_xudp_global_id(peer: SocketAddr, base_key: &[u8; 32]) -> [u8; 8] 
 
 fn append_xray_port_then_address(buf: &mut Vec<u8>, host: &str, port: u16) -> Result<(), String> {
     buf.extend_from_slice(&port.to_be_bytes());
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = crate::config::parse_ip_host(host) {
         match ip {
             IpAddr::V4(v4) => {
                 buf.push(0x01);
@@ -292,7 +292,7 @@ pub async fn write_sing_mux_stream_request<W: AsyncWrite + Unpin>(
     let mut buf = Vec::with_capacity(8 + host.len());
     let flags: u16 = if is_udp { 0x0001 } else { 0x0000 };
     buf.extend_from_slice(&flags.to_be_bytes());
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = crate::config::parse_ip_host(host) {
         match ip {
             IpAddr::V4(v4) => {
                 buf.push(0x01);

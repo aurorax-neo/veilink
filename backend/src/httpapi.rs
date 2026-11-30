@@ -2357,13 +2357,14 @@ fn generation_vless_mode(value: &str, mode: &str) -> Result<String, &'static str
 }
 
 fn valid_generation_host(name: &str) -> bool {
-    if name.parse::<IpAddr>().is_ok() {
+    let clean = config::normalize_ip_host(name);
+    if config::parse_ip_host(&clean).is_some() {
         return true;
     }
-    if name.is_empty() || name.len() > 253 {
+    if clean.is_empty() || clean.len() > 253 {
         return false;
     }
-    for label in name.split('.') {
+    for label in clean.split('.') {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -2379,6 +2380,8 @@ fn valid_generation_host(name: &str) -> bool {
 }
 
 fn generate_certificate(name: &str, days: i32) -> Result<HashMap<String, String>, String> {
+    let clean_name = config::normalize_ip_host(name);
+    let name = clean_name.as_str();
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
 
@@ -2533,11 +2536,21 @@ fn redact_tunnel(mut t: LocalTLS) -> LocalTLS {
     t
 }
 
+fn canonical_peer_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_else(|| v6.to_string()),
+        IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
 fn client_ip(req: &Request<Body>) -> String {
     let host = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
+        .map(|ci| canonical_peer_ip(ci.0.ip()))
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let xff = req
         .headers()
@@ -2550,19 +2563,28 @@ fn client_ip(req: &Request<Body>) -> String {
 /// proxy (`VEILINK_TRUSTED_PROXIES`), and only its last hop: that entry is
 /// appended by the proxy itself and cannot be forged by the client.
 pub(crate) fn resolve_client_ip(peer: &str, xff: Option<&str>) -> String {
-    if !is_trusted_proxy_ip(peer) {
-        return peer.to_string();
+    let norm_peer = peer
+        .parse::<IpAddr>()
+        .map(canonical_peer_ip)
+        .unwrap_or_else(|_| peer.to_string());
+    if !is_trusted_proxy_ip(&norm_peer) {
+        return norm_peer;
     }
     xff.and_then(|v| v.rsplit(',').next())
         .map(str::trim)
-        .filter(|v| v.parse::<std::net::IpAddr>().is_ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| peer.to_string())
+        .and_then(|v| v.parse::<IpAddr>().ok().map(canonical_peer_ip))
+        .unwrap_or(norm_peer)
 }
 
 fn is_trusted_proxy_ip(peer: &str) -> bool {
     if peer == "127.0.0.1" || peer == "::1" {
         return true;
+    }
+    if let Ok(ip) = peer.parse::<IpAddr>() {
+        let canonical = canonical_peer_ip(ip);
+        if canonical == "127.0.0.1" || canonical == "::1" {
+            return true;
+        }
     }
     if let Ok(raw) = std::env::var("VEILINK_TRUSTED_PROXIES") {
         for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -3176,5 +3198,23 @@ mod tests {
         .unwrap();
         assert_eq!(stats_json["offline_nodes"], 1);
         assert_eq!(stats_json["online_nodes"], 0);
+    }
+
+    #[test]
+    fn dual_stack_ipv4_mapped_xff_and_ipv6_cert_generation() {
+        // Dual-stack `[::]` reports IPv4 loopback clients as `::ffff:127.0.0.1`
+        assert_eq!(
+            resolve_client_ip("::ffff:127.0.0.1", Some("1.2.3.4, 2001:db8::9")),
+            "2001:db8::9"
+        );
+        assert_eq!(
+            resolve_client_ip("::ffff:198.51.100.7", Some("10.0.0.1")),
+            "198.51.100.7"
+        );
+        assert!(valid_generation_host("fd00:17::6"));
+        assert!(valid_generation_host("[fd00:17::6]"));
+        let cert = generate_certificate("[fd00:17::6]", 30).unwrap();
+        assert!(cert.get("cert_pem").unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(cert.get("key_pem").unwrap().contains("BEGIN PRIVATE KEY"));
     }
 }
