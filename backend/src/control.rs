@@ -67,6 +67,9 @@ pub struct EventsRequest {
     pub traffic_seq: u64,
     #[serde(default)]
     pub logs: Vec<LogEntry>,
+    /// Mapping ids whose listener could not be bound on this node (isolated failures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_mappings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

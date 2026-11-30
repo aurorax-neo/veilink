@@ -8,6 +8,32 @@ Release。
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-30
+
+### Features
+
+- **单网关多协议并发监听与按映射选路**（`model.rs` / `store.rs` / `master.rs` / `httpapi.rs` / `tunnel/mod.rs` / `NodeEditorDrawer.tsx` / `ProxiesView.tsx` / `nodePayload.ts`）：
+  - 公网网关新增 `Node.tunnels` 多协议监听栈（单网关最多同时配置 `8` 路协议实例），客户端绑定与端口映射同步支持 `tunnel_id` 精确选路，旧版单协议配置自动无损兼容与双向同步（`primary`）。
+  - 放宽同网关跨传输层端口共存规则：完整支持四层传输分离监听（如 `VLESS + REALITY (TCP :443)` 与 `Hysteria2 (UDP :443)` 同端口并存；`XHTTP H3` 在同端口显式启用 TCP 协议时自动释放 TCP 回退监听），同时严格拦截同传输层端口重叠及内置网关与 `master.listen_addr` 的 TCP 端口冲突。
+  - 服务端运行时升级为 `HashMap<String, ServerTransportHandle>` 多协议并发监听器：新增、修改或停用单路协议仅热重载对应协议实例与关联会话，其余协议及活跃转发零中断；控制面下发快照按最小权限原则仅向客户端投影其实际引用的协议公钥与入口凭证，只读角色对全部 `tunnels` 私钥完整脱敏。
+  - 公网网关编辑弹窗升级为多协议标签页工作台：支持添加/切换/启停多协议栈、同端口 TCP+UDP 智能默认分配、实时端口共存/冲突提示，以及按协议复用网关公共连接入口或独立自定义 CDN 入口；新建协议采用不可复用随机 ID（`proto-<ts36>-<rand8>`），杜绝删增协议导致的映射误重绑。
+
+### Bug Fixes & Runtime Resilience
+
+- **单条映射端口冲突隔离、Linux `SO_REUSEPORT` 独占探测与自动自愈**（`tunnel/mod.rs` / `control.rs` / `node.rs` / `store.rs` / `httpapi.rs`）：
+  - Linux 首次绑定新增非 `SO_REUSEPORT` 独占预探测（`ensure_exclusive_bind` + 进程内 `bound_addr_registry`），拒绝外部进程已占用的同端口 `SO_REUSEPORT` 套接字分流劫持，同时保留同进程热重载快速重绑能力。
+  - 将单条端口映射监听失败隔离至 `ServerRuntime.failed_mappings`，不再因单个入站端口被占用而回滚整个公网网关修订或阻塞同网关其它映射的建立与带宽限速热更新；节点通过心跳上报 `failed_mappings`（精准标记对应映射为 `监听启动失败`，兼容旧版 Master 空列表省略序列化，滚动升级建议先升级 Master 再升级节点），并在后台以 `5s` 周期自动重试，端口释放后自动恢复监听。
+- **修复节点在线状态同步饥饿与心跳延迟显示**（`store.rs` / `httpapi.rs` / `ConsoleContext.tsx`）：
+  - 控制面在 `reported_nodes()`、`mapping_statuses()` 与 `compute_stats()` 中对持有活跃长轮询订阅（`g.listeners`）的在线节点实时投影最新在席时间，为 SSE `/api/v1/stream` 补充 `Cache-Control: no-cache, no-transform` 防缓冲头。
+  - 前端拆分 `nodes`、`tunnel` 与 `stats` 独立同步时间戳，消除高频流量统计事件饿死节点状态同步的问题；当高优先级 `state`（`150ms`）事件在 `stats`（`3000ms`）等待窗口内到达时立即重设更快定时器，并对路由跳转与页面唤醒同步请求去重。
+
+### Console UI & Wide-Screen Topology Redesign
+
+- **全站工具栏、分段控制器与状态徽章单行紧凑排版**（`AppShell.tsx` / `Controls.tsx` / `NodesView.tsx` / `ProxiesView.tsx` / `DashboardView.tsx` / `LogsView.tsx` / `AuditView.tsx` / `format.ts` / `app.css`）：
+  - 顶栏新增 `#page-header-slot`（`PageHeaderActions`），将「新建公网网关 / 新建内网节点 / 新建端口映射」等主操作按钮提升至标题栏右侧与「刷新」并排，释放筛选栏横向空间。
+  - 分段筛选器（`.segmented`）与多协议标签栏（`.protocol-tabs`）改为单行不折行（窄屏平滑横向滚动），节点在线文案统一精简为「在线」，在线徽章与心跳时间、隧道状态徽章以及多协议栈紧凑胶囊条全面收敛为单行对齐排布。
+- **宽屏实时反向隧道拓扑图重构**（`TopologyCanvas.tsx`）：引入有界走廊宽度（`maxCorridor`）与微妙点阵舞台背景，将公网网关列与内网节点列在超宽屏下居中聚拢，采用 `52%` 水平切线 S 型贝塞尔曲线、同心单环接入锚点与多连线扇形偏移计数胶囊，彻底消除宽屏下连线过度拉平与端口双圆环杂乱问题。
+
 ## [0.6.4] - 2026-11-30
 
 ### Performance & Control-Plane Optimization

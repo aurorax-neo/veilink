@@ -28,7 +28,7 @@ Veilink 使用 Rust (Tokio 异步运行时) 实现高性能节点与反向多路
 - **实时推送**：管理面内置 HTTP SSE（`/api/v1/events`）实时事件流，节点控制面采用长轮询即时唤醒，前后端统一 `UTC+8` 时区并自动校准服务端时钟偏移。
 - **反向连接**：Client 主动连接 Server，将业务转发到授权目标，无需为 Client 开放入站端口。
 - **TCP/UDP 映射**：映射直接选择 Server 和 Client，连接池大小 Pool 为 `1–32`。
-- **多种传输**：支持私有 VLESS、Hysteria2、TCP mux、XUDP 和 XHTTP，具体组合见[协议参考](#协议与配置参考)。
+- **多种传输与单网关多协议**：支持私有 VLESS（REALITY / Vision / Encryption / XHTTP）、Hysteria2、TCP mux 和 XUDP；单个公网网关可同时启用多达 8 路协议监听（支持如 `TCP REALITY :443` 与 `UDP Hysteria2 :443` 同端口并存），按端口映射自由指定承载协议，具体组合见[协议参考](#协议与配置参考)。
 - **统一部署**：同一镜像包含二进制与 Web 静态资源，用 `master`、`server`、`client` 子命令选择角色。
 
 | 角色 | 职责 | 容器网络 |

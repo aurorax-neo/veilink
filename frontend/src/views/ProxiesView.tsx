@@ -2,11 +2,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeftRight, ArrowRight, Edit3, MoreHorizontal, Plus, Power, Search, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
-import { byNameAndId, endpoint, formatBytes, formatTime, heartbeatOnline, isOfflineNode, nodeName, serverNowMs, stripIpBrackets, triggerHaptic, validateMapping, type Tone } from '../format'
+import {
+  byNameAndId,
+  effectiveServerTunnels,
+  endpoint,
+  formatBytes,
+  formatTime,
+  heartbeatOnline,
+  isOfflineNode,
+  mappingApplyFailed,
+  mappingLinked,
+  nodeName,
+  serverNowMs,
+  stripIpBrackets,
+  triggerHaptic,
+  tunnelConfigBadges,
+  tunnelConfigNet,
+  tunnelConfigShortName,
+  tunnelEntryEndpoints,
+  tunnelEntryLabel,
+  validateMapping,
+  type Tone,
+} from '../format'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
-import { Dropdown, Segmented, Select, Switch } from '../components/ui/Controls'
+import { Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
 import { ActionSheet, AlertDialog, Modal } from '../components/ui/Overlays'
 
 type FilterState = 'all' | 'on' | 'off'
@@ -19,6 +40,7 @@ interface MappingDraft {
   name: string
   serverId: string
   clientId: string
+  tunnelId: string
   connectEndpointId: string
   bandwidthLimit: string
   pool: number
@@ -42,6 +64,7 @@ function mappingToDraft(m: Mapping): MappingDraft {
     name: m.name,
     serverId: m.server_id,
     clientId: m.client_id,
+    tunnelId: m.tunnel_id || '',
     connectEndpointId: m.connect_endpoint_id || '',
     bandwidthLimit,
     pool: m.pool || 1,
@@ -97,6 +120,7 @@ export function ProxiesView() {
     name: '',
     serverId: '',
     clientId: '',
+    tunnelId: '',
     connectEndpointId: '',
     bandwidthLimit: '0',
     pool: 1,
@@ -162,35 +186,61 @@ export function ProxiesView() {
     } catch { /* ignore */ }
   }, [drawerOpen, draft])
 
-  const connectionOptions = useCallback(
+  const tunnelOptions = useCallback(
     (serverId: string) => {
       const srv = servers.find((n) => n.id === serverId)
       if (!srv) return []
-      const list = srv.connect_endpoints?.length
-        ? srv.connect_endpoints
-        : srv.address && srv.port
-          ? [{ id: 'primary', name: '首选地址', host: srv.address, port: srv.port, enabled: true }]
-          : []
-      return list.filter((ep) => ep.enabled)
+      return effectiveServerTunnels(srv).filter((e) => e.enabled)
     },
     [servers],
   )
 
-  const activeConnections = useMemo(() => connectionOptions(draft.serverId), [connectionOptions, draft.serverId])
+  const connectionOptions = useCallback(
+    (serverId: string, tunnelId = '') => {
+      const srv = servers.find((n) => n.id === serverId)
+      if (!srv) return []
+      const entries = effectiveServerTunnels(srv)
+      const selected = tunnelId
+        ? entries.find((e) => e.id === tunnelId && e.enabled)
+        : entries.find((e) => e.enabled)
+      if (!selected) return []
+      return tunnelEntryEndpoints(srv, selected).filter((ep) => ep.enabled)
+    },
+    [servers],
+  )
+
+  const selectedServer = useMemo(() => servers.find((n) => n.id === draft.serverId) || null, [servers, draft.serverId])
+  const activeTunnels = useMemo(() => tunnelOptions(draft.serverId), [tunnelOptions, draft.serverId])
+  const effectiveDraftTunnelId = draft.tunnelId || activeTunnels[0]?.id || ''
+  const missingTunnel = !!draft.tunnelId && !activeTunnels.some((t) => t.id === draft.tunnelId)
+  const activeConnections = useMemo(
+    () => connectionOptions(draft.serverId, effectiveDraftTunnelId),
+    [connectionOptions, draft.serverId, effectiveDraftTunnelId],
+  )
   const missingConnection = !!draft.connectEndpointId && !activeConnections.some((c) => c.id === draft.connectEndpointId)
 
   const openEditor = (mapping?: Mapping) => {
     if (mapping) {
-      setDraft(mappingToDraft(mapping))
+      const next = mappingToDraft(mapping)
+      if (!next.tunnelId) {
+        const srv = servers.find((n) => n.id === next.serverId)
+        if (srv?.tunnels?.length) {
+          next.tunnelId = tunnelOptions(next.serverId)[0]?.id || ''
+        }
+      }
+      setDraft(next)
       setHasSavedDraft(false)
     } else {
-      const firstServer = servers[0]?.id || ''
-      const firstConn = connectionOptions(firstServer)[0]?.id || ''
+      const firstServerObj = servers[0]
+      const firstServer = firstServerObj?.id || ''
+      const firstTunnel = firstServerObj?.tunnels?.length ? tunnelOptions(firstServer)[0]?.id || '' : ''
+      const firstConn = connectionOptions(firstServer, firstTunnel)[0]?.id || ''
       setDraft({
         id: '',
         name: '',
         serverId: firstServer,
         clientId: clients[0]?.id || '',
+        tunnelId: firstTunnel,
         connectEndpointId: firstConn,
         bandwidthLimit: '0',
         pool: 1,
@@ -236,10 +286,13 @@ export function ProxiesView() {
           ? `${numLimit}Mbps`
           : `${Number((numLimit * 1000).toFixed(3))}Kbps`
         : ''
+    const srv = servers.find((n) => n.id === draft.serverId)
+    const tunnelIdPayload = srv?.tunnels?.length ? effectiveDraftTunnelId : draft.tunnelId
     const saved = await api<Mapping>(draft.id ? `/mappings/${encodeURIComponent(draft.id)}` : '/mappings', draft.id ? 'PUT' : 'POST', {
       name: draft.name.trim(),
       server_id: draft.serverId,
       client_id: draft.clientId,
+      ...(tunnelIdPayload ? { tunnel_id: tunnelIdPayload } : {}),
       pool: draft.pool,
       mux: draft.network === 'tcp' && draft.muxType !== '',
       mux_type: draft.network === 'tcp' ? draft.muxType : '',
@@ -324,7 +377,8 @@ export function ProxiesView() {
       if (!heartbeatOnline(onlinePeer, currentNow)) {
         return { text: srvOffline ? '客户端离线' : '服务端离线', tone: 'warn' }
       }
-      if (st?.server?.linked === true && st?.client?.linked === true) {
+      if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad' }
+      if (mappingLinked(st)) {
         return { text: '隧道已连通', tone: 'good' }
       }
       if ((offlinePeer.exported_revision || 0) === 0) {
@@ -333,17 +387,31 @@ export function ProxiesView() {
       return { text: '待建连', tone: 'warn' }
     }
 
+    if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad' }
+    if (mappingLinked(st)) {
+      return { text: '隧道已连通', tone: 'good' }
+    }
     const sOn = heartbeatOnline(srv, currentNow)
     const cOn = heartbeatOnline(cli, currentNow)
     if (!sOn || !cOn) return { text: !sOn && !cOn ? '两端离线' : !sOn ? '服务端离线' : '客户端离线', tone: 'warn' }
     const sDown = st?.server?.linked !== true
     const cDown = st?.client?.linked !== true
-    if (!sDown && !cDown) return { text: '隧道已连通', tone: 'good' }
     if (sDown && cDown) return { text: '待建连', tone: 'warn' }
     return { text: sDown ? '服务端未连通' : '客户端未连通', tone: 'warn' }
   }
 
   const trafficMap = useMemo(() => new Map<string, TrafficRow>(traffic.map((r) => [r.mapping_id, r])), [traffic])
+
+  const resolveMappingTunnel = useCallback(
+    (m: Mapping) => {
+      const srv = nodes.find((n) => n.id === m.server_id)
+      if (!srv) return { multi: false, entry: null }
+      const entries = effectiveServerTunnels(srv).filter((e) => e.enabled)
+      const entry = m.tunnel_id ? entries.find((e) => e.id === m.tunnel_id) || null : entries[0] || null
+      return { multi: entries.length > 1, entry }
+    },
+    [nodes],
+  )
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -352,13 +420,21 @@ export function ProxiesView() {
         if (filter === 'on' && !m.enabled) return false
         if (filter === 'off' && m.enabled) return false
         if (!q) return true
-        return [m.name, m.listen_host, m.target_host, nodeName(nodes, m.server_id), nodeName(nodes, m.client_id)]
+        const { entry } = resolveMappingTunnel(m)
+        return [
+          m.name,
+          m.listen_host,
+          m.target_host,
+          nodeName(nodes, m.server_id),
+          nodeName(nodes, m.client_id),
+          entry ? `${entry.name || ''} ${tunnelConfigShortName(entry.tunnel)}` : '',
+        ]
           .join(' ')
           .toLowerCase()
           .includes(q)
       })
       .sort(byNameAndId)
-  }, [mappings, filter, query, nodes])
+  }, [mappings, filter, query, nodes, resolveMappingTunnel])
 
   const poolOptions = useMemo(
     () => Array.from({ length: 32 }, (_, i) => ({ value: String(i + 1), label: `Pool ${i + 1} 条并发隧道` })),
@@ -374,6 +450,13 @@ export function ProxiesView() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <PageHeaderActions>
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => openEditor()}>
+          <Plus size={15} />
+          <span>{dict.proxies.newMapping}</span>
+        </button>
+      </PageHeaderActions>
+
       <div className="toolbar">
         <Segmented<FilterState>
           ariaLabel="映射状态筛选"
@@ -395,10 +478,6 @@ export function ProxiesView() {
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => openEditor()}>
-          <Plus size={16} />
-          <span>{dict.proxies.newMapping}</span>
-        </button>
       </div>
 
       <div className="panel">
@@ -435,61 +514,84 @@ export function ProxiesView() {
                     const net = (m.network || 'tcp').toUpperCase()
                     return (
                       <tr key={m.id}>
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <strong style={{ fontWeight: 'var(--fw-medium)' }}>{m.name}</strong>
-                            <Badge text={net} tone={net === 'UDP' ? 'purple' : 'accent'} />
+                        <td className="cell-nowrap">
+                          <div className="cell-inline-nowrap">
+                            <strong className="cell-primary-truncate" title={m.name}>{m.name}</strong>
+                            <Badge text={net} tone={net === 'UDP' ? 'purple' : 'accent'} className="badge-sm" />
                           </div>
-                          {m.bandwidth_limit && <div className="cell-sub tabular ltr-force">限速 {m.bandwidth_limit}</div>}
+                          {m.bandwidth_limit && <div className="cell-sub tabular ltr-force cell-nowrap">限速 {m.bandwidth_limit}</div>}
                         </td>
 
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
-                            <span>{nodeName(nodes, m.server_id)}</span>
-                            <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
-                            <span>{nodeName(nodes, m.client_id)}</span>
-                          </div>
-                          <div className="cell-sub">
-                            {m.connect_endpoint_id
-                              ? (() => {
-                                  const ep = connectionOptions(m.server_id).find((c) => c.id === m.connect_endpoint_id)
-                                  return ep ? `${ep.name} · ${endpoint(ep.host, ep.port)}` : '原入口不可用'
-                                })()
-                              : '自动按服务端入口顺序切换'}
-                          </div>
+                        <td className="cell-nowrap">
+                          {(() => {
+                            const { multi, entry } = resolveMappingTunnel(m)
+                            const conns = connectionOptions(m.server_id, m.tunnel_id)
+                            const pinned = m.connect_endpoint_id ? conns.find((c) => c.id === m.connect_endpoint_id) : null
+                            const fallbackEp = conns[0] || null
+                            const epSummary = m.connect_endpoint_id
+                              ? pinned
+                                ? `${pinned.name} · ${endpoint(pinned.host, pinned.port)}`
+                                : '原入口不可用'
+                              : fallbackEp
+                                ? endpoint(fallbackEp.host, fallbackEp.port)
+                                : '默认入口'
+                            return (
+                              <div className="route-pair-cell">
+                                <div className="cell-inline-nowrap" style={{ fontSize: 13 }}>
+                                  <span className="cell-primary-truncate" title={nodeName(nodes, m.server_id)}>
+                                    {nodeName(nodes, m.server_id)}
+                                  </span>
+                                  <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                                  <span className="cell-primary-truncate" title={nodeName(nodes, m.client_id)}>
+                                    {nodeName(nodes, m.client_id)}
+                                  </span>
+                                </div>
+                                <div className="cell-inline-nowrap" style={{ gap: 6 }}>
+                                  {multi && entry && (
+                                    <Badge
+                                      text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
+                                      tone={tunnelConfigNet(entry.tunnel) === 'udp' ? 'purple' : 'info'}
+                                      className="badge-sm"
+                                    />
+                                  )}
+                                  <span className="cell-sub mono tabular ltr-force cell-nowrap">{epSummary}</span>
+                                </div>
+                              </div>
+                            )
+                          })()}
                         </td>
 
-                        <td>
-                          <div className="mono tabular ltr-force" style={{ fontSize: 12.5 }}>
+                        <td className="cell-nowrap">
+                          <div className="mono tabular ltr-force cell-nowrap" style={{ fontSize: 12.5 }}>
                             {endpoint(m.listen_host, m.listen_port)}
                           </div>
-                          <div className="cell-sub mono tabular ltr-force">
+                          <div className="cell-sub mono tabular ltr-force cell-nowrap">
                             → {endpoint(m.target_host, m.target_port)}
                           </div>
                         </td>
 
-                        <td>
+                        <td className="cell-nowrap">
                           <div className="tabular" style={{ fontSize: 13 }}>Pool {m.pool || 1}</div>
-                          <div className="cell-sub">
-                            {m.network === 'udp' ? 'XUDP' : m.mux ? m.mux_type || 'smux' : 'mux 关闭'}
+                          <div className="cell-sub cell-nowrap">
+                            {m.network === 'udp' ? 'XUDP' : m.mux ? m.mux_type || 'smux' : '直通'}
                           </div>
                         </td>
 
-                        <td>
+                        <td className="cell-nowrap">
                           <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
                         </td>
 
-                        <td style={{ minWidth: 168 }}>
+                        <td className="cell-nowrap" style={{ minWidth: 196 }}>
                           {!m.enabled ? (
                             <span className="cell-sub">—</span>
                           ) : !trafficLoaded ? (
                             <span className="cell-sub">读取中…</span>
                           ) : tRow?.reported_at ? (
                             <div style={{ display: 'grid', gap: 2 }}>
-                              <div className="tabular ltr-force" style={{ fontSize: 12.5 }}>
+                              <div className="tabular ltr-force cell-nowrap" style={{ fontSize: 12.5 }}>
                                 ↑ {formatBytes(tRow.up_bytes)} / ↓ {formatBytes(tRow.down_bytes)}
                               </div>
-                              <div className="cell-sub tabular">{formatTime(tRow.reported_at)}</div>
+                              <div className="cell-sub tabular cell-nowrap">{formatTime(tRow.reported_at)}</div>
                             </div>
                           ) : (
                             <span className="cell-sub">尚无流量上报</span>
@@ -571,8 +673,17 @@ export function ProxiesView() {
                     </div>
 
                     <div className="mobile-card-meta">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, flexWrap: 'wrap' }}>
                         <span>{nodeName(nodes, m.server_id)}</span>
+                        {(() => {
+                          const { multi, entry } = resolveMappingTunnel(m)
+                          return multi && entry ? (
+                            <Badge
+                              text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
+                              tone={tunnelConfigNet(entry.tunnel) === 'udp' ? 'purple' : 'info'}
+                            />
+                          ) : null
+                        })()}
                         <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
                         <span>{nodeName(nodes, m.client_id)}</span>
                       </div>
@@ -651,8 +762,16 @@ export function ProxiesView() {
               disabled={!servers.length}
               options={servers.map((n) => ({ value: n.id, label: n.name }))}
               onChange={(serverId) => {
-                const nextConns = connectionOptions(serverId)
-                setDraft((p) => ({ ...p, serverId, connectEndpointId: nextConns[0]?.id || '' }))
+                const srvObj = servers.find((n) => n.id === serverId)
+                const nextTunnels = tunnelOptions(serverId)
+                const nextTunnelId = srvObj?.tunnels?.length ? nextTunnels[0]?.id || '' : ''
+                const nextConns = connectionOptions(serverId, nextTunnelId)
+                setDraft((p) => ({
+                  ...p,
+                  serverId,
+                  tunnelId: nextTunnelId,
+                  connectEndpointId: nextConns[0]?.id || '',
+                }))
               }}
             />
           </div>
@@ -667,6 +786,39 @@ export function ProxiesView() {
             />
           </div>
         </div>
+
+        {(activeTunnels.length > 1 || missingTunnel) ? (
+          <div className="field">
+            <span className="field-label">转发协议入口</span>
+            <Select
+              ariaLabel="选择转发协议入口"
+              value={effectiveDraftTunnelId}
+              disabled={!activeTunnels.length}
+              options={activeTunnels.map((entry) => ({
+                value: entry.id,
+                label: tunnelEntryLabel(entry, selectedServer?.port),
+              }))}
+              onChange={(tunnelId) => {
+                const nextConns = connectionOptions(draft.serverId, tunnelId)
+                setDraft((p) => ({
+                  ...p,
+                  tunnelId,
+                  connectEndpointId: nextConns[0]?.id || '',
+                }))
+              }}
+            />
+            {missingTunnel && <InlineAlert message="原转发协议入口已停用或移除，请重新选择后保存。" />}
+          </div>
+        ) : activeTunnels.length === 1 ? (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <span className="field-help">当前网关转发协议</span>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              {tunnelConfigBadges(activeTunnels[0].tunnel).map((b) => (
+                <Badge key={b.text} text={b.text} tone={b.tone} />
+              ))}
+            </div>
+          </div>
+        ) : null}
 
         <div className="field">
           <span className="field-label">连接入口</span>

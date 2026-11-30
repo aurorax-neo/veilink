@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::model::{Binding, ConnectEndpoint, LocalTLS, Mapping, Node, Snapshot};
+use crate::model::{
+    Binding, ConnectEndpoint, LocalTLS, Mapping, Node, Snapshot, TunnelEntry, DEFAULT_TUNNEL_ID,
+    MAX_SERVER_TUNNELS,
+};
 use crate::{auth, config, dbbackup, tunnel};
 
 pub const SCHEMA_VERSION: i64 = 6;
@@ -223,6 +226,7 @@ struct StoreInner {
     traffic: HashMap<String, TrafficNode>,
     mapping_acks: HashMap<String, HashMap<String, MappingAck>>,
     links: HashMap<String, HashSet<String>>,
+    mapping_failures: HashMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -318,6 +322,7 @@ impl Store {
                 traffic: HashMap::new(),
                 mapping_acks: HashMap::new(),
                 links: HashMap::new(),
+                mapping_failures: HashMap::new(),
             })),
         })
     }
@@ -360,6 +365,7 @@ impl Store {
                 traffic: HashMap::new(),
                 mapping_acks: HashMap::new(),
                 links: HashMap::new(),
+                mapping_failures: HashMap::new(),
             })),
         })
     }
@@ -457,10 +463,20 @@ impl Store {
     pub fn reported_nodes(&self) -> Result<Vec<ReportedNode>, StoreError> {
         let g = self.inner.lock();
         let st = load_from_conn(&g.db.lock())?;
+        let now = Utc::now().timestamp();
+        let active_listeners: HashSet<&str> =
+            g.listeners.values().map(|(nid, _)| nid.as_str()).collect();
         let mut out: Vec<ReportedNode> = st
             .nodes
             .into_values()
-            .map(|n| {
+            .map(|mut n| {
+                if !n.revoked
+                    && !n.is_offline()
+                    && n.last_seen > 0
+                    && active_listeners.contains(n.id.as_str())
+                {
+                    n.last_seen = n.last_seen.max(now);
+                }
                 let sw = g.software.get(&n.id).cloned().unwrap_or_default();
                 ReportedNode {
                     node: n,
@@ -561,11 +577,12 @@ impl Store {
                     ep.host = config::normalize_ip_host(&ep.host);
                 }
                 if n.role == "client"
-                    && (n.tunnel != LocalTLS::default() || n.client_tunnel.is_some())
+                    && (n.tunnel != LocalTLS::default()
+                        || n.client_tunnel.is_some()
+                        || !n.tunnels.is_empty())
                 {
                     return Err(StoreError::Invalid(String::new()));
                 }
-                validate_tunnel(&n.role, &n.tunnel)?;
                 if n.name.is_empty()
                     || n.name.len() > 128
                     || (n.role != "server" && n.role != "client")
@@ -573,6 +590,52 @@ impl Store {
                     return Err(StoreError::Invalid(String::new()));
                 }
                 if n.role == "server" {
+                    if !n.tunnels.is_empty() {
+                        if n.tunnels.len() > MAX_SERVER_TUNNELS {
+                            return Err(StoreError::Invalid(String::new()));
+                        }
+                        if n.address.is_empty() {
+                            if let Some(ep) = n
+                                .connect_endpoints
+                                .iter()
+                                .find(|ep| ep.enabled)
+                                .or_else(|| n.connect_endpoints.first())
+                            {
+                                n.address = config::normalize_ip_host(&ep.host);
+                            } else if let Some(ep) = n
+                                .tunnels
+                                .iter()
+                                .filter(|t| t.enabled)
+                                .flat_map(|t| t.connect_endpoints.iter())
+                                .find(|ep| ep.enabled)
+                            {
+                                n.address = config::normalize_ip_host(&ep.host);
+                            }
+                        }
+                        if n.port == 0 {
+                            if let Some(ep) = n
+                                .connect_endpoints
+                                .iter()
+                                .find(|ep| ep.enabled)
+                                .or_else(|| n.connect_endpoints.first())
+                            {
+                                n.port = ep.port;
+                            } else if let Some(first_en) = n.tunnels.iter().find(|t| t.enabled) {
+                                if first_en.tunnel.listen_port > 0 {
+                                    n.port = first_en.tunnel.listen_port;
+                                } else if let Some(ep) = first_en
+                                    .connect_endpoints
+                                    .iter()
+                                    .find(|ep| ep.enabled)
+                                    .or_else(|| first_en.connect_endpoints.first())
+                                {
+                                    n.port = ep.port;
+                                }
+                            }
+                        }
+                    } else {
+                        validate_tunnel(&n.role, &n.tunnel)?;
+                    }
                     if !host_ok(&n.address)
                         || !(1..=65535).contains(&n.port)
                         || validate_connect_endpoints(&n).is_err()
@@ -580,7 +643,13 @@ impl Store {
                         return Err(StoreError::Invalid(String::new()));
                     }
                     n.connect_endpoints = connect_endpoints(&n);
+                } else {
+                    validate_tunnel(&n.role, &n.tunnel)?;
                 }
+                let old_was_legacy_single = st
+                    .nodes
+                    .get(&n.id)
+                    .is_some_and(|old| old.role == "server" && old.tunnels.is_empty());
                 if let Some(old) = st.nodes.get(&n.id).cloned() {
                     if old.role != n.role || old.revoked {
                         return Err(StoreError::Invalid(String::new()));
@@ -632,18 +701,36 @@ impl Store {
                     st.secrets.remove(&enrollment_token_key(&n.id));
                 }
                 if n.role == "server" {
-                    if !n.tunnel.reality.private_key.is_empty() {
-                        let public =
-                            crate::model::derive_x25519_public(&n.tunnel.reality.private_key);
-                        if !n.tunnel.reality.public_key.is_empty()
-                            && n.tunnel.reality.public_key != public
+                    if !n.tunnels.is_empty() {
+                        normalize_and_derive_server_tunnels(&mut n)?;
+                        if old_was_legacy_single
+                            && n.tunnels.iter().any(|t| t.id == DEFAULT_TUNNEL_ID)
                         {
-                            return Err(StoreError::Invalid(String::new()));
+                            for b in st.bindings.values_mut() {
+                                if b.server_id == n.id && b.tunnel_id.is_empty() {
+                                    b.tunnel_id = DEFAULT_TUNNEL_ID.to_string();
+                                }
+                            }
+                            for m in st.mappings.values_mut() {
+                                if m.server_id == n.id && m.tunnel_id.is_empty() {
+                                    m.tunnel_id = DEFAULT_TUNNEL_ID.to_string();
+                                }
+                            }
                         }
-                        n.tunnel.reality.public_key = public;
+                    } else {
+                        if !n.tunnel.reality.private_key.is_empty() {
+                            let public =
+                                crate::model::derive_x25519_public(&n.tunnel.reality.private_key);
+                            if !n.tunnel.reality.public_key.is_empty()
+                                && n.tunnel.reality.public_key != public
+                            {
+                                return Err(StoreError::Invalid(String::new()));
+                            }
+                            n.tunnel.reality.public_key = public;
+                        }
+                        let paired = client_template(&n)?;
+                        n.client_tunnel = paired;
                     }
-                    let paired = client_template(&n)?;
-                    n.client_tunnel = paired;
                 }
                 n.revoked = false;
                 st.nodes.insert(n.id.clone(), n.clone());
@@ -680,6 +767,7 @@ impl Store {
             let nid = final_node.id.clone();
             g.software.remove(&nid);
             g.links.remove(&nid);
+            g.mapping_failures.remove(&nid);
             g.traffic.remove(&nid);
             g.pending_refresh.remove(&nid);
             g.refresh_waiting.remove(&nid);
@@ -759,6 +847,7 @@ impl Store {
             g.software.remove(id);
             if remove {
                 g.links.remove(id);
+                g.mapping_failures.remove(id);
                 g.traffic.remove(id);
                 g.pending_refresh.remove(id);
                 g.refresh_waiting.remove(id);
@@ -1141,6 +1230,21 @@ impl Store {
         failed: bool,
         software: SoftwareReport,
     ) -> Result<(i64, bool), StoreError> {
+        self.heartbeat_report(id, credential, applied, failed, &[], software)
+    }
+
+    /// Records a node heartbeat. `failed` means the whole desired revision could not be applied;
+    /// `failed_mappings` lists individual mappings whose listener could not be bound while the
+    /// rest of the revision applied fine (isolated failures, e.g. a port held by another process).
+    pub fn heartbeat_report(
+        &self,
+        id: &str,
+        credential: &str,
+        applied: i64,
+        failed: bool,
+        failed_mappings: &[String],
+        software: SoftwareReport,
+    ) -> Result<(i64, bool), StoreError> {
         let mut g = self.inner.lock();
         let mut st = {
             let conn = g.db.lock();
@@ -1165,18 +1269,34 @@ impl Store {
         }
         let refreshed = g.refresh_waiting.remove(id);
         let now = Utc::now().timestamp();
+        let mapping_failures: BTreeSet<String> = failed_mappings
+            .iter()
+            .filter(|mid| {
+                st.mappings
+                    .get(mid.as_str())
+                    .is_some_and(|m| m.enabled && m.server_id == id)
+            })
+            .cloned()
+            .collect();
         let error = if failed {
             "runtime configuration application failed".to_string()
+        } else if !mapping_failures.is_empty() {
+            format!(
+                "port mapping listener failed to start ({})",
+                mapping_failures.len()
+            )
         } else {
             String::new()
         };
+        let failures_changed = g.mapping_failures.get(id).map_or(!mapping_failures.is_empty(), |prev| prev != &mapping_failures);
         let came_online = n.last_seen <= 0 || now - n.last_seen >= 90;
         let software_changed = g.software.get(id) != Some(&software);
         let state_changed = refreshed
             || came_online
             || n.applied_revision != applied
             || n.error != error
-            || software_changed;
+            || software_changed
+            || failures_changed;
         // Skip rewriting the whole state when nothing but a fresh last_seen changed;
         // the debounce stays well inside the 30s/90s online windows.
         let unchanged = !refreshed
@@ -1203,7 +1323,15 @@ impl Store {
             let policy = mapping_policy(&st, m);
             let entry = g.mapping_acks.entry(mid.clone()).or_default();
             let old = entry.get(id).cloned().unwrap_or_default();
-            if !failed && applied == desired {
+            if mapping_failures.contains(mid) {
+                entry.insert(
+                    id.to_string(),
+                    MappingAck {
+                        policy,
+                        failed: true,
+                    },
+                );
+            } else if !failed && applied == desired {
                 entry.insert(
                     id.to_string(),
                     MappingAck {
@@ -1220,6 +1348,11 @@ impl Store {
                     },
                 );
             }
+        }
+        if mapping_failures.is_empty() {
+            g.mapping_failures.remove(id);
+        } else {
+            g.mapping_failures.insert(id.to_string(), mapping_failures);
         }
         let _ = g.heartbeat_tx.send(id.to_string());
         Ok((desired, state_changed))
@@ -1413,13 +1546,17 @@ impl Store {
         let st = load_from_conn(&g.db.lock())?;
         let mut out = BTreeMap::new();
         let now = Utc::now().timestamp();
+        let active_listeners: HashSet<&str> =
+            g.listeners.values().map(|(nid, _)| nid.as_str()).collect();
         for (id, m) in &st.mappings {
             let policy = mapping_policy(&st, m);
             let online_binding_linked = |node_id: &str| -> bool {
                 let Some(n) = st.nodes.get(node_id) else {
                     return false;
                 };
-                if n.revoked || n.disabled || n.is_offline() || n.last_seen <= 0 || now - n.last_seen >= 90 {
+                let alive =
+                    n.last_seen > 0 && ((now - n.last_seen) < 90 || active_listeners.contains(node_id));
+                if n.revoked || n.disabled || n.is_offline() || !alive {
                     return false;
                 }
                 g.links
@@ -1492,6 +1629,7 @@ impl Store {
     pub fn save_mapping(&self, mut m: Mapping) -> Result<Mapping, StoreError> {
         m.listen_host = config::normalize_ip_host(&m.listen_host);
         m.target_host = config::normalize_ip_host(&m.target_host);
+        m.tunnel_id = m.tunnel_id.trim().to_string();
         m.bandwidth_limit = m.bandwidth_limit.trim().to_string();
         if let Ok(0) = crate::model::bandwidth_bytes(&m.bandwidth_limit) {
             m.bandwidth_limit.clear();
@@ -1523,11 +1661,20 @@ impl Store {
                 return Err(StoreError::Invalid(String::new()));
             }
             let srv = st.nodes.get(&m.server_id).unwrap();
-            if !valid_endpoint_selection(srv, &m.connect_endpoint_id) {
+            let Some((resolved_tid, entry)) = resolve_server_tunnel(srv, &m.tunnel_id) else {
+                return Err(StoreError::Invalid(String::new()));
+            };
+            let projected = project_server_tunnel(srv, &entry);
+            if !valid_endpoint_selection(&projected, &m.connect_endpoint_id) {
                 return Err(StoreError::Invalid(String::new()));
             }
+            if srv.tunnels.is_empty() {
+                m.tunnel_id.clear();
+            } else {
+                m.tunnel_id = resolved_tid;
+            }
             for b in st.bindings.values() {
-                if mapping_matches_binding(&m, b) {
+                if mapping_matches_binding(srv, &m, b) {
                     m.binding_id = b.id.clone();
                     break;
                 }
@@ -1537,6 +1684,7 @@ impl Store {
                     st,
                     key,
                     &m.server_id,
+                    &m.tunnel_id,
                     &m.client_id,
                     &m.connect_endpoint_id,
                 )?;
@@ -1935,7 +2083,7 @@ fn load_from_conn(conn: &Connection) -> Result<State, StoreError> {
     })?;
     for node in st.nodes.values() {
         if node.role == "server" {
-            public_tunnel(node).map_err(|e| {
+            validate_server_node_tunnels(node).map_err(|e| {
                 StoreError::Other(format!(
                     "unsupported persisted configuration: server {:?} has invalid or custom client_tunnel: {e}; back up before explicitly resetting obsolete data",
                     node.id
@@ -1968,8 +2116,12 @@ fn authorized(conn: &Connection, st: &State, id: &str, credential: &str) -> bool
 fn build_snapshot_from_state(st: &State, key: &[u8], id: &str) -> Result<Snapshot, StoreError> {
     let mut current_node = st.nodes.get(id).cloned().ok_or(StoreError::Auth)?;
     current_node.client_tunnel = None;
+    for t in &mut current_node.tunnels {
+        t.client_tunnel = None;
+    }
     if current_node.role == "client" {
         current_node.tunnel = LocalTLS::default();
+        current_node.tunnels.clear();
     }
     let mut out = Snapshot {
         revision: current_node.desired_revision,
@@ -1981,7 +2133,7 @@ fn build_snapshot_from_state(st: &State, key: &[u8], id: &str) -> Result<Snapsho
     if current_node.disabled {
         return Ok(out);
     }
-    let mut peers = BTreeMap::new();
+    let mut peers: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     for (bid, b) in &st.bindings {
         let Some(a) = st.nodes.get(&b.server_id) else {
             continue;
@@ -1997,7 +2149,11 @@ fn build_snapshot_from_state(st: &State, key: &[u8], id: &str) -> Result<Snapsho
         {
             continue;
         }
-        if !valid_endpoint_selection(a, &b.connect_endpoint_id) {
+        let Some((eff_tid, entry)) = resolve_server_tunnel(a, &b.tunnel_id) else {
+            return Err(StoreError::Invalid(String::new()));
+        };
+        let projected = project_server_tunnel(a, &entry);
+        if !valid_endpoint_selection(&projected, &b.connect_endpoint_id) {
             return Err(StoreError::Invalid(String::new()));
         }
         let secret = st
@@ -2006,27 +2162,67 @@ fn build_snapshot_from_state(st: &State, key: &[u8], id: &str) -> Result<Snapsho
             .ok_or_else(|| StoreError::Invalid(String::new()))?;
         let mut b_copy = b.clone();
         b_copy.uuid = auth::open(key, secret)?;
+        if !a.tunnels.is_empty() && b_copy.tunnel_id.is_empty() {
+            b_copy.tunnel_id = eff_tid.clone();
+        }
         out.bindings.push(b_copy.clone());
-        peers.insert(b.server_id.clone(), true);
+        peers
+            .entry(b.server_id.clone())
+            .or_default()
+            .insert(eff_tid.clone());
         for m in st.mappings.values() {
             if m.binding_id == *bid {
-                if !mapping_matches_binding(m, &b_copy) {
+                if !mapping_matches_binding(a, m, &b_copy) {
                     return Err(StoreError::Invalid(String::new()));
                 }
-                out.mappings.push(m.clone());
+                let mut m_copy = m.clone();
+                if !a.tunnels.is_empty() && m_copy.tunnel_id.is_empty() {
+                    m_copy.tunnel_id = eff_tid.clone();
+                }
+                out.mappings.push(m_copy);
             }
         }
     }
-    for peer_id in peers.keys() {
+    for (peer_id, active_tids) in &peers {
         let mut peer_node = st
             .nodes
             .get(peer_id)
             .cloned()
             .ok_or_else(|| StoreError::Invalid(String::new()))?;
         if id != peer_id {
-            peer_node.tunnel = public_tunnel(&peer_node)?;
-            peer_node.tunnel.listen_host.clear();
-            peer_node.tunnel.listen_port = 0;
+            if !peer_node.tunnels.is_empty() {
+                let raw_tunnels = peer_node.tunnels.clone();
+                let mut pub_tunnels = Vec::new();
+                for mut entry in raw_tunnels {
+                    if !entry.enabled || !active_tids.contains(&entry.id) {
+                        continue;
+                    }
+                    let projected = project_server_tunnel(&peer_node, &entry);
+                    let mut pub_tun = public_tunnel(&projected)?;
+                    pub_tun.listen_host.clear();
+                    pub_tun.listen_port = 0;
+                    entry.tunnel = pub_tun;
+                    entry.client_tunnel = None;
+                    entry.connect_endpoints = projected.connect_endpoints;
+                    pub_tunnels.push(entry);
+                }
+                if let Some(first_pub) = pub_tunnels.first() {
+                    peer_node.tunnel = first_pub.tunnel.clone();
+                } else {
+                    peer_node.tunnel = public_tunnel(&peer_node)?;
+                    peer_node.tunnel.listen_host.clear();
+                    peer_node.tunnel.listen_port = 0;
+                }
+                peer_node.tunnels = pub_tunnels;
+            } else {
+                peer_node.tunnel = public_tunnel(&peer_node)?;
+                peer_node.tunnel.listen_host.clear();
+                peer_node.tunnel.listen_port = 0;
+            }
+        } else {
+            for t in &mut peer_node.tunnels {
+                t.client_tunnel = None;
+            }
         }
         peer_node.client_tunnel = None;
         out.nodes.push(peer_node);
@@ -2070,6 +2266,12 @@ fn node_runtime_config(mut n: Node) -> Node {
     n.error.clear();
     for ep in &mut n.connect_endpoints {
         ep.name.clear();
+    }
+    for t in &mut n.tunnels {
+        t.name.clear();
+        for ep in &mut t.connect_endpoints {
+            ep.name.clear();
+        }
     }
     n
 }
@@ -2137,13 +2339,18 @@ fn reconcile_offline_export_states(st: &mut State, key: &[u8]) {
     }
 }
 
-fn server_client_config_equal(a: &Node, b: &Node) -> bool {
-    let a = node_runtime_config(a.clone());
-    let b = node_runtime_config(b.clone());
-    a.address == b.address
-        && a.port == b.port
-        && a.connect_endpoints == b.connect_endpoints
-        && a.client_tunnel == b.client_tunnel
+fn server_binding_client_config(
+    srv: &Node,
+    tunnel_id: &str,
+) -> Option<(String, i64, Vec<ConnectEndpoint>, Option<LocalTLS>)> {
+    let (_, entry) = resolve_server_tunnel(srv, tunnel_id)?;
+    let projected = node_runtime_config(project_server_tunnel(srv, &entry));
+    Some((
+        projected.address,
+        projected.port,
+        projected.connect_endpoints,
+        projected.client_tunnel,
+    ))
 }
 
 fn binding_peers(st: &State, node_id: &str) -> HashSet<String> {
@@ -2231,15 +2438,21 @@ fn affected_nodes(before: &State, after: &State) -> HashSet<String> {
             if node_config_equal(old, next) {
                 continue;
             }
-            if old.revoked != next.revoked
-                || old.disabled != next.disabled
-                || (old.role == "server" && !server_client_config_equal(old, next))
-            {
+            if old.revoked != next.revoked || old.disabled != next.disabled {
                 for peer in binding_peers(before, id) {
                     affected.insert(peer);
                 }
                 for peer in binding_peers(after, id) {
                     affected.insert(peer);
+                }
+            } else if old.role == "server" {
+                for b in before.bindings.values().chain(after.bindings.values()) {
+                    if &b.server_id == id
+                        && server_binding_client_config(old, &b.tunnel_id)
+                            != server_binding_client_config(next, &b.tunnel_id)
+                    {
+                        affected.insert(b.client_id.clone());
+                    }
                 }
             }
         } else {
@@ -2262,8 +2475,13 @@ fn mapping_policy(st: &State, m: &Mapping) -> String {
     let srv = st
         .nodes
         .get(&m.server_id)
-        .cloned()
-        .map(node_runtime_config)
+        .map(|raw_srv| {
+            if let Some((_, entry)) = resolve_server_tunnel(raw_srv, &b.tunnel_id) {
+                node_runtime_config(project_server_tunnel(raw_srv, &entry))
+            } else {
+                node_runtime_config(raw_srv.clone())
+            }
+        })
         .unwrap_or_default();
     let cli = st
         .nodes
@@ -2321,10 +2539,10 @@ fn valid_endpoint_selection(n: &Node, id: &str) -> bool {
     matches == 1 && valid
 }
 
-fn validate_connect_endpoints(n: &Node) -> Result<(), StoreError> {
+fn validate_connect_endpoints_list(list: &[ConnectEndpoint]) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let mut enabled = 0usize;
-    for ep in connect_endpoints(n) {
+    for ep in list {
         if ep.id.is_empty()
             || ep.id.len() > 128
             || !seen.insert(ep.id.clone())
@@ -2340,6 +2558,219 @@ fn validate_connect_endpoints(n: &Node) -> Result<(), StoreError> {
         }
     }
     if enabled == 0 {
+        return Err(StoreError::Invalid(String::new()));
+    }
+    Ok(())
+}
+
+fn validate_connect_endpoints(n: &Node) -> Result<(), StoreError> {
+    validate_connect_endpoints_list(&connect_endpoints(n))
+}
+
+pub(crate) fn tunnel_transport_net(t: &LocalTLS) -> &'static str {
+    if t.hysteria2.enabled() || (t.xhttp.enabled() && t.xhttp.http_version == "3") {
+        "udp"
+    } else {
+        "tcp"
+    }
+}
+
+pub(crate) fn tunnel_connect_endpoints(n: &Node, entry: &TunnelEntry) -> Vec<ConnectEndpoint> {
+    if !entry.connect_endpoints.is_empty() {
+        return entry.connect_endpoints.clone();
+    }
+    let mut base = connect_endpoints(n);
+    if !n.tunnels.is_empty() && entry.tunnel.listen_port > 0 {
+        for ep in &mut base {
+            ep.port = entry.tunnel.listen_port;
+        }
+    }
+    base
+}
+
+pub(crate) fn project_server_tunnel(n: &Node, entry: &TunnelEntry) -> Node {
+    let eps = tunnel_connect_endpoints(n, entry);
+    let primary_ep = eps.iter().find(|ep| ep.enabled).or_else(|| eps.first());
+    let mut projected = n.clone();
+    projected.tunnels.clear();
+    projected.tunnel = entry.tunnel.clone();
+    projected.client_tunnel = entry.client_tunnel.clone();
+    if let Some(ep) = primary_ep {
+        projected.address = ep.host.clone();
+        projected.port = ep.port;
+    } else if entry.tunnel.listen_port > 0 {
+        projected.port = entry.tunnel.listen_port;
+    }
+    projected.connect_endpoints = eps;
+    projected
+}
+
+pub(crate) fn resolve_server_tunnel(srv: &Node, tunnel_id: &str) -> Option<(String, TunnelEntry)> {
+    if srv.role != "server" {
+        return None;
+    }
+    if !srv.tunnels.is_empty() {
+        if tunnel_id.is_empty() {
+            let first = srv.tunnels.iter().find(|t| t.enabled)?;
+            return Some((first.id.clone(), first.clone()));
+        }
+        let mut found: Option<&TunnelEntry> = None;
+        for entry in &srv.tunnels {
+            if entry.id == tunnel_id {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(entry);
+            }
+        }
+        let entry = found?;
+        if !entry.enabled {
+            return None;
+        }
+        return Some((entry.id.clone(), entry.clone()));
+    }
+    if tunnel_id.is_empty() || tunnel_id == DEFAULT_TUNNEL_ID {
+        return Some((
+            DEFAULT_TUNNEL_ID.to_string(),
+            TunnelEntry {
+                id: DEFAULT_TUNNEL_ID.to_string(),
+                name: String::new(),
+                enabled: true,
+                tunnel: srv.tunnel.clone(),
+                client_tunnel: srv.client_tunnel.clone(),
+                connect_endpoints: Vec::new(),
+            },
+        ));
+    }
+    None
+}
+
+fn normalize_and_derive_server_tunnels(n: &mut Node) -> Result<(), StoreError> {
+    if n.tunnels.is_empty() || n.tunnels.len() > MAX_SERVER_TUNNELS {
+        return Err(StoreError::Invalid(String::new()));
+    }
+    let multi = n.tunnels.len() > 1;
+    let mut seen_ids = HashSet::new();
+    let mut enabled_count = 0usize;
+    let base_node = n.clone();
+    for entry in &mut n.tunnels {
+        entry.id = entry.id.trim().to_string();
+        entry.name = entry.name.trim().to_string();
+        if !tunnel::identifier_ok(&entry.id)
+            || !seen_ids.insert(entry.id.clone())
+            || entry.name.len() > 128
+        {
+            return Err(StoreError::Invalid(String::new()));
+        }
+        if !entry.tunnel.listen_host.trim().is_empty() {
+            entry.tunnel.listen_host = config::normalize_ip_host(&entry.tunnel.listen_host);
+        } else {
+            entry.tunnel.listen_host.clear();
+        }
+        for ep in &mut entry.connect_endpoints {
+            ep.host = config::normalize_ip_host(&ep.host);
+        }
+        if !entry.connect_endpoints.is_empty() {
+            validate_connect_endpoints_list(&entry.connect_endpoints)?;
+        }
+        if !entry.tunnel.reality.private_key.is_empty() {
+            let public = crate::model::derive_x25519_public(&entry.tunnel.reality.private_key);
+            if !entry.tunnel.reality.public_key.is_empty()
+                && entry.tunnel.reality.public_key != public
+            {
+                return Err(StoreError::Invalid(String::new()));
+            }
+            entry.tunnel.reality.public_key = public;
+        }
+        let projected = project_server_tunnel(&base_node, entry);
+        validate_tunnel("server", &projected.tunnel)?;
+        let paired = client_template(&projected)?;
+        if entry.enabled {
+            enabled_count += 1;
+            if multi && (paired.is_none() || !(1..=65535).contains(&entry.tunnel.listen_port)) {
+                return Err(StoreError::Invalid(String::new()));
+            }
+        }
+        entry.client_tunnel = paired;
+    }
+    if enabled_count == 0 {
+        return Err(StoreError::Invalid(String::new()));
+    }
+    check_same_gateway_tunnel_overlaps(&n.tunnels)?;
+    let primary = n
+        .tunnels
+        .iter()
+        .find(|t| t.enabled)
+        .ok_or_else(|| StoreError::Invalid(String::new()))?
+        .clone();
+    n.tunnel = primary.tunnel;
+    n.client_tunnel = primary.client_tunnel;
+    Ok(())
+}
+
+fn check_same_gateway_tunnel_overlaps(tunnels: &[TunnelEntry]) -> Result<(), StoreError> {
+    let active: Vec<&TunnelEntry> = tunnels
+        .iter()
+        .filter(|t| t.enabled && t.tunnel.listen_port > 0)
+        .collect();
+    for i in 0..active.len() {
+        let a = active[i];
+        let a_net = tunnel_transport_net(&a.tunnel);
+        let a_host = listen_host_for_store(&a.tunnel.listen_host);
+        for b in active.iter().skip(i + 1) {
+            let b_net = tunnel_transport_net(&b.tunnel);
+            let b_host = listen_host_for_store(&b.tunnel.listen_host);
+            if a_net == b_net
+                && a.tunnel.listen_port == b.tunnel.listen_port
+                && listen_overlap(a_host, b_host)
+            {
+                return Err(StoreError::Invalid(String::new()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_server_node_tunnels(n: &Node) -> Result<(), StoreError> {
+    public_tunnel(n)?;
+    if n.tunnels.is_empty() {
+        return Ok(());
+    }
+    if n.tunnels.len() > MAX_SERVER_TUNNELS {
+        return Err(StoreError::Invalid(String::new()));
+    }
+    let multi = n.tunnels.len() > 1;
+    let mut seen_ids = HashSet::new();
+    let mut enabled_count = 0usize;
+    for entry in &n.tunnels {
+        if !tunnel::identifier_ok(&entry.id)
+            || !seen_ids.insert(entry.id.clone())
+            || entry.name.len() > 128
+        {
+            return Err(StoreError::Invalid(String::new()));
+        }
+        if !entry.connect_endpoints.is_empty() {
+            validate_connect_endpoints_list(&entry.connect_endpoints)?;
+        }
+        let projected = project_server_tunnel(n, entry);
+        let pub_tun = public_tunnel(&projected)?;
+        if entry.enabled {
+            enabled_count += 1;
+            if multi && (pub_tun == LocalTLS::default() || !(1..=65535).contains(&entry.tunnel.listen_port)) {
+                return Err(StoreError::Invalid(String::new()));
+            }
+        }
+    }
+    if enabled_count == 0 {
+        return Err(StoreError::Invalid(String::new()));
+    }
+    check_same_gateway_tunnel_overlaps(&n.tunnels)?;
+    let primary = n
+        .tunnels
+        .iter()
+        .find(|t| t.enabled)
+        .ok_or_else(|| StoreError::Invalid(String::new()))?;
+    if n.tunnel != primary.tunnel || n.client_tunnel != primary.client_tunnel {
         return Err(StoreError::Invalid(String::new()));
     }
     Ok(())
@@ -2389,10 +2820,20 @@ fn mapping_net(s: &str) -> &str {
     }
 }
 
-fn mapping_matches_binding(m: &Mapping, b: &Binding) -> bool {
-    m.server_id == b.server_id
-        && m.client_id == b.client_id
-        && m.connect_endpoint_id == b.connect_endpoint_id
+fn mapping_matches_binding(srv: &Node, m: &Mapping, b: &Binding) -> bool {
+    if m.server_id != b.server_id
+        || m.client_id != b.client_id
+        || m.connect_endpoint_id != b.connect_endpoint_id
+    {
+        return false;
+    }
+    let Some((m_tid, _)) = resolve_server_tunnel(srv, &m.tunnel_id) else {
+        return false;
+    };
+    let Some((b_tid, _)) = resolve_server_tunnel(srv, &b.tunnel_id) else {
+        return false;
+    };
+    m_tid == b_tid
 }
 
 fn valid_pair(st: &State, server_id: &str, client_id: &str) -> bool {
@@ -2409,6 +2850,7 @@ fn create_binding(
     st: &mut State,
     key: &[u8],
     server_id: &str,
+    tunnel_id: &str,
     client_id: &str,
     endpoint_id: &str,
 ) -> Result<Binding, StoreError> {
@@ -2431,6 +2873,7 @@ fn create_binding(
         id: id.clone(),
         server_id: server_id.to_string(),
         client_id: client_id.to_string(),
+        tunnel_id: tunnel_id.to_string(),
         connect_endpoint_id: endpoint_id.to_string(),
         uuid: String::new(),
         domain,
@@ -2455,17 +2898,29 @@ fn remove_binding(st: &mut State, id: &str) {
 }
 
 fn validate_state(st: &State) -> Result<(), StoreError> {
+    for node in st.nodes.values() {
+        if node.role == "server" {
+            validate_server_node_tunnels(node)?;
+        } else if node.role == "client" && !node.tunnels.is_empty() {
+            return Err(StoreError::Invalid(String::new()));
+        }
+    }
     let mut pairs = HashSet::new();
     for b in st.bindings.values() {
-        let pair = (
-            b.server_id.clone(),
-            b.client_id.clone(),
-            b.connect_endpoint_id.clone(),
-        );
         let Some(srv) = st.nodes.get(&b.server_id) else {
             return Err(StoreError::Invalid(String::new()));
         };
-        if !pairs.insert(pair) || !valid_endpoint_selection(srv, &b.connect_endpoint_id) {
+        let Some((eff_tid, entry)) = resolve_server_tunnel(srv, &b.tunnel_id) else {
+            return Err(StoreError::Invalid(String::new()));
+        };
+        let projected = project_server_tunnel(srv, &entry);
+        let pair = (
+            b.server_id.clone(),
+            eff_tid,
+            b.client_id.clone(),
+            b.connect_endpoint_id.clone(),
+        );
+        if !pairs.insert(pair) || !valid_endpoint_selection(&projected, &b.connect_endpoint_id) {
             return Err(StoreError::Invalid(String::new()));
         }
     }
@@ -2488,42 +2943,48 @@ fn validate_state(st: &State) -> Result<(), StoreError> {
         {
             return Err(StoreError::Invalid(String::new()));
         }
-        let srv_role = st
-            .nodes
-            .get(&b.server_id)
-            .map(|n| n.role.as_str())
-            .unwrap_or("");
+        let Some(n) = st.nodes.get(&b.server_id) else {
+            return Err(StoreError::Invalid(String::new()));
+        };
         let cli_role = st
             .nodes
             .get(&b.client_id)
-            .map(|n| n.role.as_str())
+            .map(|cn| cn.role.as_str())
             .unwrap_or("");
-        if !mapping_matches_binding(m, b)
+        if !mapping_matches_binding(n, m, b)
             || !(1..=32).contains(&m.pool)
-            || srv_role != "server"
+            || n.role != "server"
             || cli_role != "client"
         {
             return Err(StoreError::Invalid(String::new()));
         }
-        let n = st.nodes.get(&b.server_id).unwrap();
-        if n.tunnel == LocalTLS::default() || validate_tunnel("server", &n.tunnel).is_err() {
+        let Some((_, selected_entry)) = resolve_server_tunnel(n, &b.tunnel_id) else {
             return Err(StoreError::Invalid(String::new()));
-        }
-        if n.tunnel.listen_port == 0 {
-            return Err(StoreError::Invalid(String::new()));
-        }
-        let transport_net = if n.tunnel.hysteria2.enabled() {
-            "udp"
-        } else {
-            "tcp"
         };
-        let transport_host = listen_host_for_store(&n.tunnel.listen_host);
-        if m.enabled
-            && mapping_net(&m.network) == transport_net
-            && m.listen_port == n.tunnel.listen_port
-            && listen_overlap(&m.listen_host, transport_host)
+        let mut unconfigured = selected_entry.tunnel.clone();
+        unconfigured.listen_host.clear();
+        unconfigured.listen_port = 0;
+        if unconfigured == LocalTLS::default()
+            || validate_tunnel("server", &selected_entry.tunnel).is_err()
+            || selected_entry.tunnel.listen_port == 0
         {
             return Err(StoreError::Invalid(String::new()));
+        }
+        if m.enabled {
+            let m_net = mapping_net(&m.network);
+            for entry in n.effective_tunnels() {
+                if !entry.enabled || entry.tunnel.listen_port <= 0 {
+                    continue;
+                }
+                let transport_net = tunnel_transport_net(&entry.tunnel);
+                let transport_host = listen_host_for_store(&entry.tunnel.listen_host);
+                if m_net == transport_net
+                    && m.listen_port == entry.tunnel.listen_port
+                    && listen_overlap(&m.listen_host, transport_host)
+                {
+                    return Err(StoreError::Invalid(String::new()));
+                }
+            }
         }
         for (oid, o) in &st.mappings {
             if oid != id && m.enabled && o.enabled {
@@ -3212,6 +3673,212 @@ mod tests {
             ..Default::default()
         });
         assert!(clash_dual.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_protocol_gateway_coexistence_overlap_and_per_tunnel_revision_isolation() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+        let dir = std::env::temp_dir().join(format!("veilink-multiprot-store-{}", crate::auth::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("veilink.db");
+        let key_path = dir.join("veilink.key");
+        let store = Store::open(db.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+
+        // Generate CA + leaf PEM for Hysteria2 / TLS
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, "Test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::default();
+        leaf_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let cert_pem = leaf_cert.pem();
+        let key_pem = leaf_key.serialize_pem();
+
+        let (priv_k, _) = crate::tunnel::generate_x25519().unwrap();
+        let reality_tun = LocalTLS {
+            protocol: "vless".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            reality: crate::model::Reality {
+                dest: "www.microsoft.com:443".to_string(),
+                private_key: priv_k,
+                short_ids: "01020304".to_string(),
+                server_names: "www.microsoft.com".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hy2_tun = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443, // Same port 443 as REALITY (UDP vs TCP coexistence!)
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            ca_pem: ca_pem.clone(),
+            hysteria2: crate::model::Hysteria2 {
+                password: "hy2-pass-initial".to_string(),
+            },
+            ..Default::default()
+        };
+
+        // 1) Reject two TCP tunnels on overlapping 0.0.0.0:443
+        let bad_dup_tcp = store.save_node(Node {
+            name: "Bad-GW".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: 443,
+            tunnels: vec![
+                TunnelEntry {
+                    id: "primary".to_string(),
+                    name: "REALITY-1".to_string(),
+                    enabled: true,
+                    tunnel: reality_tun.clone(),
+                    ..Default::default()
+                },
+                TunnelEntry {
+                    id: "reality-2".to_string(),
+                    name: "REALITY-2".to_string(),
+                    enabled: true,
+                    tunnel: reality_tun.clone(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert!(bad_dup_tcp.is_err(), "two TCP tunnels on 0.0.0.0:443 must be rejected");
+
+        // 2) Accept TCP :443 (REALITY) + UDP :443 (Hysteria2) on the same gateway!
+        let srv = store
+            .save_node(Node {
+                name: "Multi-GW".to_string(),
+                role: "server".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: 443,
+                tunnels: vec![
+                    TunnelEntry {
+                        id: "primary".to_string(),
+                        name: "REALITY".to_string(),
+                        enabled: true,
+                        tunnel: reality_tun.clone(),
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "hy2".to_string(),
+                        name: "Hysteria2".to_string(),
+                        enabled: true,
+                        tunnel: hy2_tun.clone(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(srv.tunnels.len(), 2);
+        assert!(srv.tunnels[0].client_tunnel.is_some());
+        assert!(srv.tunnels[1].client_tunnel.is_some());
+
+        let cli_a = store
+            .save_node(Node {
+                name: "Cli-REALITY".to_string(),
+                role: "client".to_string(),
+                mode: "offline".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let cli_b = store
+            .save_node(Node {
+                name: "Cli-HY2".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Map A uses REALITY ("primary"), Map B uses Hysteria2 ("hy2")
+        let map_a = store
+            .save_mapping(Mapping {
+                name: "ssh-over-reality".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli_a.id.clone(),
+                tunnel_id: "primary".to_string(),
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 10022,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 22,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let map_b = store
+            .save_mapping(Mapping {
+                name: "dns-over-hy2".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli_b.id.clone(),
+                tunnel_id: "hy2".to_string(),
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 10053,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 53,
+                network: "udp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(map_a.binding_id, map_b.binding_id);
+
+        // Export offline snapshot for cli_a and verify least-privilege tunnel projection
+        let (snap_a, _) = store.export_offline_snapshot(&cli_a.id).unwrap();
+        assert_eq!(snap_a.nodes.len(), 1);
+        assert_eq!(snap_a.nodes[0].tunnels.len(), 1, "client snapshot should only include tunnels bound to that client");
+        assert_eq!(snap_a.nodes[0].tunnels[0].id, "primary");
+
+        let cli_a_rev_before = store
+            .nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == cli_a.id)
+            .unwrap()
+            .desired_revision;
+        let cli_b_rev_before = store
+            .nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == cli_b.id)
+            .unwrap()
+            .desired_revision;
+
+        // 3) Rotate Hysteria2 password on Tunnel #2 ONLY — cli_a (on REALITY) must NOT get bumped or need re-export!
+        let mut srv_upd = srv.clone();
+        srv_upd.client_tunnel = None;
+        for t in &mut srv_upd.tunnels {
+            t.client_tunnel = None;
+        }
+        srv_upd.tunnels[1].tunnel.hysteria2.password = "hy2-pass-rotated".to_string();
+        store.save_node(srv_upd).unwrap();
+
+        let nodes_after = store.nodes().unwrap();
+        let cli_a_after = nodes_after.iter().find(|n| n.id == cli_a.id).unwrap();
+        let cli_b_after = nodes_after.iter().find(|n| n.id == cli_b.id).unwrap();
+        assert_eq!(
+            cli_a_after.desired_revision, cli_a_rev_before,
+            "editing Hysteria2 tunnel must not bump desired_revision of client bound only to REALITY"
+        );
+        assert_eq!(
+            cli_a_after.exported_revision, cli_a_after.desired_revision,
+            "offline client on untouched tunnel stays exported"
+        );
+        assert!(
+            cli_b_after.desired_revision > cli_b_rev_before,
+            "client bound to rotated Hysteria2 tunnel must receive updated desired_revision"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

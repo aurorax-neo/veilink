@@ -493,6 +493,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                     <RefreshCw size={14} className={loading || refreshing ? 'spin' : ''} />
                     <span>{loading || refreshing ? dict.common.refreshing : dict.common.refresh}</span>
                   </button>
+                  <div id="page-header-slot" className="page-header-slot" />
                 </div>
               </div>
 

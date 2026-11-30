@@ -795,6 +795,21 @@ pub fn build_heartbeat_request(
     links: Option<Vec<String>>,
     traffic: Option<(String, u64, HashMap<String, TrafficBytesPayload>)>,
 ) -> Result<EventsRequest, String> {
+    build_heartbeat_request_with_failures(node_id, credential, revision, failed, ring, links, traffic, Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_heartbeat_request_with_failures(
+    node_id: &str,
+    credential: &str,
+    revision: i64,
+    failed: bool,
+    ring: Option<&Ring>,
+    links: Option<Vec<String>>,
+    traffic: Option<(String, u64, HashMap<String, TrafficBytesPayload>)>,
+    mut failed_mappings: Vec<String>,
+) -> Result<EventsRequest, String> {
+    failed_mappings.truncate(64);
     let applied_revision = if revision < 0 { 0 } else { revision };
     let error = if failed {
         "apply failed".to_string()
@@ -817,6 +832,7 @@ pub fn build_heartbeat_request(
         traffic_epoch,
         traffic_seq,
         logs: Vec::new(),
+        failed_mappings,
     };
     let base_len = serde_json::to_vec(&req)
         .map_err(|e| e.to_string())?
@@ -1198,6 +1214,7 @@ pub async fn run_with_ring(
 }
 
 const CONTROL_LONG_POLL_MS: u64 = 15_000;
+const FAILED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[allow(clippy::too_many_arguments)]
 async fn run_control_cycle(
@@ -1220,9 +1237,24 @@ async fn run_control_cycle(
     let mut wait_ms = 0u64;
     let mut post_apply_watch = false;
     let mut expected_bindings = 0usize;
+    let mut last_failed_pull = std::time::Instant::now() - FAILED_RETRY_INTERVAL;
+    let mut last_mapping_retry = std::time::Instant::now();
     let drain_ring = if is_embedded { None } else { Some(ring.as_ref()) };
 
     while !cancel.is_cancelled() {
+        // Isolated mapping bind failures (e.g. a port held by another process) are retried
+        // on a fixed cadence without re-pulling or rolling back the rest of the gateway.
+        if role == "server" && last_mapping_retry.elapsed() >= FAILED_RETRY_INTERVAL {
+            last_mapping_retry = std::time::Instant::now();
+            if runtime.retry_failed_mappings() {
+                wait_ms = 0;
+            }
+        }
+        let failed_mappings = if role == "server" { runtime.failed_mappings() } else { Vec::new() };
+        if (!failed_mappings.is_empty() || apply_failed.load(Ordering::SeqCst)) && wait_ms > 0 {
+            wait_ms = wait_ms.min(FAILED_RETRY_INTERVAL.as_millis() as u64);
+        }
+
         let state_notified = runtime.state_notified();
         tokio::pin!(state_notified);
         let log_notified = ring.notified();
@@ -1252,7 +1284,7 @@ async fn run_control_cycle(
             None
         };
 
-        let hb_req = build_heartbeat_request(
+        let hb_req = build_heartbeat_request_with_failures(
             &c.node_id,
             &st.credential,
             applied_revision.load(Ordering::SeqCst),
@@ -1260,6 +1292,7 @@ async fn run_control_cycle(
             drain_ring,
             links,
             traffic_payload,
+            failed_mappings,
         )
         .map_err(ControlError::Invalid)?;
 
@@ -1328,12 +1361,15 @@ async fn run_control_cycle(
         }
 
         let current_rev = applied_revision.load(Ordering::SeqCst);
-        let need_pull = first
-            || ev_resp.revision > current_rev
-            || apply_failed.load(Ordering::SeqCst);
+        // A failed apply is retried at most every FAILED_RETRY_INTERVAL instead of re-pulling
+        // the snapshot on every loop iteration (which hammered the master in a tight loop).
+        let retry_failed_apply = apply_failed.load(Ordering::SeqCst)
+            && last_failed_pull.elapsed() >= FAILED_RETRY_INTERVAL;
+        let need_pull = first || ev_resp.revision > current_rev || retry_failed_apply;
 
         if need_pull {
             first = false;
+            last_failed_pull = std::time::Instant::now();
             let pull_req = PullRequest {
                 node_id: c.node_id.clone(),
                 credential: st.credential.clone(),

@@ -22,6 +22,7 @@ import {
   attentionReasons,
   byNameAndId,
   copyText,
+  effectiveServerTunnels,
   endpoint,
   heartbeatOnline,
   isOfflineNode,
@@ -32,7 +33,10 @@ import {
   seenText,
   serverNowMs,
   triggerHaptic,
-  tunnelBadges,
+  tunnelCompactBadges,
+  tunnelConfigBadges,
+  tunnelEntryEndpoints,
+  tunnelEntryLabel,
   tunnelSummaryText,
 } from '../format'
 import { registerPageRefresh } from '../pageRefresh'
@@ -41,7 +45,7 @@ import type { Node } from '../types'
 import { NodeEditorDrawer } from '../components/NodeEditorDrawer'
 import { NodeOnboardingModal } from '../components/NodeOnboardingModal'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { Dropdown, Segmented } from '../components/ui/Controls'
+import { Dropdown, PageHeaderActions, Segmented } from '../components/ui/Controls'
 import { ActionSheet, AlertDialog, Modal, Popconfirm } from '../components/ui/Overlays'
 
 type NodeFilter = 'all' | 'online' | 'offline' | 'attention' | 'disabled'
@@ -341,70 +345,118 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                   const isBusyRefresh = refreshingIds.has(node.id)
                   return (
                     <tr key={node.id} className={isSelected ? 'is-selected' : ''}>
-                      <td>
+                      <td className="cell-nowrap">
                         <button
                           type="button"
                           className="node-cell-trigger"
                           aria-expanded={isSelected}
                           onClick={() => setSelectedId((curr) => (curr === node.id ? '' : node.id))}
                         >
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span className="cell-inline-nowrap">
                             <span className="node-name">{node.name}</span>
-                            {node.embedded && <Badge text="内置" tone="accent" />}
-                            {offline && <Badge text="脱机模式" tone="info" />}
+                            {node.embedded && <Badge text="内置" tone="accent" className="badge-sm" />}
+                            {offline && <Badge text="脱机模式" tone="info" className="badge-sm" />}
                           </span>
-                          <span className="cell-sub mono ltr-force tabular">
+                          <span className="cell-sub mono ltr-force tabular cell-nowrap">
                             {offline ? '独立运行' : node.software_version || '未上报版本'} · {node.id.slice(0, 12)}
                           </span>
                         </button>
                       </td>
 
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
-                          {!offline && (
-                            <Popconfirm
-                              title={`主动向「${node.name}」发送状态上报指令？`}
-                              confirmLabel="立即刷新"
-                              onConfirm={() => refreshSingleNode(node)}
+                      <td className="cell-nowrap">
+                        <div className="status-cell">
+                          <div className="status-inline-row">
+                            <Tooltip
+                              content={
+                                offline
+                                  ? nodeSeenSummary(node, renderNow, true)
+                                  : node.last_seen
+                                    ? `最近上报：${seenText(node.last_seen, renderNow, false)}（${seenText(node.last_seen, renderNow, true)}）`
+                                    : '尚未上报心跳'
+                              }
                             >
-                              {(toggle) => (
-                                <Tooltip content="请求节点立即上报心跳与修订">
-                                  <button
-                                    type="button"
-                                    className="icon-btn icon-btn-compact"
-                                    disabled={node.revoked || isBusyRefresh}
-                                    aria-label={`刷新节点 ${node.name}`}
-                                    onClick={toggle}
-                                  >
-                                    <RefreshCw size={14} className={isBusyRefresh ? 'spin' : ''} />
-                                  </button>
-                                </Tooltip>
-                              )}
-                            </Popconfirm>
+                              <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
+                            </Tooltip>
+                            {!offline && (
+                              <Popconfirm
+                                title={`主动向「${node.name}」发送状态上报指令？`}
+                                confirmLabel="立即刷新"
+                                onConfirm={() => refreshSingleNode(node)}
+                              >
+                                {(toggle) => (
+                                  <Tooltip content="请求节点立即上报心跳与修订">
+                                    <button
+                                      type="button"
+                                      className="icon-btn icon-btn-inline"
+                                      disabled={node.revoked || isBusyRefresh}
+                                      aria-label={`刷新节点 ${node.name}`}
+                                      onClick={toggle}
+                                    >
+                                      <RefreshCw size={13} className={isBusyRefresh ? 'spin' : ''} />
+                                    </button>
+                                  </Tooltip>
+                                )}
+                              </Popconfirm>
+                            )}
+                          </div>
+                          {(fb?.text || (!offline && !node.disabled && !node.revoked && !heartbeatOnline(node, renderNow) && node.last_seen > 0)) && (
+                            <div className="status-cell-note tabular" style={{ color: fb?.bad ? 'var(--bad)' : undefined }}>
+                              {fb?.text || nodeSeenSummary(node, renderNow, true)}
+                            </div>
                           )}
-                        </div>
-                        <div className="cell-sub tabular" style={{ color: fb?.bad ? 'var(--bad)' : undefined }}>
-                          {fb?.text || nodeSeenSummary(node, renderNow, true)}
                         </div>
                       </td>
 
                       {isServer && (
                         <td>
-                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                            {tunnelBadges(node).map((b) => (
-                              <Badge key={b.text} text={b.text} tone={b.tone} />
-                            ))}
-                          </div>
-                          <div className="cell-sub mono ltr-force tabular" style={{ marginBlockStart: 3 }}>
-                            {node.address ? endpoint(node.address, node.port) : '未配置入口'}
-                          </div>
+                          {(() => {
+                            const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+                            const isMulti = activeEntries.length > 1
+                            const shownEntries = activeEntries.length > 4 ? activeEntries.slice(0, 3) : activeEntries
+                            const hiddenCount = activeEntries.length - shownEntries.length
+                            if (activeEntries.length === 0) {
+                              return <span className="cell-sub">未启用协议入口</span>
+                            }
+                            return (
+                              <div className="protocol-stack-list">
+                                {shownEntries.map((entry) => {
+                                  const ep = tunnelEntryEndpoints(node, entry).find((x) => x.enabled)
+                                  const epText = ep
+                                    ? endpoint(ep.host, ep.port)
+                                    : node.address
+                                      ? endpoint(node.address, entry.tunnel?.listen_port || node.port)
+                                      : '未配置入口'
+                                  const label = entry.name?.trim()
+                                  return (
+                                    <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
+                                      <div className="protocol-stack-main">
+                                        {tunnelCompactBadges(entry.tunnel).map((b) => (
+                                          <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
+                                        ))}
+                                        {label && <span className="protocol-stack-name" title={label}>{label}</span>}
+                                      </div>
+                                      <span className="protocol-stack-ep mono ltr-force tabular">{epText}</span>
+                                    </div>
+                                  )
+                                })}
+                                {hiddenCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="protocol-stack-more"
+                                    onClick={() => setSelectedId(node.id)}
+                                  >
+                                    +{hiddenCount} 个协议入口 · 点击查看全部
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          })()}
                         </td>
                       )}
 
-                      <td className="tabular">{mCount}</td>
+                      <td className="tabular cell-nowrap">{mCount}</td>
 
-                      <td>
+                      <td className="cell-nowrap">
                         <Tooltip
                           content={
                             offline
@@ -549,14 +601,34 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                   <div className="mobile-card-meta">
                     {isServer && (
                       <>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          {tunnelBadges(node).map((b) => (
-                            <Badge key={b.text} text={b.text} tone={b.tone} />
-                          ))}
-                        </div>
-                        {node.address && (
-                          <code className="cell-sub ltr-force tabular">{endpoint(node.address, node.port)}</code>
-                        )}
+                        {(() => {
+                          const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+                          const isMulti = activeEntries.length > 1
+                          return (
+                            <div className="protocol-stack-list">
+                              {activeEntries.map((entry) => {
+                                const ep = tunnelEntryEndpoints(node, entry).find((x) => x.enabled)
+                                const epText = ep
+                                  ? endpoint(ep.host, ep.port)
+                                  : node.address
+                                    ? endpoint(node.address, entry.tunnel?.listen_port || node.port)
+                                    : ''
+                                const label = entry.name?.trim()
+                                return (
+                                  <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
+                                    <div className="protocol-stack-main">
+                                      {tunnelCompactBadges(entry.tunnel).map((b) => (
+                                        <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
+                                      ))}
+                                      {label && <span className="protocol-stack-name">{label}</span>}
+                                    </div>
+                                    {epText && <code className="protocol-stack-ep ltr-force tabular">{epText}</code>}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )
+                        })()}
                       </>
                     )}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -658,18 +730,43 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
       </div>
 
       {isServer ? (
-        <div className="inspector-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
+        <div className="inspector-card" style={{ padding: 14, display: 'grid', gap: 12 }}>
           <span className="form-section-title">隧道与连接入口</span>
-          <div style={{ fontSize: 13 }}>{tunnelSummaryText(selectedNode)}</div>
-          <div className="cell-sub mono ltr-force">
-            本地绑定：{endpoint(selectedNode.tunnel?.listen_host || '127.0.0.1', selectedNode.tunnel?.listen_port || 0)}
-          </div>
-          {(selectedNode.connect_endpoints || []).map((ep) => (
-            <div key={ep.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12.5 }}>
-              <span>{ep.name}</span>
-              <code className="ltr-force tabular">{endpoint(ep.host, ep.port)}</code>
-            </div>
-          ))}
+          {effectiveServerTunnels(selectedNode).map((entry) => {
+            const eps = tunnelEntryEndpoints(selectedNode, entry)
+            return (
+              <div
+                key={entry.id}
+                style={{
+                  padding: 10,
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--line-subtle)',
+                  background: 'var(--surface-1)',
+                  display: 'grid',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>{tunnelEntryLabel(entry, selectedNode.port)}</strong>
+                    {tunnelConfigBadges(entry.tunnel).map((b) => (
+                      <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
+                    ))}
+                  </div>
+                  <Badge text={entry.enabled ? '已启用' : '已停用'} tone={entry.enabled ? 'good' : 'neutral'} className="badge-sm" />
+                </div>
+                <div className="cell-sub mono ltr-force">
+                  本地监听：{endpoint(entry.tunnel?.listen_host || '127.0.0.1', entry.tunnel?.listen_port || 0)}
+                </div>
+                {eps.map((ep) => (
+                  <div key={ep.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+                    <span>{ep.name}</span>
+                    <code className="ltr-force tabular">{endpoint(ep.host, ep.port)}</code>
+                  </div>
+                ))}
+              </div>
+            )
+          })}
         </div>
       ) : (
         <div className="inspector-card" style={{ padding: 14, display: 'grid', gap: 8 }}>
@@ -762,6 +859,20 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <PageHeaderActions>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          onClick={() => {
+            setEditingNode(null)
+            setEditorOpen(true)
+          }}
+        >
+          <Plus size={15} />
+          <span>{isServer ? dict.nodes.newServer : dict.nodes.newClient}</span>
+        </button>
+      </PageHeaderActions>
+
       <div className="toolbar">
         <Segmented<NodeFilter>
           ariaLabel="节点状态筛选"
@@ -786,18 +897,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => {
-            setEditingNode(null)
-            setEditorOpen(true)
-          }}
-        >
-          <Plus size={16} />
-          <span>{isServer ? dict.nodes.newServer : dict.nodes.newClient}</span>
-        </button>
       </div>
 
       <div className="panel">{tablePane}</div>
@@ -919,7 +1018,24 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
       >
         {configNode &&
           effectiveSources(configNode).map((source) => {
-            const jsonText = source.client_tunnel ? JSON.stringify(source.client_tunnel, null, 2) : '服务端尚无下发模板'
+            const entries = effectiveServerTunnels(source).filter((e) => e.enabled)
+            const usedIds = new Set(
+              mappings
+                .filter((m) => m.client_id === configNode.id && m.server_id === source.id)
+                .map((m) => m.tunnel_id || entries[0]?.id || 'primary'),
+            )
+            const matchedEntries = entries.filter((e) => usedIds.has(e.id))
+            const payloadValue =
+              source.tunnels?.length && matchedEntries.length > 0
+                ? matchedEntries.length === 1
+                  ? matchedEntries[0].client_tunnel || source.client_tunnel
+                  : matchedEntries.map((e) => ({
+                      tunnel_id: e.id,
+                      name: tunnelEntryLabel(e, source.port),
+                      client_tunnel: e.client_tunnel,
+                    }))
+                : source.client_tunnel
+            const jsonText = payloadValue ? JSON.stringify(payloadValue, null, 2) : '服务端尚无下发模板'
             return (
               <div key={source.id} className="field">
                 <div className="field-label">

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { byNameAndId, endpoint, heartbeatOnline, isOfflineNode, nodeOperational, serverNowMs } from '../format'
+import { byNameAndId, effectiveServerTunnels, endpoint, heartbeatOnline, isOfflineNode, mappingLinked, nodeOperational, serverNowMs, tunnelEntryLabel } from '../format'
 import type { Mapping, MappingStatus, Node, PageId } from '../types'
 
 interface Props {
@@ -66,7 +66,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
     if (!el) return
     const sync = () => {
       const w = el.clientWidth - 28
-      if (w > 0) setCanvasWidth(Math.max(480, Math.min(1360, Math.round(w))))
+      if (w > 0) setCanvasWidth(Math.max(460, Math.min(1620, Math.round(w))))
     }
     sync()
     if (typeof ResizeObserver === 'undefined') return
@@ -114,7 +114,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
       if (m.enabled) {
         cur.enabled += 1
         const st = statuses[m.id]
-        if (st?.server?.linked && st?.client?.linked) {
+        if (mappingLinked(st)) {
           cur.linked += 1
         } else if (isOfflineNode(srv) && isOfflineNode(cli) && nodeOperational(srv, refNow) && nodeOperational(cli, refNow)) {
           cur.offlineReady += 1
@@ -125,35 +125,41 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
     return [...map.values()]
   }, [mappings, nodes, statuses, refNow])
 
-  // True 1:1 pixel geometry — never magnifies nodes or fonts on wide screens
-  const nodeW = Math.min(236, Math.max(154, Math.round(canvasWidth * 0.255)))
+  // True 1:1 pixel geometry — centers server/client columns with a bounded routing corridor on wide screens
+  const nodeW = Math.min(244, Math.max(162, Math.round(canvasWidth * 0.24)))
   const nodeH = 38
   const rowGap = 54
-  const padY = 14
-  const padX = 10
+  const headerH = 22
+  const padTop = 10 + headerH
+  const padBottom = 14
+  const padX = 12
   const rows = Math.max(servers.length, clients.length, 1)
-  const height = rows * rowGap + padY * 2
+  const height = rows * rowGap + padTop + padBottom
   const width = canvasWidth
 
-  const leftX = padX
-  const rightX = width - padX - nodeW
+  const rawAvailCorridor = width - padX * 2 - nodeW * 2
+  const maxCorridor = Math.min(320, Math.max(210, 200 + Math.min(pairList.length, 8) * 12))
+  const corridorW = Math.max(112, Math.min(rawAvailCorridor, maxCorridor))
+  const graphW = nodeW * 2 + corridorW
+  const leftX = Math.max(padX, Math.round((width - graphW) / 2))
+  const rightX = leftX + nodeW + corridorW
   const serverPortX = leftX + nodeW
   const clientPortX = rightX
   const maxNameChars = Math.max(14, Math.floor((nodeW - 34) / 7.4))
   const maxSubChars = Math.max(18, Math.floor((nodeW - 34) / 6.1))
 
   const calcY = (idx: number, total: number) => {
-    const span = height - padY * 2
+    const span = height - padTop - padBottom
     const step = span / Math.max(total, 1)
-    return Math.round(padY + step * idx + step / 2)
+    return Math.round(padTop + step * idx + step / 2)
   }
 
   const serverCoords = new Map(servers.map((s, i) => [s.id, { x: serverPortX, y: calcY(i, servers.length), idx: i }]))
   const clientCoords = new Map(clients.map((c, i) => [c.id, { x: clientPortX, y: calcY(i, clients.length), idx: i }]))
-  const spanX = Math.max(100, clientPortX - serverPortX)
-  const ctrlOffset = Math.round(Math.min(175, spanX * 0.42))
+  const spanX = Math.max(112, clientPortX - serverPortX)
+  const ctrlOffset = Math.round(spanX * 0.52)
 
-  // Compute fanned port anchors + collision- & crossing-free pill positions along each edge's cubic Bezier curve
+  // Compute clean manifold curves + collision- & crossing-free pill positions along each edge's cubic Bezier curve
   const placedEdges = useMemo<PlacedEdge[]>(() => {
     const serverGroups = new Map<string, typeof pairList>()
     const clientGroups = new Map<string, typeof pairList>()
@@ -167,42 +173,23 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
       clientGroups.set(edge.clientId, cg)
     }
 
-    const startOffsetMap = new Map<string, number>()
-    for (const [, list] of serverGroups) {
-      list.sort((a, b) => (clientCoords.get(a.clientId)?.y ?? 0) - (clientCoords.get(b.clientId)?.y ?? 0))
-      const n = list.length
-      const maxSpread = Math.min(10, Math.max(0, (n - 1) * 3.5))
-      list.forEach((edge, i) => {
-        const off = n <= 1 ? 0 : -maxSpread + (2 * maxSpread * i) / (n - 1)
-        startOffsetMap.set(edge.key, Math.round(off * 10) / 10)
-      })
-    }
-
-    const endOffsetMap = new Map<string, number>()
-    for (const [, list] of clientGroups) {
-      list.sort((a, b) => (serverCoords.get(a.serverId)?.y ?? 0) - (serverCoords.get(b.serverId)?.y ?? 0))
-      const n = list.length
-      const maxSpread = Math.min(11, Math.max(0, (n - 1) * 3.5))
-      list.forEach((edge, i) => {
-        const off = n <= 1 ? 0 : -maxSpread + (2 * maxSpread * i) / (n - 1)
-        endOffsetMap.set(edge.key, Math.round(off * 10) / 10)
-      })
-    }
-
     const raw = pairList
       .map((edge) => {
         const from = serverCoords.get(edge.serverId)
         const to = clientCoords.get(edge.clientId)
         if (!from || !to) return null
+        const srvDeg = serverGroups.get(edge.serverId)?.length ?? 1
+        const cliDeg = clientGroups.get(edge.clientId)?.length ?? 1
+        const preferredT = srvDeg > 1 && cliDeg === 1 ? 0.62 : cliDeg > 1 && srvDeg === 1 ? 0.38 : 0.5
         const label = `${edge.linked + edge.offlineReady}/${edge.count}`
-        const pillW = Math.max(46, label.length * 7 + 22)
+        const pillW = Math.max(44, label.length * 7 + 20)
         const pillH = 20
         const p0x = from.x
-        const p0y = from.y + (startOffsetMap.get(edge.key) ?? 0)
+        const p0y = from.y
         const p1x = from.x + ctrlOffset
         const p1y = p0y
         const p2x = to.x - ctrlOffset
-        const p2y = to.y + (endOffsetMap.get(edge.key) ?? 0)
+        const p2y = to.y
         const p3x = to.x
         const p3y = p2y
         const d = `M ${p0x} ${p0y} C ${p1x} ${p1y}, ${p2x} ${p2y}, ${p3x} ${p3y}`
@@ -224,6 +211,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
           p2y,
           p3x,
           p3y,
+          preferredT,
           samples,
           sortY: (p0y + p3y) / 2,
           slope: Math.abs(p3y - p0y),
@@ -236,10 +224,10 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
     const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = []
     const padGapX = 10
     const padGapY = 8
-    const tCandidates = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.19, 0.81, 0.46, 0.54, 0.3, 0.7]
-    const minPillX = serverPortX + 36
-    const maxPillX = clientPortX - 36
-    const minPillY = 12
+    const baseCandidates = [0.5, 0.62, 0.38, 0.44, 0.56, 0.32, 0.68, 0.26, 0.74]
+    const minPillX = serverPortX + 34
+    const maxPillX = clientPortX - 34
+    const minPillY = padTop + 4
     const maxPillY = height - 12
 
     const overlapArea = (cx: number, cy: number, w: number, h: number) => {
@@ -277,6 +265,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
       let bestScore = Number.POSITIVE_INFINITY
       let bestOverlap = Number.POSITIVE_INFINITY
 
+      const tCandidates = [item.preferredT, ...baseCandidates.filter((t) => t !== item.preferredT)]
       for (const t of tCandidates) {
         const pt = cubicBezierPoint(
           item.p0x,
@@ -293,7 +282,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
         const cy = Math.round(Math.min(maxPillY, Math.max(minPillY, pt.y)))
         const ov = overlapArea(cx, cy, item.pillW, item.pillH)
         const cross = crossingPenalty(item.key, cx, cy, item.pillW, item.pillH)
-        const score = ov * 1000 + cross + Math.abs(t - 0.5) * 35
+        const score = ov * 1000 + cross + Math.abs(t - item.preferredT) * 45
         if (score < bestScore) {
           bestScore = score
           bestOverlap = ov
@@ -379,7 +368,42 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
             <stop offset="0%" stopColor="#fbbf24" />
             <stop offset="100%" stopColor="#f59e0b" />
           </linearGradient>
+          <pattern id="topoGridDots" width="18" height="18" patternUnits="userSpaceOnUse">
+            <circle cx="9" cy="9" r="0.85" fill="var(--line-strong)" fillOpacity="0.45" />
+          </pattern>
         </defs>
+
+        {/* Subtle centered stage grid + column headers */}
+        <rect
+          x={Math.max(4, leftX - 18)}
+          y={4}
+          width={Math.min(width - 8, graphW + 36)}
+          height={height - 8}
+          rx="12"
+          fill="url(#topoGridDots)"
+          opacity="0.55"
+        />
+        <text
+          x={leftX + 4}
+          y={17}
+          fill="var(--text-muted)"
+          fontSize="10.5"
+          fontWeight="500"
+          letterSpacing="0.04em"
+        >
+          公网网关 ({servers.length})
+        </text>
+        <text
+          x={rightX + nodeW - 4}
+          y={17}
+          textAnchor="end"
+          fill="var(--text-muted)"
+          fontSize="10.5"
+          fontWeight="500"
+          letterSpacing="0.04em"
+        >
+          内网节点 ({clients.length})
+        </text>
 
         {/* Layer 1: Edge Curves (always beneath pills so lines never slice through labels) */}
         <g className="topology-edges">
@@ -398,21 +422,21 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
             return (
               <g
                 key={edge.key}
-                opacity={muted ? 0.16 : highlighted ? 1 : 0.9}
+                opacity={muted ? 0.34 : highlighted ? 1 : 0.92}
                 style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                 onMouseEnter={() => setHoverEdgeKey(edge.key)}
                 onMouseLeave={() => setHoverEdgeKey('')}
                 onClick={() => onNavigate('proxies')}
               >
                 {/* Wide invisible hit area for effortless edge hovering */}
-                <path d={edge.d} fill="none" stroke="transparent" strokeWidth={12} />
+                <path d={edge.d} fill="none" stroke="transparent" strokeWidth={14} />
                 {(highlighted || activeLink) && (
                   <path
                     d={edge.d}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={highlighted ? 6 : 4}
-                    strokeOpacity={highlighted ? 0.22 : 0.09}
+                    strokeWidth={highlighted ? 6 : 4.2}
+                    strokeOpacity={highlighted ? 0.2 : 0.08}
                     strokeLinecap="round"
                   />
                 )}
@@ -420,7 +444,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                   d={edge.d}
                   fill="none"
                   stroke={stroke}
-                  strokeWidth={highlighted ? 2.5 : activeLink || offlineReady ? 1.9 : 1.35}
+                  strokeWidth={highlighted ? 2.4 : activeLink || offlineReady ? 1.85 : 1.35}
                   strokeDasharray={activeLink ? undefined : '4 4'}
                   strokeLinecap="round"
                 />
@@ -442,13 +466,15 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                 : offlineReady
                   ? 'var(--info)'
                   : 'var(--accent-border)'
-              : 'var(--line-subtle)'
+              : activeLink
+                ? 'var(--good-border)'
+                : 'var(--line-subtle)'
             const textColor = activeLink ? 'var(--good)' : offlineReady ? 'var(--info)' : 'var(--text-secondary)'
             return (
               <g
                 key={`pill-${edge.key}`}
                 transform={`translate(${edge.pillX}, ${edge.pillY})`}
-                opacity={muted ? 0.2 : 1}
+                opacity={muted ? 0.42 : 1}
                 style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                 onMouseEnter={() => setHoverEdgeKey(edge.key)}
                 onMouseLeave={() => setHoverEdgeKey('')}
@@ -497,7 +523,19 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
                 : 'var(--warn)'
           const isHovered = hoverNodeId === node.id || activeEdge?.serverId === node.id
           const muted = isNodeMuted(node.id)
-          const sub = node.address ? endpoint(node.address, node.port) : ''
+          const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+          const sub =
+            activeEntries.length > 1
+              ? `${activeEntries.length} 协议 · ${node.address || endpoint(node.address, node.port)}`
+              : node.address
+                ? endpoint(node.address, node.port)
+                : ''
+          const hoverTip =
+            activeEntries.length > 1
+              ? `${node.name}（${activeEntries.map((e) => tunnelEntryLabel(e, node.port)).join(' / ')}）`
+              : sub
+                ? `${node.name} (${sub})`
+                : node.name
           return (
             <g
               key={node.id}
@@ -508,7 +546,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
               onMouseLeave={() => setHoverNodeId('')}
               onClick={() => onNavigate('servers')}
             >
-              <title>{sub ? `${node.name} (${sub})` : node.name}</title>
+              <title>{hoverTip}</title>
               <rect
                 width={nodeW}
                 height={nodeH}
@@ -577,21 +615,42 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, onNavigate }: P
           )
         })}
 
-        {/* Layer 5: Edge Endpoint Port Sockets (crisp above node borders) */}
+        {/* Layer 5: Deduplicated Node Port Hubs (clean centered ring sockets instead of stacked blurry dots) */}
         <g className="topology-ports" pointerEvents="none">
-          {placedEdges.map((edge) => {
-            const activeLink = edge.linked > 0
-            const offlineReady = !activeLink && edge.offlineReady > 0
-            const highlighted = isEdgeHighlighted(edge)
-            const muted = isEdgeMuted(edge)
-            const color = activeLink ? 'var(--good)' : offlineReady ? 'var(--info)' : edge.enabled > 0 ? 'var(--warn)' : 'var(--text-muted)'
-            return (
-              <g key={`port-${edge.key}`} opacity={muted ? 0.2 : 1} style={{ transition: 'opacity 140ms ease' }}>
-                <circle cx={edge.startX} cy={edge.startY} r={highlighted ? 3.2 : 2.5} fill={color} stroke="var(--surface-1)" strokeWidth="1" />
-                <circle cx={edge.endX} cy={edge.endY} r={highlighted ? 3.2 : 2.5} fill={color} stroke="var(--surface-1)" strokeWidth="1" />
-              </g>
-            )
-          })}
+          {(() => {
+            const portPoints = new Map<string, { x: number; y: number; active: boolean; offline: boolean; enabled: boolean; highlighted: boolean; anyVisible: boolean }>()
+            const touch = (x: number, y: number, edge: PlacedEdge) => {
+              const k = `${x},${y}`
+              const prev = portPoints.get(k)
+              const active = edge.linked > 0
+              const offline = !active && edge.offlineReady > 0
+              const enabled = edge.enabled > 0
+              const highlighted = isEdgeHighlighted(edge)
+              const visible = !isEdgeMuted(edge)
+              if (!prev) {
+                portPoints.set(k, { x, y, active, offline, enabled, highlighted, anyVisible: visible })
+              } else {
+                prev.active = prev.active || active
+                prev.offline = prev.offline || offline
+                prev.enabled = prev.enabled || enabled
+                prev.highlighted = prev.highlighted || highlighted
+                prev.anyVisible = prev.anyVisible || visible
+              }
+            }
+            for (const edge of placedEdges) {
+              touch(edge.startX, edge.startY, edge)
+              touch(edge.endX, edge.endY, edge)
+            }
+            return [...portPoints.entries()].map(([k, p]) => {
+              const color = p.active ? 'var(--good)' : p.offline ? 'var(--info)' : p.enabled ? 'var(--warn)' : 'var(--text-muted)'
+              return (
+                <g key={`port-${k}`} opacity={p.anyVisible ? 1 : 0.36} style={{ transition: 'opacity 140ms ease' }}>
+                  <circle cx={p.x} cy={p.y} r={p.highlighted ? 4.2 : 3.4} fill="var(--surface-2)" stroke={color} strokeWidth="1.5" />
+                  <circle cx={p.x} cy={p.y} r={p.highlighted ? 1.8 : 1.4} fill={color} />
+                </g>
+              )
+            })
+          })()}
         </g>
       </svg>
     </div>

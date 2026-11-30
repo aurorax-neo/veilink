@@ -1,17 +1,43 @@
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { Plus, Sparkles, Trash2, Upload } from 'lucide-react'
 import { api } from '../api'
-import { PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
-import { buildNodeSavePayload, effectiveXhttpMode, isFlowAllowed, nodeToDraft, parseXHTTPHeaders, type MetaPlacement, type NodeDraft, type NodeGenOptions, type PaddingPlacement, type XhttpMode } from '../lib/nodePayload'
-import type { ConnectEndpoint, Node, TunnelConfig } from '../types'
+import { endpoint as formatEndpoint, listenOverlap, PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
+import {
+  buildMultiNodeSavePayload,
+  createNewTunnelDraftEntry,
+  effectiveXhttpMode,
+  isFlowAllowed,
+  MAX_SERVER_TUNNELS,
+  nodeToMultiDraft,
+  parseXHTTPHeaders,
+  tunnelDraftNet,
+  tunnelDraftTabLabel,
+  type MetaPlacement,
+  type NodeDraft,
+  type NodeGenOptions,
+  type NodeMetaDraft,
+  type PaddingPlacement,
+  type TunnelDraftEntry,
+  type XhttpMode,
+} from '../lib/nodePayload'
+import type { ConnectEndpoint, Node } from '../types'
 import { Badge, InlineAlert } from './ui/Badge'
 import { Collapsible, SecretField, Segmented, Select, Switch } from './ui/Controls'
 import { Modal } from './ui/Overlays'
 
 type PEMField = 'cert' | 'key' | 'ca'
 type GenerateKind = 'reality' | 'short_id' | 'mldsa65' | 'vless' | 'hysteria2' | 'certificate'
+type UploadStateMap = Record<PEMField, { busy: boolean; error: string; status: string; fileName: string }>
 
-const NODE_DRAFT_KEY = 'veilink_react_node_draft_v1'
+const NODE_DRAFT_KEY = 'veilink_react_node_draft_v2'
+
+function emptyUploadState(): UploadStateMap {
+  return {
+    cert: { busy: false, error: '', status: '', fileName: '' },
+    key: { busy: false, error: '', status: '', fileName: '' },
+    ca: { busy: false, error: '', status: '', fileName: '' },
+  }
+}
 
 export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   open,
@@ -29,24 +55,20 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   onSaved: (saved: Node) => Promise<void>
 }) {
   const isServer = role === 'server'
-  const init = useMemo(() => nodeToDraft(node || undefined, defaultName), [node, defaultName])
+  const init = useMemo(() => nodeToMultiDraft(node || undefined, defaultName), [node, defaultName])
 
-  const [draft, setDraft] = useState<NodeDraft>(init.draft)
-  const [endpoints, setEndpoints] = useState<ConnectEndpoint[]>(init.endpoints)
-  const [options, setOptions] = useState<NodeGenOptions>(init.options)
-  const [originalTunnel, setOriginalTunnel] = useState<TunnelConfig>(init.originalTunnel)
+  const [meta, setMeta] = useState<NodeMetaDraft>(init.meta)
+  const [sharedEndpoints, setSharedEndpoints] = useState<ConnectEndpoint[]>(init.sharedEndpoints)
+  const [tunnels, setTunnels] = useState<TunnelDraftEntry[]>(init.tunnels)
+  const [activeIdx, setActiveIdx] = useState(0)
 
   const [hasSavedDraft, setHasSavedDraft] = useState(false)
   const [genBusy, setGenBusy] = useState<GenerateKind | ''>('')
   const [genStatus, setGenStatus] = useState('')
   const [genError, setGenError] = useState('')
   const [headersError, setHeadersError] = useState('')
-  const [uploads, setUploads] = useState<Record<PEMField, { busy: boolean; error: string; status: string; fileName: string }>>({
-    cert: { busy: false, error: '', status: '', fileName: '' },
-    key: { busy: false, error: '', status: '', fileName: '' },
-    ca: { busy: false, error: '', status: '', fileName: '' },
-  })
-  const endpointAutoPortRef = useRef(!node)
+  const [uploadsById, setUploadsById] = useState<Record<string, UploadStateMap>>({})
+
   const genRevRef = useRef(0)
   const nodeRef = useRef(node)
   nodeRef.current = node
@@ -57,21 +79,16 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   useEffect(() => {
     if (!sessionKey) return
     const targetNode = nodeRef.current
-    const fresh = nodeToDraft(targetNode || undefined, defaultNameRef.current)
-    setDraft(fresh.draft)
-    setEndpoints(fresh.endpoints)
-    setOptions(fresh.options)
-    setOriginalTunnel(fresh.originalTunnel)
-    endpointAutoPortRef.current = !targetNode
+    const fresh = nodeToMultiDraft(targetNode || undefined, defaultNameRef.current)
+    setMeta(fresh.meta)
+    setSharedEndpoints(fresh.sharedEndpoints)
+    setTunnels(fresh.tunnels)
+    setActiveIdx(0)
     setGenBusy('')
     setGenStatus('')
     setGenError('')
     setHeadersError('')
-    setUploads({
-      cert: { busy: false, error: '', status: '', fileName: '' },
-      key: { busy: false, error: '', status: '', fileName: '' },
-      ca: { busy: false, error: '', status: '', fileName: '' },
-    })
+    setUploadsById({})
     if (!targetNode && isServer) {
       try {
         setHasSavedDraft(!!globalThis.sessionStorage?.getItem(NODE_DRAFT_KEY))
@@ -86,20 +103,24 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   // Spec 2.5: Auto-save draft for unsaved new Server nodes so accidental close preserves work
   useEffect(() => {
     if (!open || node || !isServer) return
-    if (!draft.name && !draft.cert && !draft.privateKey && !draft.password) return
+    const hasSecrets = tunnels.some((t) => t.config.cert || t.config.privateKey || t.config.password || t.config.enc)
+    if (!meta.name && !hasSecrets && tunnels.length <= 1) return
     try {
-      globalThis.sessionStorage?.setItem(NODE_DRAFT_KEY, JSON.stringify({ draft, endpoints, options }))
+      globalThis.sessionStorage?.setItem(NODE_DRAFT_KEY, JSON.stringify({ meta, sharedEndpoints, tunnels }))
     } catch { /* ignore */ }
-  }, [open, node, isServer, draft, endpoints, options])
+  }, [open, node, isServer, meta, sharedEndpoints, tunnels])
 
   const restoreDraft = () => {
     try {
       const raw = globalThis.sessionStorage?.getItem(NODE_DRAFT_KEY)
       if (!raw) return
       const parsed = JSON.parse(raw)
-      if (parsed?.draft) setDraft(parsed.draft)
-      if (Array.isArray(parsed?.endpoints) && parsed.endpoints.length) setEndpoints(parsed.endpoints)
-      if (parsed?.options) setOptions(parsed.options)
+      if (parsed?.meta) setMeta(parsed.meta)
+      if (Array.isArray(parsed?.sharedEndpoints) && parsed.sharedEndpoints.length) setSharedEndpoints(parsed.sharedEndpoints)
+      if (Array.isArray(parsed?.tunnels) && parsed.tunnels.length) {
+        setTunnels(parsed.tunnels)
+        setActiveIdx(0)
+      }
       setHasSavedDraft(false)
     } catch { /* ignore */ }
   }
@@ -109,9 +130,20 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
     try { globalThis.sessionStorage?.removeItem(NODE_DRAFT_KEY) } catch { /* ignore */ }
   }
 
+  const safeIdx = Math.min(activeIdx, Math.max(0, tunnels.length - 1))
+  const activeEntry = tunnels[safeIdx] || tunnels[0]
+  const draft = activeEntry.config
+  const options = activeEntry.options
+  const uploads = uploadsById[activeEntry.id] || emptyUploadState()
+
+  const updateActiveEntry = (updater: (prev: TunnelDraftEntry) => TunnelDraftEntry) => {
+    const targetId = activeEntry.id
+    setTunnels((prev) => prev.map((item) => (item.id === targetId ? updater(item) : item)))
+  }
+
   const updateDraft = <K extends keyof NodeDraft>(key: K, value: NodeDraft[K]) => {
-    setDraft((prev) => {
-      const next = { ...prev, [key]: value }
+    updateActiveEntry((entry) => {
+      const next = { ...entry.config, [key]: value }
       if (key === 'protocol') {
         if (value === 'hysteria2') {
           next.transport = 'quic'
@@ -127,8 +159,47 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
         next.xhttpTLS = false
       }
       if (!isFlowAllowed(next)) next.flow = ''
-      return next
+      return { ...entry, config: next }
     })
+  }
+
+  const updateOptions = (updater: (prev: NodeGenOptions) => NodeGenOptions) => {
+    updateActiveEntry((entry) => ({ ...entry, options: updater(entry.options) }))
+  }
+
+  const setActiveUpload = (field: PEMField, val: { busy: boolean; error: string; status: string; fileName: string }) => {
+    const tid = activeEntry.id
+    setUploadsById((prev) => ({
+      ...prev,
+      [tid]: {
+        ...(prev[tid] || emptyUploadState()),
+        [field]: val,
+      },
+    }))
+  }
+
+  const addProtocolTab = () => {
+    if (tunnels.length >= MAX_SERVER_TUNNELS) return
+    const created = createNewTunnelDraftEntry(tunnels, sharedEndpoints)
+    setTunnels((prev) => [...prev, created])
+    setActiveIdx(tunnels.length)
+    setGenStatus('')
+    setGenError('')
+    setHeadersError('')
+  }
+
+  const removeProtocolTab = (idx: number) => {
+    if (tunnels.length <= 1) return
+    const removedId = tunnels[idx]?.id
+    setTunnels((prev) => prev.filter((_, i) => i !== idx))
+    setActiveIdx((prev) => (prev >= idx ? Math.max(0, prev - 1) : prev))
+    if (removedId) {
+      setUploadsById((prev) => {
+        const copy = { ...prev }
+        delete copy[removedId]
+        return copy
+      })
+    }
   }
 
   const effXhttpMode = effectiveXhttpMode(draft)
@@ -141,37 +212,75 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
         ? ['ca']
         : []
 
-  const readingPem = Object.values(uploads).some((u) => u.busy)
+  const readingPem = Object.values(uploadsById).some((map) => Object.values(map).some((u) => u.busy))
   const uploadErr = pemFields.map((f) => uploads[f].error).find(Boolean)
+
+  // Live same-gateway port conflict / coexistence feedback for the active tab
+  const portConflictHint = useMemo(() => {
+    if (!isServer || !activeEntry.enabled || tunnels.length <= 1) return { conflict: '', coexist: '' }
+    const port = Number(draft.listenPort)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { conflict: '', coexist: '' }
+    const net = tunnelDraftNet(draft)
+    const host = draft.listen.trim() || '127.0.0.1'
+    for (let i = 0; i < tunnels.length; i++) {
+      if (i === safeIdx || !tunnels[i].enabled) continue
+      const other = tunnels[i]
+      const otherPort = Number(other.config.listenPort)
+      if (otherPort !== port) continue
+      const otherNet = tunnelDraftNet(other.config)
+      const otherHost = other.config.listen.trim() || '127.0.0.1'
+      if (otherNet === net && listenOverlap(host, otherHost)) {
+        return {
+          conflict: `与协议「${tunnelDraftTabLabel(other, i)}」在 ${net.toUpperCase()} :${port} 上监听重叠，请修改端口或改为 TCP + UDP 组合。`,
+          coexist: '',
+        }
+      }
+      if (otherNet !== net) {
+        return {
+          conflict: '',
+          coexist: `与「${tunnelDraftTabLabel(other, i)}」共享端口 :${port}（${net.toUpperCase()} 与 ${otherNet.toUpperCase()} 互不冲突，可同时监听）。`,
+        }
+      }
+    }
+    return { conflict: '', coexist: '' }
+  }, [isServer, activeEntry.enabled, tunnels, draft, safeIdx])
+
+  const activeEffectiveEndpoints = useMemo(() => {
+    if (activeEntry.endpointMode === 'custom') {
+      return activeEntry.customEndpoints
+    }
+    const p = Number(draft.listenPort) || 443
+    return sharedEndpoints.map((ep) => ({ ...ep, port: p }))
+  }, [activeEntry.endpointMode, activeEntry.customEndpoints, sharedEndpoints, draft.listenPort])
+
+  const enabledDownloadEndpoints = activeEffectiveEndpoints.filter((ep) => ep.enabled)
+  const sessionTableKind = ['', 'hex', 'base62'].includes(draft.xhttpSessionTable) ? draft.xhttpSessionTable : 'custom'
 
   const handleUploadPem = async (e: ChangeEvent<HTMLInputElement>, field: PEMField) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
     if (file.size > PEM_MAX_BYTES) {
-      setUploads((prev) => ({ ...prev, [field]: { busy: false, error: '文件不能超过 64 KiB。', status: '', fileName: '' } }))
+      setActiveUpload(field, { busy: false, error: '文件不能超过 64 KiB。', status: '', fileName: '' })
       return
     }
-    setUploads((prev) => ({ ...prev, [field]: { busy: true, error: '', status: '', fileName: '' } }))
+    setActiveUpload(field, { busy: true, error: '', status: '', fileName: '' })
     try {
       const text = await file.text()
       const problem = validatePEM(text, field) || (!text.trim() ? '文件为空，请选择 PEM 文件。' : '')
       if (problem) {
-        setUploads((prev) => ({ ...prev, [field]: { busy: false, error: problem, status: '', fileName: '' } }))
+        setActiveUpload(field, { busy: false, error: problem, status: '', fileName: '' })
         return
       }
       updateDraft(field, text.trim())
-      setUploads((prev) => ({
-        ...prev,
-        [field]: {
-          busy: false,
-          error: '',
-          status: '已载入，保存后生效。',
-          fileName: truncateFileName(file.name, 16), // Spec 7.6
-        },
-      }))
+      setActiveUpload(field, {
+        busy: false,
+        error: '',
+        status: '已载入，保存后生效。',
+        fileName: truncateFileName(file.name, 16),
+      })
     } catch {
-      setUploads((prev) => ({ ...prev, [field]: { busy: false, error: '读取失败，请重试或粘贴 PEM。', status: '', fileName: '' } }))
+      setActiveUpload(field, { busy: false, error: '读取失败，请重试或粘贴 PEM。', status: '', fileName: '' })
     }
   }
 
@@ -181,7 +290,8 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
       setGenError('证书有效期须为 1 到 365 天的整数。')
       return
     }
-    const primary = endpoints.find((ep) => ep.enabled) || endpoints[0]
+    const primary = activeEffectiveEndpoints.find((ep) => ep.enabled) || activeEffectiveEndpoints[0]
+    const targetTunnelId = activeEntry.id
     const rev = ++genRevRef.current
     setGenBusy(kind)
     setGenError('')
@@ -194,25 +304,34 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
         ...(kind === 'vless' ? { mode: options.mode, authentication: options.authentication } : {}),
       })
       if (rev !== genRevRef.current) return
-      if (kind === 'reality') {
-        setDraft((p) => ({ ...p, privateKey: res.private_key || '', shortIDs: res.short_id || '' }))
-      } else if (kind === 'short_id') {
-        setDraft((p) => ({ ...p, shortIDs: res.short_id || '' }))
-      } else if (kind === 'mldsa65') {
-        setDraft((p) => ({ ...p, mldsa65Verify: res.public_key || '', mldsa65Seed: res.private_key || '' }))
-      } else if (kind === 'vless') {
-        setDraft((p) => ({ ...p, enc: res.decryption || '' }))
-      } else if (kind === 'hysteria2') {
-        setDraft((p) => ({ ...p, password: res.password || '' }))
-      } else if (kind === 'certificate') {
-        setDraft((p) => ({ ...p, cert: res.cert_pem || '', key: res.key_pem || '', ca: res.ca_pem || '' }))
-        setUploads({
-          cert: { busy: false, error: '', status: '', fileName: '' },
-          key: { busy: false, error: '', status: '', fileName: '' },
-          ca: { busy: false, error: '', status: '', fileName: '' },
-        })
+      setTunnels((prev) =>
+        prev.map((entry) => {
+          if (entry.id !== targetTunnelId) return entry
+          const cfg = { ...entry.config }
+          if (kind === 'reality') {
+            cfg.privateKey = res.private_key || ''
+            cfg.shortIDs = res.short_id || ''
+          } else if (kind === 'short_id') {
+            cfg.shortIDs = res.short_id || ''
+          } else if (kind === 'mldsa65') {
+            cfg.mldsa65Verify = res.public_key || ''
+            cfg.mldsa65Seed = res.private_key || ''
+          } else if (kind === 'vless') {
+            cfg.enc = res.decryption || ''
+          } else if (kind === 'hysteria2') {
+            cfg.password = res.password || ''
+          } else if (kind === 'certificate') {
+            cfg.cert = res.cert_pem || ''
+            cfg.key = res.key_pem || ''
+            cfg.ca = res.ca_pem || ''
+          }
+          return { ...entry, config: cfg }
+        }),
+      )
+      if (kind === 'certificate') {
+        setUploadsById((prev) => ({ ...prev, [targetTunnelId]: emptyUploadState() }))
       }
-      setGenStatus('已生成服务端参数，保存后自动派生客户端配置。')
+      setGenStatus('已生成当前协议的服务端参数，保存后自动派生客户端配置。')
     } catch {
       if (rev === genRevRef.current) setGenError('生成失败，请检查登录状态及生成接口后重试。')
     } finally {
@@ -223,26 +342,37 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   const handleSave = async (): Promise<boolean> => {
     if (readingPem) throw new Error('请等待 PEM 文件读取完成。')
     if (genBusy) throw new Error('请等待密钥生成完成。')
-    if (uploadErr) throw new Error(uploadErr)
-    if (isServer && draft.protocol === 'vless' && draft.transport === 'xhttp' && draft.xhttpHeaders.trim()) {
-      try {
-        parseXHTTPHeaders(draft.xhttpHeaders)
-        setHeadersError('')
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : '请求头格式错误'
-        setHeadersError(msg)
-        throw e
+    for (let i = 0; i < tunnels.length; i++) {
+      const entry = tunnels[i]
+      const uMap = uploadsById[entry.id]
+      if (uMap) {
+        const pErr = Object.values(uMap).map((u) => u.error).find(Boolean)
+        if (pErr) {
+          setActiveIdx(i)
+          throw new Error(pErr)
+        }
+      }
+      if (isServer && entry.config.protocol === 'vless' && entry.config.transport === 'xhttp' && entry.config.xhttpHeaders.trim()) {
+        try {
+          parseXHTTPHeaders(entry.config.xhttpHeaders)
+          if (i === safeIdx) setHeadersError('')
+        } catch (e) {
+          setActiveIdx(i)
+          const msg = e instanceof Error ? e.message : '请求头格式错误'
+          setHeadersError(msg)
+          throw e
+        }
       }
     }
-    const payload = buildNodeSavePayload(role, node?.embedded ? { ...draft, mode: 'online' } : draft, endpoints, originalTunnel)
-    const saved = await api<Node>(draft.id ? `/nodes/${encodeURIComponent(draft.id)}` : '/nodes', draft.id ? 'PUT' : 'POST', payload)
+    const effectiveMeta = node?.embedded ? { ...meta, mode: 'online' as const } : meta
+    const payload = buildMultiNodeSavePayload(role, effectiveMeta, sharedEndpoints, tunnels)
+    const saved = await api<Node>(meta.id ? `/nodes/${encodeURIComponent(meta.id)}` : '/nodes', meta.id ? 'PUT' : 'POST', payload)
     if (!node && isServer) discardDraft()
     await onSaved(saved)
     return true
   }
 
-  const enabledDownloadEndpoints = endpoints.filter((ep) => ep.enabled)
-  const sessionTableKind = ['', 'hex', 'base62'].includes(draft.xhttpSessionTable) ? draft.xhttpSessionTable : 'custom'
+  const enabledTunnelCount = tunnels.filter((t) => t.enabled).length
 
   return (
     <Modal
@@ -250,8 +380,8 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
       onClose={onClose}
       isForm
       size={isServer ? 'lg' : 'md'}
-      title={`${draft.id ? '编辑' : '新建'}${isServer ? '公网网关' : '内网节点'}`}
-      saveLabel={draft.id ? '保存' : '创建'}
+      title={`${meta.id ? '编辑' : '新建'}${isServer ? '公网网关' : '内网节点'}`}
+      saveLabel={meta.id ? '保存' : '创建'}
       disabled={readingPem || !!uploadErr || !!genBusy}
       onSubmit={handleSave}
     >
@@ -274,8 +404,8 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
             type="text"
             maxLength={128}
             required
-            value={draft.name}
-            onChange={(e) => updateDraft('name', e.target.value)}
+            value={meta.name}
+            onChange={(e) => setMeta((p) => ({ ...p, name: e.target.value }))}
           />
         </div>
 
@@ -295,8 +425,8 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
           ) : (
             <Segmented<'online' | 'offline'>
               ariaLabel="节点模式"
-              value={draft.mode}
-              onChange={(mode) => updateDraft('mode', mode)}
+              value={meta.mode}
+              onChange={(mode) => setMeta((p) => ({ ...p, mode }))}
               options={[
                 { value: 'online', label: '在线受控' },
                 { value: 'offline', label: '脱机独立' },
@@ -304,7 +434,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
             />
           )}
           <span className="field-help">
-            {draft.mode === 'offline' && !node?.embedded
+            {meta.mode === 'offline' && !node?.embedded
               ? '脱机独立：节点不连接 Hub 控制面、不轮询心跳；保存后导出脱机配置直接启动。'
               : '在线受控：节点通过接入令牌连接 Hub，实时同步修订并上报心跳与链路状态。'}
           </span>
@@ -313,134 +443,362 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
 
       {isServer && (
         <>
-          {/* Section 2: Local Bind & Connect Endpoints */}
+          {/* Section 2: Gateway Shared Public Host(s) */}
           <div className="form-section">
-            <span className="form-section-title">本地监听与客户端连接入口</span>
-            <div className="form-grid-2">
-              <div className="field">
-                <label className="field-label" htmlFor="node-listen-host">本地监听 IP</label>
-                <input
-                  id="node-listen-host"
-                  className="mono ltr-force"
-                  type="text"
-                  value={draft.listen}
-                  placeholder="0.0.0.0 或 ::"
-                  onChange={(e) => updateDraft('listen', e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label" htmlFor="node-listen-port">本地监听端口</label>
-                <input
-                  id="node-listen-port"
-                  className="mono tabular ltr-force"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  required
-                  value={draft.listenPort}
-                  onChange={(e) => {
-                    const v = e.target.value
-                    updateDraft('listenPort', v)
-                    if (endpointAutoPortRef.current && /^\d+$/.test(v) && endpoints[0]) {
-                      setEndpoints((prev) => prev.map((ep, i) => (i === 0 ? { ...ep, port: Number(v) } : ep)))
-                    }
-                  }}
-                />
-              </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span className="form-section-title">网关默认公网地址</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                onClick={() =>
+                  setSharedEndpoints((prev) => [
+                    ...prev,
+                    {
+                      id: `endpoint-${Date.now()}-${prev.length}`,
+                      name: prev.length ? `备用地址 ${prev.length}` : '首选地址',
+                      host: prev[0]?.host || '127.0.0.1',
+                      port: Number(tunnels[0]?.config.listenPort) || 443,
+                      enabled: true,
+                    },
+                  ])
+                }
+              >
+                <Plus size={14} />
+                <span>添加公网主机</span>
+              </button>
             </div>
+            <span className="field-help" style={{ marginTop: -4 }}>
+              各协议栈默认共享此公网 IP / 域名并自动匹配各自的监听端口；如需套用 CDN 域名或独立端口映射，可在下方具体协议内切换为「自定义接入地址」。
+            </span>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div className="field-label">
-                <span>连接地址</span>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-soft"
-                  onClick={() =>
-                    setEndpoints((prev) => [
-                      ...prev,
-                      {
-                        id: `endpoint-${Date.now()}-${prev.length}`,
-                        name: prev.length ? `备用地址 ${prev.length}` : '首选地址',
-                        host: '127.0.0.1',
-                        port: Number(draft.listenPort) || 443,
-                        enabled: true,
-                      },
-                    ])
-                  }
-                >
-                  <Plus size={14} />
-                  <span>添加入口</span>
-                </button>
-              </div>
-              {endpoints.map((ep, idx) => (
-                <div
-                  key={ep.id}
-                  className="subpanel-card"
-                  style={{
-                    padding: 12,
-                    display: 'grid',
-                    gap: 10,
-                  }}
-                >
-                  <div className="form-grid-2">
-                    <div className="field">
-                      <label className="field-label">入口名称</label>
-                      <input
-                        type="text"
-                        value={ep.name}
-                        onChange={(e) => setEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)))}
-                      />
-                    </div>
-                    <div className="field">
-                      <label className="field-label">连接端口</label>
-                      <input
-                        className="mono tabular ltr-force"
-                        type="number"
-                        min={1}
-                        max={65535}
-                        value={ep.port}
-                        onChange={(e) => {
-                          if (idx === 0) endpointAutoPortRef.current = false
-                          setEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, port: Number(e.target.value) } : item)))
-                        }}
-                      />
-                    </div>
+            {sharedEndpoints.map((ep, idx) => (
+              <div
+                key={ep.id}
+                className="subpanel-card"
+                style={{ padding: 12, display: 'grid', gap: 10 }}
+              >
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label className="field-label">地址名称</label>
+                    <input
+                      type="text"
+                      value={ep.name}
+                      onChange={(e) =>
+                        setSharedEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)))
+                      }
+                    />
                   </div>
                   <div className="field">
-                    <label className="field-label">可达主机 / 域名</label>
+                    <label className="field-label">公网可达 IP / 域名</label>
                     <input
                       className="mono ltr-force"
                       type="text"
                       value={ep.host}
-                      placeholder="gateway.example.com"
-                      onChange={(e) => setEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, host: e.target.value } : item)))}
+                      placeholder="gateway.example.com 或 203.0.113.10"
+                      onChange={(e) =>
+                        setSharedEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, host: e.target.value } : item)))
+                      }
                     />
                   </div>
+                </div>
+                {sharedEndpoints.length > 1 && (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <Switch
                       checked={ep.enabled}
-                      label="启用此入口"
-                      onChange={(checked) => setEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, enabled: checked } : item)))}
+                      label="启用此公网地址"
+                      onChange={(checked) =>
+                        setSharedEndpoints((prev) => prev.map((item, i) => (i === idx ? { ...item, enabled: checked } : item)))
+                      }
                     />
                     <button
                       type="button"
                       className="btn btn-sm btn-danger-ghost"
-                      disabled={endpoints.length === 1}
-                      onClick={() => setEndpoints((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => setSharedEndpoints((prev) => prev.filter((_, i) => i !== idx))}
                     >
                       <Trash2 size={14} />
                       <span>移除</span>
                     </button>
                   </div>
-                </div>
-              ))}
-            </div>
+                )}
+              </div>
+            ))}
           </div>
 
-          {/* Section 3: Protocol & Security Stack */}
+          {/* Section 3: Multi-Protocol Listener Stack */}
           <div className="form-section">
-            <span className="form-section-title">隧道协议与安全层</span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className="form-section-title">隧道协议监听栈</span>
+                <Badge
+                  text={tunnels.length > 1 ? `${enabledTunnelCount}/${tunnels.length} 协议启用` : '单协议（可扩展多协议）'}
+                  tone={tunnels.length > 1 ? 'accent' : 'neutral'}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                disabled={tunnels.length >= MAX_SERVER_TUNNELS}
+                onClick={addProtocolTab}
+              >
+                <Plus size={14} />
+                <span>添加协议入口</span>
+              </button>
+            </div>
 
+            {tunnels.length > 1 && (
+              <div className="protocol-tabs" role="tablist" aria-label="网关协议栈列表">
+                {tunnels.map((entry, idx) => {
+                  const l4 = tunnelDraftNet(entry.config).toUpperCase()
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={idx === safeIdx}
+                      className="protocol-tab"
+                      onClick={() => {
+                        setActiveIdx(idx)
+                        setGenStatus('')
+                        setGenError('')
+                        setHeadersError('')
+                      }}
+                    >
+                      <span className={`protocol-tab-dot${entry.enabled ? '' : ' off'}`} />
+                      <span>{tunnelDraftTabLabel(entry, idx)}</span>
+                      <span className="protocol-tab-l4">{l4}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Active Protocol Identity & Enable Controls */}
+            <div className="subpanel-card" style={{ padding: 12, display: 'grid', gap: 12 }}>
+              {(tunnels.length > 1 || !!activeEntry.name) && (
+                <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                  <div className="field" style={{ flex: '1 1 220px' }}>
+                    <label className="field-label" htmlFor="proto-alias">协议备注名称（可选）</label>
+                    <input
+                      id="proto-alias"
+                      type="text"
+                      maxLength={128}
+                      placeholder="例如：REALITY 直连 / Hysteria2 高速 / CDN 线路"
+                      value={activeEntry.name}
+                      onChange={(e) => updateActiveEntry((item) => ({ ...item, name: e.target.value }))}
+                    />
+                  </div>
+                  {tunnels.length > 1 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingBottom: 4 }}>
+                      <Switch
+                        checked={activeEntry.enabled}
+                        disabled={activeEntry.enabled && enabledTunnelCount <= 1}
+                        label="启用此协议"
+                        onChange={(checked) => updateActiveEntry((item) => ({ ...item, enabled: checked }))}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger-ghost"
+                        onClick={() => removeProtocolTab(safeIdx)}
+                      >
+                        <Trash2 size={14} />
+                        <span>删除协议</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="form-grid-2">
+                <div className="field">
+                  <label className="field-label" htmlFor="node-listen-host">本地监听 IP</label>
+                  <input
+                    id="node-listen-host"
+                    className="mono ltr-force"
+                    type="text"
+                    value={draft.listen}
+                    placeholder="0.0.0.0 或 ::"
+                    onChange={(e) => updateDraft('listen', e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="node-listen-port">
+                    <span>本地监听端口</span>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>{tunnelDraftNet(draft).toUpperCase()}</span>
+                  </label>
+                  <input
+                    id="node-listen-port"
+                    className="mono tabular ltr-force"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    required
+                    value={draft.listenPort}
+                    onChange={(e) => updateDraft('listenPort', e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <InlineAlert message={portConflictHint.conflict} />
+              {portConflictHint.coexist && (
+                <span className="field-help" style={{ color: 'var(--good)' }}>{portConflictHint.coexist}</span>
+              )}
+
+              <div className="field">
+                <span className="field-label">当前协议客户端接入地址</span>
+                <Segmented<'inherit' | 'custom'>
+                  ariaLabel="当前协议客户端接入地址模式"
+                  value={activeEntry.endpointMode}
+                  onChange={(mode) =>
+                    updateActiveEntry((item) => {
+                      if (mode === 'custom' && !item.customEndpoints.length) {
+                        const p = Number(item.config.listenPort) || 443
+                        return {
+                          ...item,
+                          endpointMode: 'custom',
+                          customEndpoints: sharedEndpoints.map((ep, i) => ({
+                            ...ep,
+                            id: ep.id || `${item.id}-ep-${i}`,
+                            port: p,
+                          })),
+                        }
+                      }
+                      return { ...item, endpointMode: mode }
+                    })
+                  }
+                  options={[
+                    { value: 'inherit', label: '复用网关默认地址' },
+                    { value: 'custom', label: '自定义独立地址（CDN / 端口映射）' },
+                  ]}
+                />
+                {activeEntry.endpointMode === 'inherit' && (
+                  <span className="field-help mono ltr-force">
+                    客户端将连接：
+                    {activeEffectiveEndpoints
+                      .filter((ep) => ep.enabled)
+                      .map((ep) => formatEndpoint(ep.host, ep.port))
+                      .join(' , ') || '请先填写网关默认公网地址'}
+                  </span>
+                )}
+              </div>
+
+              {activeEntry.endpointMode === 'custom' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="field-label">
+                    <span>协议专属接入地址</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-soft"
+                      onClick={() =>
+                        updateActiveEntry((item) => ({
+                          ...item,
+                          customEndpoints: [
+                            ...item.customEndpoints,
+                            {
+                              id: `${item.id}-ep-${Date.now()}-${item.customEndpoints.length}`,
+                              name: item.customEndpoints.length ? `备用入口 ${item.customEndpoints.length}` : '首选入口',
+                              host: sharedEndpoints[0]?.host || '127.0.0.1',
+                              port: Number(item.config.listenPort) || 443,
+                              enabled: true,
+                            },
+                          ],
+                        }))
+                      }
+                    >
+                      <Plus size={14} />
+                      <span>添加专属入口</span>
+                    </button>
+                  </div>
+                  {activeEntry.customEndpoints.map((ep, idx) => (
+                    <div
+                      key={ep.id}
+                      style={{
+                        padding: 10,
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--line-subtle)',
+                        background: 'var(--surface-1)',
+                        display: 'grid',
+                        gap: 10,
+                      }}
+                    >
+                      <div className="form-grid-2">
+                        <div className="field">
+                          <label className="field-label">入口名称</label>
+                          <input
+                            type="text"
+                            value={ep.name}
+                            onChange={(e) =>
+                              updateActiveEntry((item) => ({
+                                ...item,
+                                customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, name: e.target.value } : ce)),
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="field-label">外部连接端口</label>
+                          <input
+                            className="mono tabular ltr-force"
+                            type="number"
+                            min={1}
+                            max={65535}
+                            value={ep.port}
+                            onChange={(e) =>
+                              updateActiveEntry((item) => ({
+                                ...item,
+                                customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, port: Number(e.target.value) } : ce)),
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="field">
+                        <label className="field-label">可达主机 / CDN 域名</label>
+                        <input
+                          className="mono ltr-force"
+                          type="text"
+                          value={ep.host}
+                          placeholder="cdn.example.com"
+                          onChange={(e) =>
+                            updateActiveEntry((item) => ({
+                              ...item,
+                              customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, host: e.target.value } : ce)),
+                            }))
+                          }
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Switch
+                          checked={ep.enabled}
+                          label="启用此入口"
+                          onChange={(checked) =>
+                            updateActiveEntry((item) => ({
+                              ...item,
+                              customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, enabled: checked } : ce)),
+                            }))
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger-ghost"
+                          disabled={activeEntry.customEndpoints.length === 1}
+                          onClick={() =>
+                            updateActiveEntry((item) => ({
+                              ...item,
+                              customEndpoints: item.customEndpoints.filter((_, i) => i !== idx),
+                            }))
+                          }
+                        >
+                          <Trash2 size={14} />
+                          <span>移除</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Protocol & Security Configurator (scoped to activeEntry) */}
             <div className="protocol-cards" role="group" aria-label="隧道协议">
               <button
                 type="button"
@@ -538,7 +896,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                         min={1}
                         max={365}
                         value={options.ttl}
-                        onChange={(e) => setOptions((p) => ({ ...p, ttl: Number(e.target.value) }))}
+                        onChange={(e) => updateOptions((p) => ({ ...p, ttl: Number(e.target.value) }))}
                       />
                     </div>
                     <button type="button" className="btn btn-soft" disabled={!!genBusy || readingPem} onClick={() => void handleGenerate('certificate')}>
@@ -675,7 +1033,11 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                           <span>生成 ML-DSA-65</span>
                         </button>
                         {(draft.mldsa65Seed || draft.mldsa65Verify) && (
-                          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setDraft((p) => ({ ...p, mldsa65Seed: '', mldsa65Verify: '' }))}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => updateActiveEntry((item) => ({ ...item, config: { ...item.config, mldsa65Seed: '', mldsa65Verify: '' } }))}
+                          >
                             关闭
                           </button>
                         )}
@@ -703,7 +1065,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                     <Segmented<'native' | 'xorpub' | 'random'>
                       ariaLabel="生成模式"
                       value={options.mode}
-                      onChange={(mode) => setOptions((p) => ({ ...p, mode }))}
+                      onChange={(mode) => updateOptions((p) => ({ ...p, mode }))}
                       options={[
                         { value: 'native', label: 'native' },
                         { value: 'xorpub', label: 'xorpub' },
@@ -716,7 +1078,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                     <Segmented<'x25519' | 'mlkem768'>
                       ariaLabel="认证算法"
                       value={options.authentication}
-                      onChange={(authentication) => setOptions((p) => ({ ...p, authentication }))}
+                      onChange={(authentication) => updateOptions((p) => ({ ...p, authentication }))}
                       options={[
                         { value: 'x25519', label: 'X25519' },
                         { value: 'mlkem768', label: 'ML-KEM-768' },
@@ -842,7 +1204,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                       onChange={(v) => updateDraft('xhttpDownloadEndpoint', v)}
                       options={[
                         { value: '', label: '与上行相同' },
-                        ...enabledDownloadEndpoints.map((ep) => ({ value: ep.id, label: `${ep.name} · ${ep.host}:${ep.port}` })),
+                        ...enabledDownloadEndpoints.map((ep) => ({ value: ep.id, label: `${ep.name} · ${formatEndpoint(ep.host, ep.port)}` })),
                       ]}
                     />
                   </div>
@@ -893,11 +1255,14 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                           ariaLabel="填充位置"
                           value={draft.xhttpPaddingPlacement}
                           onChange={(p) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              xhttpPaddingPlacement: p,
-                              xhttpPaddingKey: 'x_padding',
-                              xhttpPaddingHeader: p === 'query_in_header' ? 'Referer' : 'X-Padding',
+                            updateActiveEntry((item) => ({
+                              ...item,
+                              config: {
+                                ...item.config,
+                                xhttpPaddingPlacement: p,
+                                xhttpPaddingKey: 'x_padding',
+                                xhttpPaddingHeader: p === 'query_in_header' ? 'Referer' : 'X-Padding',
+                              },
                             }))
                           }
                           options={[
@@ -996,7 +1361,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                         <Select<MetaPlacement>
                           ariaLabel="会话 ID 位置"
                           value={draft.xhttpSessionPlacement}
-                          onChange={(v) => setDraft((p) => ({ ...p, xhttpSessionPlacement: v, xhttpSessionKey: '' }))}
+                          onChange={(v) => updateActiveEntry((item) => ({ ...item, config: { ...item.config, xhttpSessionPlacement: v, xhttpSessionKey: '' } }))}
                           options={[
                             { value: 'path', label: '路径（默认）' },
                             { value: 'query', label: '查询参数' },
@@ -1018,7 +1383,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                             <Select<MetaPlacement>
                               ariaLabel="序号位置"
                               value={draft.xhttpSeqPlacement}
-                              onChange={(v) => setDraft((p) => ({ ...p, xhttpSeqPlacement: v, xhttpSeqKey: '' }))}
+                              onChange={(v) => updateActiveEntry((item) => ({ ...item, config: { ...item.config, xhttpSeqPlacement: v, xhttpSeqKey: '' } }))}
                               options={[
                                 { value: 'path', label: '路径（默认）' },
                                 { value: 'query', label: '查询参数' },
@@ -1041,10 +1406,13 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                           ariaLabel="会话字符表"
                           value={sessionTableKind as '' | 'hex' | 'base62' | 'custom'}
                           onChange={(kind) =>
-                            setDraft((p) => ({
-                              ...p,
-                              xhttpSessionTable: kind === 'custom' ? '0123456789ABCDEFGHIJKLMNOPQRSTUV' : kind,
-                              xhttpSessionLength: kind ? 32 : 0,
+                            updateActiveEntry((item) => ({
+                              ...item,
+                              config: {
+                                ...item.config,
+                                xhttpSessionTable: kind === 'custom' ? '0123456789ABCDEFGHIJKLMNOPQRSTUV' : kind,
+                                xhttpSessionLength: kind ? 32 : 0,
+                              },
                             }))
                           }
                           options={[

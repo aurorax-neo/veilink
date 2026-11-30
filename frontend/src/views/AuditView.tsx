@@ -4,7 +4,7 @@ import { useConsole } from '../context/ConsoleContext'
 import { actionLabel, actionTone, copyText, formatTime, relativeAge, serverNowMs, triggerHaptic } from '../format'
 import type { Audit, PageId } from '../types'
 import { Badge, EmptyState } from '../components/ui/Badge'
-import { Segmented } from '../components/ui/Controls'
+import { PageHeaderActions, Segmented } from '../components/ui/Controls'
 
 type AuditCategory = 'all' | 'node' | 'mapping'
 const PAGE_STEP = 100
@@ -99,6 +99,22 @@ export function AuditView() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {(query.trim() || category !== 'all') && (
+        <PageHeaderActions>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => {
+              setQuery('')
+              changeCategory('all')
+            }}
+          >
+            <RotateCcw size={13} />
+            <span>{dict.common.reset}</span>
+          </button>
+        </PageHeaderActions>
+      )}
+
       <div className="toolbar">
         <Segmented<AuditCategory>
           ariaLabel="审计分类"
@@ -123,19 +139,6 @@ export function AuditView() {
             }}
           />
         </div>
-        {(query.trim() || category !== 'all') && (
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => {
-              setQuery('')
-              changeCategory('all')
-            }}
-          >
-            <RotateCcw size={13} />
-            <span>{dict.common.reset}</span>
-          </button>
-        )}
       </div>
 
       <section className="panel">
@@ -166,17 +169,17 @@ export function AuditView() {
                       <span className="cell-sub tabular">{relativeAge(item.at, renderNow)}</span>
                     </div>
 
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} />
-                      <Badge text={target.kind} />
+                    <div className="cell-inline-nowrap" style={{ gap: 6 }}>
+                      <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} className="badge-sm" />
+                      <Badge text={target.kind} className="badge-sm" />
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, width: '100%' }}>
                       {target.name && target.page && (
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost"
-                          style={{ minHeight: 30, padding: '0 8px', color: 'var(--accent-strong)' }}
+                          style={{ minHeight: 28, padding: '0 8px', color: 'var(--accent-strong)' }}
                           onClick={() => navigate(target.page!)}
                         >
                           {target.name}
@@ -184,13 +187,13 @@ export function AuditView() {
                       )}
                       {item.object && (
                         <>
-                          <code className="cell-sub ltr-force" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                          <code className="cell-sub ltr-force" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.object}>
                             {item.object}
                           </code>
                           <button
                             type="button"
                             className={`btn btn-sm btn-ghost ${copiedKey === copyKey ? 'copy-bounce' : ''}`}
-                            style={{ minHeight: 28, padding: '0 8px' }}
+                            style={{ minHeight: 28, padding: '0 8px', flexShrink: 0 }}
                             onClick={() => void handleCopyId(item.object, copyKey)}
                           >
                             {copiedKey === copyKey ? <Check size={12} style={{ color: 'var(--good)' }} /> : <Copy size={12} />}

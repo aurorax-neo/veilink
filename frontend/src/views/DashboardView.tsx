@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, AlertTriangle, ArrowLeftRight, ArrowRight, Laptop, Network, Server, ShieldCheck } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
-import { actionLabel, actionTone, attentionReasons, byNameAndId, formatBytes, heartbeatOnline, isOfflineNode, nodeOperational, presence, relativeAge, revisionState, serverNowMs, tunnelBadges } from '../format'
+import { actionLabel, actionTone, attentionReasons, byNameAndId, effectiveServerTunnels, formatBytes, heartbeatOnline, isOfflineNode, mappingLinked, nodeOperational, presence, relativeAge, revisionState, serverNowMs, tunnelCompactBadges } from '../format'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import { Badge, EmptyState } from '../components/ui/Badge'
 import { TopologyCanvas } from '../components/TopologyCanvas'
@@ -43,7 +43,7 @@ export function DashboardView() {
   const readyClients = useMemo(() => clients.filter((n) => nodeOperational(n, renderNow)).length, [clients, renderNow])
   const enabledMappings = useMemo(() => mappings.filter((m) => m.enabled).length, [mappings])
   const linkedMappings = useMemo(
-    () => mappings.filter((m) => m.enabled && mappingStatuses[m.id]?.server?.linked && mappingStatuses[m.id]?.client?.linked).length,
+    () => mappings.filter((m) => m.enabled && mappingLinked(mappingStatuses[m.id])).length,
     [mappings, mappingStatuses],
   )
   const attention = useMemo(() => nodes.filter((n) => attentionReasons(n, renderNow).length > 0).sort(byNameAndId), [nodes, renderNow])
@@ -217,21 +217,29 @@ export function DashboardView() {
                     const rev = revisionState(node)
                     return (
                       <tr key={node.id} style={{ cursor: 'pointer' }} onClick={() => navigate('servers')}>
-                        <td>
-                          <div style={{ fontWeight: 'var(--fw-medium)' }}>{node.name}</div>
+                        <td className="cell-nowrap">
+                          <div className="cell-primary-truncate" style={{ fontWeight: 'var(--fw-medium)', maxWidth: 168 }} title={node.name}>{node.name}</div>
                           <div className="cell-sub tabular ltr-force">
                             {mappings.filter((m) => m.server_id === node.id).length} 条映射
                           </div>
                         </td>
-                        <td><Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} /></td>
-                        <td>
-                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                            {tunnelBadges(node).slice(0, 3).map((b) => (
-                              <Badge key={b.text} text={b.text} tone={b.tone} />
-                            ))}
-                          </div>
+                        <td className="cell-nowrap"><Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} /></td>
+                        <td className="cell-nowrap">
+                          {(() => {
+                            const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+                            const activeCount = activeEntries.length
+                            const primary = activeEntries[0]?.tunnel ?? node.tunnel
+                            return (
+                              <div className="cell-inline-nowrap" style={{ gap: 4 }}>
+                                {tunnelCompactBadges(primary).map((b) => (
+                                  <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
+                                ))}
+                                {activeCount > 1 && <Badge text={`+${activeCount - 1} 协议`} tone="accent" className="badge-sm" />}
+                              </div>
+                            )
+                          })()}
                         </td>
-                        <td><Badge text={rev.text} tone={rev.tone} /></td>
+                        <td className="cell-nowrap"><Badge text={rev.text} tone={rev.tone} /></td>
                       </tr>
                     )
                   })}
@@ -268,13 +276,13 @@ export function DashboardView() {
                     const rev = revisionState(node)
                     return (
                       <tr key={node.id} style={{ cursor: 'pointer' }} onClick={() => navigate('clients')}>
-                        <td>
-                          <div style={{ fontWeight: 'var(--fw-medium)' }}>{node.name}</div>
+                        <td className="cell-nowrap">
+                          <div className="cell-primary-truncate" style={{ fontWeight: 'var(--fw-medium)', maxWidth: 180 }} title={node.name}>{node.name}</div>
                           <div className="cell-sub tabular ltr-force">{isOfflineNode(node) ? '脱机独立' : node.software_version || '—'}</div>
                         </td>
-                        <td><Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} /></td>
-                        <td className="tabular">{mappings.filter((m) => m.client_id === node.id).length}</td>
-                        <td><Badge text={rev.text} tone={rev.tone} /></td>
+                        <td className="cell-nowrap"><Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} /></td>
+                        <td className="tabular cell-nowrap">{mappings.filter((m) => m.client_id === node.id).length}</td>
+                        <td className="cell-nowrap"><Badge text={rev.text} tone={rev.tone} /></td>
                       </tr>
                     )
                   })}
@@ -298,10 +306,10 @@ export function DashboardView() {
         ) : (
           <ul className="audit-list">
             {audit.slice(0, 5).map((item, idx) => (
-              <li key={`${item.at}-${item.action}-${idx}`} className="audit-item">
-                <span className="cell-sub tabular">{relativeAge(item.at, renderNow)}</span>
-                <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} />
-                <code className="cell-sub ltr-force" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <li key={`${item.at}-${item.action}-${idx}`} className="audit-item audit-item-compact">
+                <span className="cell-sub tabular cell-nowrap">{relativeAge(item.at, renderNow)}</span>
+                <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} className="badge-sm" />
+                <code className="cell-sub ltr-force" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {item.object || '—'}
                 </code>
               </li>

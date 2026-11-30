@@ -1,4 +1,4 @@
-import type { Mapping, Node } from './types'
+import type { ConnectEndpoint, Mapping, MappingStatus, Node, TunnelConfig, TunnelEntry } from './types'
 
 export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'bad' | 'accent' | 'purple'
 
@@ -153,6 +153,16 @@ export function isOfflineNode(node?: Pick<Node, 'mode' | 'embedded'> | null): bo
   return Boolean(node && !node.embedded && node.mode === 'offline')
 }
 
+/** A mapping whose own listener failed to start (e.g. port taken) must never count as linked,
+ * even though the shared tunnel session of its binding is up. */
+export function mappingApplyFailed(st?: MappingStatus | null): boolean {
+  return st?.server?.reason === 'apply_failed' || st?.client?.reason === 'apply_failed'
+}
+
+export function mappingLinked(st?: MappingStatus | null): boolean {
+  return Boolean(st?.server?.linked && st?.client?.linked) && !mappingApplyFailed(st)
+}
+
 export function heartbeatOnline(node: Node, now = serverNowMs()): boolean {
   if (isOfflineNode(node)) return false
   if (node.revoked || node.last_seen <= 0) return false
@@ -172,7 +182,7 @@ export function presence(node: Node, now = serverNowMs()): { text: string; tone:
   if (node.revoked) return { text: '已吊销', tone: 'bad' }
   if (node.disabled) return { text: '已停用', tone: 'neutral' }
   if (isOfflineNode(node)) return { text: '脱机独立', tone: 'info' }
-  if (heartbeatOnline(node, now)) return { text: '近期在线', tone: 'good' }
+  if (heartbeatOnline(node, now)) return { text: '在线', tone: 'good' }
   if (!node.last_seen) return { text: '尚未连接', tone: 'neutral' }
   if (now / 1000 - node.last_seen < -CLOCK_SKEW_TOLERANCE_SEC) return { text: '时钟偏移', tone: 'warn' }
   return { text: '心跳超时', tone: 'warn' }
@@ -195,8 +205,61 @@ export function revisionState(node: Node): { text: string; tone: Tone } {
   return { text: '待同步', tone: 'warn' }
 }
 
-export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
-  const t = node.tunnel
+export function tunnelConfigNet(t?: TunnelConfig): 'tcp' | 'udp' {
+  if (!t) return 'tcp'
+  if (t.protocol === 'hysteria2' || t.hysteria2?.password) return 'udp'
+  if (t.xhttp?.path && t.xhttp?.http_version === '3') return 'udp'
+  return 'tcp'
+}
+
+export function effectiveServerTunnels(node?: Node | null): TunnelEntry[] {
+  if (!node || node.role !== 'server') return []
+  if (node.tunnels?.length) return node.tunnels
+  return [
+    {
+      id: 'primary',
+      name: '',
+      enabled: true,
+      tunnel: node.tunnel || {},
+    },
+  ]
+}
+
+export function tunnelEntryEndpoints(node: Node, entry: TunnelEntry): ConnectEndpoint[] {
+  if (entry.connect_endpoints?.length) {
+    return entry.connect_endpoints
+  }
+  const base: ConnectEndpoint[] = node.connect_endpoints?.length
+    ? node.connect_endpoints.map((ep) => ({ ...ep }))
+    : node.address && node.port
+      ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port, enabled: true }]
+      : []
+  if (node.tunnels?.length && entry.tunnel?.listen_port && entry.tunnel.listen_port > 0) {
+    return base.map((ep) => ({ ...ep, port: entry.tunnel.listen_port! }))
+  }
+  return base
+}
+
+export function tunnelConfigShortName(t?: TunnelConfig): string {
+  if (!t) return '未配置'
+  const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
+  if (protocol === 'hysteria2') return 'Hysteria2'
+  if (t.xhttp?.path) return 'XHTTP'
+  if (t.reality && Object.values(t.reality).some(Boolean)) return 'REALITY'
+  if (t.transport_security === 'plain') return 'Encryption'
+  if (t.transport_security === 'tls') return 'VLESS+TLS'
+  return 'VLESS'
+}
+
+export function tunnelEntryLabel(entry: TunnelEntry, fallbackPort?: number): string {
+  const custom = entry.name?.trim()
+  const port = entry.tunnel?.listen_port || fallbackPort || 0
+  const short = tunnelConfigShortName(entry.tunnel)
+  if (custom) return port > 0 ? `${custom} · ${short} :${port}` : `${custom} · ${short}`
+  return port > 0 ? `${short} :${port}` : short
+}
+
+export function tunnelConfigBadges(t?: TunnelConfig): Array<{ text: string; tone: Tone }> {
   if (!t) return [{ text: '未配置', tone: 'neutral' }]
   const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
   if (protocol === 'hysteria2') {
@@ -224,8 +287,51 @@ export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
   return chips
 }
 
-export function tunnelSummaryText(node: Node): string {
-  const t = node.tunnel
+export function tunnelCompactBadges(t?: TunnelConfig): Array<{ text: string; tone: Tone }> {
+  if (!t) return [{ text: '未配置', tone: 'neutral' }]
+  const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
+  if (protocol === 'hysteria2') {
+    return [
+      { text: 'Hysteria2', tone: 'purple' },
+      { text: 'QUIC', tone: 'info' },
+    ]
+  }
+  if (t.xhttp?.path) {
+    const hv = t.xhttp.http_version ? `H${t.xhttp.http_version}` : 'XHTTP'
+    const sec = t.transport_security === 'tls' || t.xhttp.tls ? 'TLS' : 'Plain'
+    return [
+      { text: hv === 'XHTTP' ? 'XHTTP' : `XHTTP · ${hv}`, tone: 'info' },
+      { text: sec, tone: sec === 'TLS' ? 'good' : 'warn' },
+    ]
+  }
+  if (t.reality && Object.values(t.reality).some(Boolean)) {
+    return [
+      { text: 'REALITY', tone: 'good' },
+      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'purple' } : { text: 'TCP', tone: 'info' },
+    ]
+  }
+  if (t.transport_security === 'plain') {
+    return [
+      { text: 'Encryption', tone: 'purple' },
+      { text: 'TCP', tone: 'info' },
+    ]
+  }
+  if (t.transport_security === 'tls') {
+    return [
+      { text: 'VLESS · TLS', tone: 'good' },
+      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'purple' } : { text: 'TCP', tone: 'info' },
+    ]
+  }
+  return [{ text: 'VLESS', tone: 'accent' }]
+}
+
+export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
+  const active = effectiveServerTunnels(node).filter((e) => e.enabled)
+  const primary = active[0]?.tunnel ?? node.tunnel
+  return tunnelConfigBadges(primary)
+}
+
+export function tunnelConfigSummaryText(t?: TunnelConfig): string {
   const protocol = t?.protocol || (t?.hysteria2?.password ? 'hysteria2' : 'vless')
   const enc = protocol === 'vless' ? t?.decryption : ''
   const additive = enc && enc !== 'none' ? ' + Encryption' : ''
@@ -239,6 +345,16 @@ export function tunnelSummaryText(node: Node): string {
   if (t?.transport_security === 'plain') return 'VLESS / TCP · Encryption'
   if (t?.transport_security === 'tls') return `VLESS / TCP · TLS${t.flow ? ` · ${t.flow}` : ''}${additive}`
   return '未配置安全模式'
+}
+
+export function tunnelSummaryText(node: Node): string {
+  const active = effectiveServerTunnels(node).filter((e) => e.enabled)
+  if (active.length > 1) {
+    return active
+      .map((e) => `${e.name?.trim() ? `${e.name.trim()}: ` : ''}${tunnelConfigSummaryText(e.tunnel)}`)
+      .join(' | ')
+  }
+  return tunnelConfigSummaryText(active[0]?.tunnel ?? node.tunnel)
 }
 
 export function attentionReasons(node: Node, now = serverNowMs()): string[] {
@@ -331,7 +447,7 @@ function normalizedIP(value: string): string | null {
   return [...left, ...Array(missing).fill('0'), ...right].map((part) => part.padStart(4, '0')).join(':')
 }
 
-function listenOverlap(a: string, b: string): boolean {
+export function listenOverlap(a: string, b: string): boolean {
   const first = normalizedIP(a)
   const second = normalizedIP(b)
   if (!first || !second) return false
@@ -425,6 +541,7 @@ export function validateMapping(
     name: string
     serverId: string
     clientId: string
+    tunnelId?: string
     connectEndpointId?: string
     bandwidthLimit?: string
     pool: number
@@ -457,16 +574,19 @@ export function validateMapping(
   const server = nodes.find((node) => node.id === input.serverId && node.role === 'server' && !node.revoked)
   const client = nodes.find((node) => node.id === input.clientId && node.role === 'client' && !node.revoked)
   if (!server || !client) return '请选择可用的服务端和客户端。'
-  const candidates = server.connect_endpoints?.length
-    ? server.connect_endpoints
-    : server.address && server.port
-      ? [{ id: 'primary', enabled: true }]
-      : []
+  const allEntries = effectiveServerTunnels(server)
+  const selectedEntry = input.tunnelId
+    ? allEntries.find((e) => e.id === input.tunnelId && e.enabled)
+    : allEntries.find((e) => e.enabled)
+  if (!selectedEntry) {
+    return '所选转发协议入口已停用或不存在，请重新选择。'
+  }
+  const candidates = tunnelEntryEndpoints(server, selectedEntry)
   if (!candidates.some((candidate) => candidate.enabled)) {
-    return '所选服务端没有启用的客户端连接地址，请先编辑服务端。'
+    return '所选协议入口没有启用的客户端连接地址，请先编辑服务端。'
   }
   if (input.connectEndpointId && !candidates.some((candidate) => candidate.enabled && candidate.id === input.connectEndpointId)) {
-    return '所选连接地址已停用、删除或不属于此服务端，请重新选择。'
+    return '所选连接地址已停用、删除或不属于此协议入口，请重新选择。'
   }
   if (!Number.isInteger(input.pool) || input.pool < 1 || input.pool > 32) return 'Pool 范围为 1–32。'
   if (!looksLikeIP(input.listenHost.trim())) return '公网监听地址必须是 IP。0.0.0.0 表示全部 IPv4，:: 表示双栈全部 IPv4/IPv6 接口。'
@@ -474,12 +594,15 @@ export function validateMapping(
   const targetPort = portNumber(input.targetPort)
   if (listenPort === null || targetPort === null) return '端口须在 1 到 65535 之间。'
   if (!validHost(input.targetHost, true)) return '内网目标须为节点可访问的域名或 IP，不要带协议和端口。'
-  const tunnelNet = server.tunnel?.hysteria2?.password ? 'udp' : 'tcp'
-  const tunnelHost = server.tunnel?.listen_host?.trim() || '127.0.0.1'
-  const tunnelPort = server.tunnel?.listen_port
   const mappingHost = input.listenHost.trim()
-  if (net === tunnelNet && listenPort === tunnelPort && listenOverlap(mappingHost, tunnelHost)) {
-    return '监听地址与服务端本地隧道监听冲突。'
+  for (const entry of allEntries) {
+    if (!entry.enabled || !entry.tunnel?.listen_port) continue
+    const tunnelNet = tunnelConfigNet(entry.tunnel)
+    const tunnelHost = entry.tunnel.listen_host?.trim() || '127.0.0.1'
+    const tunnelPort = entry.tunnel.listen_port
+    if (net === tunnelNet && listenPort === tunnelPort && listenOverlap(mappingHost, tunnelHost)) {
+      return '监听地址与服务端本地隧道监听冲突。'
+    }
   }
   if (input.enabled === false) return null
   const clash = mappings.find((mapping) => {

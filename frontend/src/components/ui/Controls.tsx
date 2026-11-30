@@ -12,6 +12,19 @@ export interface OptionItem<T extends string = string> {
   disabled?: boolean
 }
 
+export function PageHeaderActions({ children }: { children: ReactNode }) {
+  const [slot, setSlot] = useState<HTMLElement | null>(() =>
+    typeof document !== 'undefined' ? document.getElementById('page-header-slot') : null,
+  )
+  useEffect(() => {
+    if (!slot && typeof document !== 'undefined') {
+      setSlot(document.getElementById('page-header-slot'))
+    }
+  }, [slot])
+  if (!slot) return <>{children}</>
+  return createPortal(children, slot)
+}
+
 export function Segmented<T extends string>({
   value,
   options,

@@ -225,7 +225,7 @@ export function NodeOnboardingModal({
           <InlineAlert message={error} />
 
           <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div className="subpanel-toolbar">
               <Segmented<OfflineTab>
                 ariaLabel="脱机启动方式"
                 value={offlineTab}
@@ -311,7 +311,7 @@ export function NodeOnboardingModal({
           </div>
 
           <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div className="subpanel-toolbar">
               <Segmented<OnlineTab>
                 ariaLabel="在线接入方式"
                 value={onlineTab}

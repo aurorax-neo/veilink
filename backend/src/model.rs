@@ -12,6 +12,42 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 pub const MUX_TYPE_SMUX: &str = "smux";
 pub const MUX_TYPE_YAMUX: &str = "yamux";
 pub const MUX_TYPE_H2MUX: &str = "h2mux";
+pub const MAX_SERVER_TUNNELS: usize = 8;
+pub const DEFAULT_TUNNEL_ID: &str = "primary";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub tunnel: LocalTLS,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_tunnel: Option<LocalTLS>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_endpoints: Vec<ConnectEndpoint>,
+}
+
+impl Default for TunnelEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            tunnel: LocalTLS::default(),
+            client_tunnel: None,
+            connect_endpoints: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +99,8 @@ pub struct Node {
     pub tunnel: LocalTLS,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_tunnel: Option<LocalTLS>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<TunnelEntry>,
     #[serde(default)]
     pub embedded: bool,
 }
@@ -79,6 +117,35 @@ impl Node {
             "online"
         }
     }
+
+    pub fn effective_tunnels(&self) -> Vec<TunnelEntry> {
+        if !self.tunnels.is_empty() {
+            return self.tunnels.clone();
+        }
+        if self.role == "server"
+            && (!self.tunnel.is_zero() || self.port > 0 || !self.connect_endpoints.is_empty())
+        {
+            return vec![TunnelEntry {
+                id: DEFAULT_TUNNEL_ID.to_string(),
+                name: String::new(),
+                enabled: true,
+                tunnel: self.tunnel.clone(),
+                client_tunnel: self.client_tunnel.clone(),
+                connect_endpoints: Vec::new(),
+            }];
+        }
+        Vec::new()
+    }
+
+    pub fn primary_tunnel_id(&self) -> String {
+        if let Some(first_enabled) = self.tunnels.iter().find(|t| t.enabled) {
+            return first_enabled.id.clone();
+        }
+        if let Some(first) = self.tunnels.first() {
+            return first.id.clone();
+        }
+        DEFAULT_TUNNEL_ID.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,6 +157,8 @@ pub struct Binding {
     pub server_id: String,
     #[serde(default)]
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tunnel_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub connect_endpoint_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -111,6 +180,8 @@ pub struct Mapping {
     pub server_id: String,
     #[serde(default)]
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tunnel_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub connect_endpoint_id: String,
     #[serde(default)]

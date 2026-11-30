@@ -308,3 +308,179 @@ test('Full IPv4, IPv6, bracketed IPv6, and dual-stack validation and payload nor
   )
   assert.equal(unicastV6Coexist, null)
 })
+
+test('Single-gateway multi-protocol payload supports TCP+UDP same-port coexistence, CDN override, and conflict checks', () => {
+  const { format, payload } = loadModules()
+
+  const init = payload.nodeToMultiDraft(undefined, 'gw-multi')
+  init.meta.name = 'HK-Multi-GW'
+  init.sharedEndpoints[0].host = '203.0.113.88'
+
+  // Tab 1: VLESS + REALITY on TCP :443 (inheriting gateway host 203.0.113.88)
+  Object.assign(init.tunnels[0].config, {
+    listen: '0.0.0.0',
+    listenPort: '443',
+    protocol: 'vless',
+    transport: 'tcp',
+    security: 'reality',
+    dest: 'www.microsoft.com:443',
+    privateKey: 'privkey1',
+    shortIDs: '01020304',
+    names: 'www.microsoft.com',
+  })
+  init.tunnels[0].name = 'REALITY直连'
+
+  // Tab 2: createNewTunnelDraftEntry automatically picks Hysteria2 on UDP :443 to coexist with TCP :443!
+  const tab2 = payload.createNewTunnelDraftEntry(init.tunnels, init.sharedEndpoints)
+  assert.equal(tab2.config.protocol, 'hysteria2')
+  assert.equal(tab2.config.listenPort, '443')
+  // Deleting an entry and adding another must never recycle its id (mappings bind by tunnel_id)
+  const recycled = payload.createNewTunnelDraftEntry(init.tunnels, init.sharedEndpoints)
+  assert.notEqual(recycled.id, tab2.id)
+  assert.match(tab2.id, /^proto-[0-9a-z]+-[0-9a-f]{8}$/)
+  Object.assign(tab2.config, {
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+    password: 'hy2-secret-password',
+  })
+  tab2.name = 'HY2高速'
+  init.tunnels.push(tab2)
+
+  // Tab 3: VLESS + XHTTP on TCP :18080 with custom Cloudflare CDN endpoint cdn.example.com:443
+  const tab3 = payload.createNewTunnelDraftEntry(init.tunnels, init.sharedEndpoints)
+  tab3.name = 'XHTTP-CDN'
+  tab3.endpointMode = 'custom'
+  tab3.customEndpoints = [
+    { id: 'cdn-ep', name: 'CF CDN', host: 'cdn.example.com', port: 443, enabled: true },
+  ]
+  Object.assign(tab3.config, {
+    listen: '127.0.0.1',
+    listenPort: '18080',
+    protocol: 'vless',
+    transport: 'xhttp',
+    security: 'tls',
+    xhttpMode: 'packet-up',
+    xhttpTLS: true,
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+  })
+  init.tunnels.push(tab3)
+
+  const savedPayload = payload.buildMultiNodeSavePayload('server', init.meta, init.sharedEndpoints, init.tunnels)
+  assert.equal(savedPayload.tunnels.length, 3)
+  assert.equal(savedPayload.tunnels[0].id, 'primary')
+  assert.equal(savedPayload.tunnels[0].connect_endpoints, undefined, 'inherited mode omits per-tunnel endpoints')
+  assert.equal(savedPayload.tunnels[1].tunnel.protocol, 'hysteria2')
+  assert.equal(savedPayload.tunnels[1].tunnel.listen_port, 443)
+  assert.equal(savedPayload.tunnels[2].connect_endpoints[0].host, 'cdn.example.com')
+  assert.equal(savedPayload.tunnels[2].connect_endpoints[0].port, 443)
+
+  // Round-trip back through nodeToMultiDraft
+  const roundTrip = payload.nodeToMultiDraft({
+    id: 'srv-multi',
+    ...savedPayload,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 100,
+    error: '',
+  })
+  assert.equal(roundTrip.tunnels.length, 3)
+  assert.equal(roundTrip.tunnels[0].endpointMode, 'inherit')
+  assert.equal(roundTrip.tunnels[1].endpointMode, 'inherit')
+  assert.equal(roundTrip.tunnels[2].endpointMode, 'custom')
+  assert.equal(roundTrip.tunnels[2].customEndpoints[0].host, 'cdn.example.com')
+
+  // Two TCP protocols on overlapping 0.0.0.0:443 must be rejected
+  const badTunnels = structuredClone(init.tunnels)
+  badTunnels[2].config.listen = '0.0.0.0'
+  badTunnels[2].config.listenPort = '443'
+  assert.throws(
+    () => payload.buildMultiNodeSavePayload('server', init.meta, init.sharedEndpoints, badTunnels),
+    /本地监听（TCP :443）冲突/,
+  )
+
+  // validateMapping checks conflicts across ALL enabled tunnels on the gateway and validates per-tunnel endpoints
+  const multiServerNode = {
+    id: 'srv-multi',
+    ...savedPayload,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: Math.floor(Date.now() / 1000),
+    error: '',
+  }
+  const clientNode = {
+    id: 'cli-1',
+    name: 'Client-1',
+    role: 'client',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: Math.floor(Date.now() / 1000),
+    error: '',
+  }
+
+  // UDP mapping on :443 conflicts with Tab 2 (Hysteria2 UDP :443) even when mapping selects Tab 1 (REALITY)!
+  const udpClash = format.validateMapping(
+    {
+      name: 'DNS-UDP',
+      serverId: 'srv-multi',
+      clientId: 'cli-1',
+      tunnelId: 'primary',
+      pool: 1,
+      listenHost: '0.0.0.0',
+      listenPort: '443',
+      targetHost: '127.0.0.1',
+      targetPort: '53',
+      network: 'udp',
+      enabled: true,
+    },
+    [multiServerNode, clientNode],
+    [],
+  )
+  assert.match(udpClash || '', /本地隧道监听冲突/)
+
+  // Mapping bound to Tab 3 (XHTTP-CDN) accepts custom endpoint 'cdn-ep' and rejects 'primary'
+  const cdnOk = format.validateMapping(
+    {
+      name: 'Web-CDN',
+      serverId: 'srv-multi',
+      clientId: 'cli-1',
+      tunnelId: tab3.id,
+      connectEndpointId: 'cdn-ep',
+      pool: 2,
+      listenHost: '0.0.0.0',
+      listenPort: '20080',
+      targetHost: '127.0.0.1',
+      targetPort: '8080',
+      network: 'tcp',
+      enabled: true,
+    },
+    [multiServerNode, clientNode],
+    [],
+  )
+  assert.equal(cdnOk, null)
+
+  const wrongEp = format.validateMapping(
+    {
+      name: 'Web-WrongEp',
+      serverId: 'srv-multi',
+      clientId: 'cli-1',
+      tunnelId: tab3.id,
+      connectEndpointId: 'non-existent',
+      pool: 1,
+      listenHost: '0.0.0.0',
+      listenPort: '20081',
+      targetHost: '127.0.0.1',
+      targetPort: '8080',
+      network: 'tcp',
+      enabled: true,
+    },
+    [multiServerNode, clientNode],
+    [],
+  )
+  assert.match(wrongEp || '', /所选连接地址/)
+})

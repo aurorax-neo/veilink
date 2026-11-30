@@ -44,7 +44,7 @@ fn split_tunnel_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
 use crate::logring::Ring;
 use crate::model::{
     self, bandwidth_bytes, Binding, ConnectEndpoint, Hysteria2, LocalTLS, Mapping, Node, Reality,
-    Snapshot, XHTTP,
+    Snapshot, TunnelEntry, DEFAULT_TUNNEL_ID, MAX_SERVER_TUNNELS, XHTTP,
 };
 
 type TunnelLogger = Option<(Arc<Ring>, String, String)>;
@@ -324,7 +324,7 @@ pub fn port_ok(p: i64) -> bool {
     (1..=65535).contains(&p)
 }
 
-fn identifier_ok(s: &str) -> bool {
+pub fn identifier_ok(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
         return false;
@@ -1723,11 +1723,110 @@ pub fn generate_vless_enc() -> Result<(String, String, String, String), String> 
     Ok((x_dec, x_enc, pq_dec, pq_enc))
 }
 
-fn idle_server(s: &Snapshot, local: &LocalTLS) -> bool {
+fn unconfigured_tunnel(local: &LocalTLS) -> bool {
     let mut unconfigured = local.clone();
     unconfigured.listen_host.clear();
     unconfigured.listen_port = 0;
-    s.node.role == "server" && s.bindings.is_empty() && s.mappings.is_empty() && unconfigured.is_zero()
+    unconfigured.is_zero()
+}
+
+fn effective_server_tunnels(node: &Node, local: &LocalTLS) -> Vec<TunnelEntry> {
+    if !node.tunnels.is_empty() {
+        let primary_id = node
+            .tunnels
+            .iter()
+            .find(|t| t.enabled)
+            .map(|t| t.id.clone());
+        return node
+            .tunnels
+            .iter()
+            .map(|entry| {
+                let mut e = entry.clone();
+                if primary_id.as_deref() == Some(entry.id.as_str()) {
+                    e.tunnel = local.clone();
+                }
+                e
+            })
+            .collect();
+    }
+    vec![TunnelEntry {
+        id: DEFAULT_TUNNEL_ID.to_string(),
+        name: String::new(),
+        enabled: true,
+        tunnel: local.clone(),
+        client_tunnel: None,
+        connect_endpoints: Vec::new(),
+    }]
+}
+
+fn resolve_gateway_tunnel_for_binding(
+    gateway: &Node,
+    b: &Binding,
+    default_local: Option<&LocalTLS>,
+) -> Result<(String, TunnelEntry), String> {
+    if !gateway.tunnels.is_empty() {
+        let primary_id = gateway
+            .tunnels
+            .iter()
+            .find(|t| t.enabled)
+            .map(|t| t.id.clone());
+        let mut entry = if b.tunnel_id.is_empty() {
+            gateway
+                .tunnels
+                .iter()
+                .find(|t| t.enabled)
+                .cloned()
+                .ok_or_else(|| "gateway has no enabled tunnel".to_string())?
+        } else {
+            let mut found: Option<TunnelEntry> = None;
+            for item in &gateway.tunnels {
+                if item.id == b.tunnel_id {
+                    if found.is_some() {
+                        return Err("duplicate gateway tunnel id".to_string());
+                    }
+                    found = Some(item.clone());
+                }
+            }
+            let item = found.ok_or_else(|| "binding tunnel is missing or disabled".to_string())?;
+            if !item.enabled {
+                return Err("binding tunnel is missing or disabled".to_string());
+            }
+            item
+        };
+        if let Some(loc) = default_local {
+            if primary_id.as_deref() == Some(entry.id.as_str()) {
+                entry.tunnel = loc.clone();
+            }
+        }
+        return Ok((entry.id.clone(), entry));
+    }
+    if !b.tunnel_id.is_empty() && b.tunnel_id != DEFAULT_TUNNEL_ID {
+        return Err("binding tunnel is missing or disabled".to_string());
+    }
+    let tun = default_local
+        .cloned()
+        .unwrap_or_else(|| gateway.tunnel.clone());
+    Ok((
+        DEFAULT_TUNNEL_ID.to_string(),
+        TunnelEntry {
+            id: DEFAULT_TUNNEL_ID.to_string(),
+            name: String::new(),
+            enabled: true,
+            tunnel: tun,
+            client_tunnel: gateway.client_tunnel.clone(),
+            connect_endpoints: Vec::new(),
+        },
+    ))
+}
+
+fn idle_server(s: &Snapshot, local: &LocalTLS) -> bool {
+    if s.node.role != "server" || !s.bindings.is_empty() || !s.mappings.is_empty() {
+        return false;
+    }
+    effective_server_tunnels(&s.node, local)
+        .iter()
+        .filter(|e| e.enabled)
+        .all(|e| unconfigured_tunnel(&e.tunnel))
 }
 
 pub fn enabled_endpoints(gateway: &Node) -> Vec<ConnectEndpoint> {
@@ -1750,6 +1849,51 @@ pub fn enabled_endpoints(gateway: &Node) -> Vec<ConnectEndpoint> {
 fn binding_gateway(mut gateway: Node, b: &Binding) -> Result<Node, String> {
     if gateway.id != b.server_id {
         return Err("binding references a foreign gateway".to_string());
+    }
+    if !gateway.tunnels.is_empty() || !b.tunnel_id.is_empty() {
+        let (_, entry) = resolve_gateway_tunnel_for_binding(&gateway, b, None)?;
+        let mut entry_eps = if !entry.connect_endpoints.is_empty() {
+            entry.connect_endpoints.clone()
+        } else {
+            let mut base = if gateway.connect_endpoints.is_empty()
+                && !gateway.address.is_empty()
+                && gateway.port > 0
+            {
+                vec![ConnectEndpoint {
+                    id: "primary".to_string(),
+                    name: "primary".to_string(),
+                    host: gateway.address.clone(),
+                    port: gateway.port,
+                    enabled: true,
+                }]
+            } else {
+                gateway.connect_endpoints.clone()
+            };
+            if !gateway.tunnels.is_empty() && entry.tunnel.listen_port > 0 {
+                for ep in &mut base {
+                    ep.port = entry.tunnel.listen_port;
+                }
+            }
+            base
+        };
+        if let Some(ep) = entry_eps
+            .iter()
+            .find(|ep| ep.enabled)
+            .or_else(|| entry_eps.first())
+        {
+            gateway.address = ep.host.clone();
+            gateway.port = ep.port;
+        } else if entry.tunnel.listen_port > 0 {
+            gateway.port = entry.tunnel.listen_port;
+        }
+        gateway.tunnels.clear();
+        gateway.tunnel = entry.tunnel;
+        gateway.client_tunnel = entry.client_tunnel;
+        if gateway.connect_endpoints.is_empty() && entry_eps.len() == 1 && entry_eps[0].id == "primary"
+        {
+            entry_eps.clear();
+        }
+        gateway.connect_endpoints = entry_eps;
     }
     let all_endpoints = enabled_endpoints(&gateway);
     let mut down_endpoint: Option<ConnectEndpoint> = None;
@@ -1822,22 +1966,70 @@ fn mapping_net(network: &str) -> &str {
 pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
     let bad = |msg: &str| Err(format!("invalid snapshot: {}", msg));
     if s.node.role == "client"
-        && (!local.is_zero() || !s.node.tunnel.is_zero() || s.node.client_tunnel.is_some())
+        && (!local.is_zero()
+            || !s.node.tunnel.is_zero()
+            || s.node.client_tunnel.is_some()
+            || !s.node.tunnels.is_empty())
     {
         return bad("client-local tunnel settings are not allowed; use gateway templates");
     }
-    if let Err(e) = check_exclusive(&s.node.role, local) {
-        return bad(&e);
-    }
-    if !idle_server(s, local) && (s.node.role != "client" || s.bindings.is_empty()) {
-        if let Err(e) = check_bootstrap(&s.node.role, local) {
+    if s.node.role == "server" {
+        if s.node.tunnels.len() > MAX_SERVER_TUNNELS {
+            return bad("too many server tunnels");
+        }
+        if !s.node.tunnels.is_empty() {
+            let mut seen_tids = HashSet::new();
+            let mut enabled_cnt = 0usize;
+            for entry in &s.node.tunnels {
+                if !identifier_ok(&entry.id)
+                    || !seen_tids.insert(entry.id.clone())
+                    || entry.client_tunnel.is_some()
+                {
+                    return bad("server tunnel identity or read-only client_tunnel");
+                }
+                if entry.enabled {
+                    enabled_cnt += 1;
+                }
+            }
+            if enabled_cnt == 0 {
+                return bad("server must have at least one enabled tunnel");
+            }
+        }
+        let srv_tunnels = effective_server_tunnels(&s.node, local);
+        for entry in &srv_tunnels {
+            if !entry.enabled {
+                continue;
+            }
+            if let Err(e) = check_exclusive("server", &entry.tunnel) {
+                return bad(&e);
+            }
+            if !idle_server(s, local) && !unconfigured_tunnel(&entry.tunnel) {
+                if let Err(e) = check_bootstrap("server", &entry.tunnel) {
+                    return bad(&e);
+                }
+            }
+            if entry.tunnel.reality.enabled()
+                && (!entry.tunnel.cert_pem.is_empty()
+                    || !entry.tunnel.key_pem.is_empty()
+                    || !entry.tunnel.ca_pem.is_empty())
+            {
+                return bad("REALITY cannot be combined with data-plane certificate PEM");
+            }
+        }
+    } else {
+        if let Err(e) = check_exclusive(&s.node.role, local) {
             return bad(&e);
         }
-    }
-    if local.reality.enabled()
-        && (!local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty())
-    {
-        return bad("REALITY cannot be combined with data-plane certificate PEM");
+        if s.node.role != "client" || s.bindings.is_empty() {
+            if let Err(e) = check_bootstrap(&s.node.role, local) {
+                return bad(&e);
+            }
+        }
+        if local.reality.enabled()
+            && (!local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty())
+        {
+            return bad("REALITY cannot be combined with data-plane certificate PEM");
+        }
     }
     if s.revision < 0
         || !identifier_ok(&s.node.id)
@@ -1859,6 +2051,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         gateways.insert(s.node.id.clone(), s.node.clone());
     }
     let mut bindings = HashMap::new();
+    let mut binding_tids: HashSet<String> = HashSet::new();
     let mut domains = HashSet::new();
     let mut users = HashSet::new();
     let mut pairs = HashSet::new();
@@ -1866,24 +2059,13 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         if !identifier_ok(&b.id)
             || !identifier_ok(&b.server_id)
             || !identifier_ok(&b.client_id)
+            || (!b.tunnel_id.is_empty() && !identifier_ok(&b.tunnel_id))
             || !uuid_ok(&b.uuid)
             || !host_ok(&b.domain)
             || b.domain.parse::<IpAddr>().is_ok()
             || !b.domain.contains('.')
         {
             return bad("binding identity or domain");
-        }
-        let pair = (
-            b.server_id.clone(),
-            b.client_id.clone(),
-            b.connect_endpoint_id.clone(),
-        );
-        if bindings.contains_key(&b.id)
-            || domains.contains(&b.domain)
-            || users.contains(&b.uuid.to_ascii_lowercase())
-            || pairs.contains(&pair)
-        {
-            return bad("duplicate binding, domain, identity or association");
         }
         if (s.node.role == "server" && b.server_id != s.node.id)
             || (s.node.role == "client" && b.client_id != s.node.id)
@@ -1894,6 +2076,31 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
             .get(&b.server_id)
             .cloned()
             .ok_or_else(|| "invalid snapshot: missing gateway".to_string())?;
+        let (eff_tid, _) = match resolve_gateway_tunnel_for_binding(
+            &n,
+            b,
+            if s.node.role == "server" {
+                Some(local)
+            } else {
+                None
+            },
+        ) {
+            Ok(v) => v,
+            Err(e) => return bad(&e),
+        };
+        let pair = (
+            b.server_id.clone(),
+            eff_tid.clone(),
+            b.client_id.clone(),
+            b.connect_endpoint_id.clone(),
+        );
+        if bindings.contains_key(&b.id)
+            || domains.contains(&b.domain)
+            || users.contains(&b.uuid.to_ascii_lowercase())
+            || pairs.contains(&pair)
+        {
+            return bad("duplicate binding, domain, identity or association");
+        }
         let n = match binding_gateway(n, b) {
             Ok(g) => g,
             Err(e) => return bad(&e),
@@ -1914,6 +2121,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
                 return bad("xhttp download endpoint is not an enabled authorized gateway endpoint");
             }
         }
+        binding_tids.insert(eff_tid);
         bindings.insert(b.id.clone(), b.clone());
         domains.insert(b.domain.clone());
         users.insert(b.uuid.to_ascii_lowercase());
@@ -1922,35 +2130,54 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
 
     let mut listeners: Vec<(String, i64, String)> = Vec::new();
     if s.node.role == "server" {
-        let listen_port = local.listen_port;
-        if !s.bindings.is_empty() && !port_ok(listen_port) {
-            return bad("transport listen port");
-        }
-        if listen_host(&local.listen_host).parse::<IpAddr>().is_err() {
-            return bad("transport listen IP");
-        }
-        if !s.bindings.is_empty() {
-            if local.reality.enabled() {
-                if let Err(e) = check_reality_server(&local.reality, &s.node.address) {
-                    return bad(&e);
-                }
-            } else if (local.hysteria2.enabled() || local.transport_security == "tls")
-                && (local.cert_pem.is_empty() || local.key_pem.is_empty())
-            {
-                return bad("server TLS certificate and key required");
+        let srv_tunnels = effective_server_tunnels(&s.node, local);
+        for entry in &srv_tunnels {
+            if !entry.enabled {
+                continue;
             }
-            let network = if local.hysteria2.enabled()
-                || (local.xhttp.enabled() && local.xhttp.http_version == "3")
-            {
-                "udp"
-            } else {
-                "tcp"
-            };
-            listeners.push((
-                listen_host(&local.listen_host).to_string(),
-                listen_port,
-                network.to_string(),
-            ));
+            let t_local = &entry.tunnel;
+            let has_bindings = binding_tids.contains(&entry.id);
+            if listen_host(&t_local.listen_host).parse::<IpAddr>().is_err() {
+                return bad("transport listen IP");
+            }
+            if has_bindings && !port_ok(t_local.listen_port) {
+                return bad("transport listen port");
+            }
+            if has_bindings || (port_ok(t_local.listen_port) && !unconfigured_tunnel(t_local)) {
+                let addr_for_reality = entry
+                    .connect_endpoints
+                    .iter()
+                    .find(|ep| ep.enabled)
+                    .map(|ep| ep.host.as_str())
+                    .unwrap_or(s.node.address.as_str());
+                if has_bindings {
+                    if t_local.reality.enabled() {
+                        if let Err(e) = check_reality_server(&t_local.reality, addr_for_reality) {
+                            return bad(&e);
+                        }
+                    } else if (t_local.hysteria2.enabled() || t_local.transport_security == "tls")
+                        && (t_local.cert_pem.is_empty() || t_local.key_pem.is_empty())
+                    {
+                        return bad("server TLS certificate and key required");
+                    }
+                }
+                let network = if t_local.hysteria2.enabled()
+                    || (t_local.xhttp.enabled() && t_local.xhttp.http_version == "3")
+                {
+                    "udp"
+                } else {
+                    "tcp"
+                };
+                let h = listen_host(&t_local.listen_host).to_string();
+                let ip: IpAddr = h.parse().unwrap();
+                for (eh, ep, en) in &listeners {
+                    let eip: IpAddr = eh.parse().unwrap();
+                    if *en == network && *ep == t_local.listen_port && listen_overlap_ips(ip, eip) {
+                        return bad("overlapping listeners");
+                    }
+                }
+                listeners.push((h, t_local.listen_port, network.to_string()));
+            }
         }
     }
 
@@ -1978,6 +2205,9 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         };
         if m.connect_endpoint_id != b.connect_endpoint_id {
             return bad("mapping connect endpoint differs from binding");
+        }
+        if !m.tunnel_id.is_empty() && !b.tunnel_id.is_empty() && m.tunnel_id != b.tunnel_id {
+            return bad("mapping tunnel differs from binding");
         }
         if !(1..=32).contains(&m.pool) {
             return bad("mapping pool must be from 1 to 32");
@@ -2094,16 +2324,44 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
         routing: PolicyRouting { rules: Vec::new() },
     };
     if s.node.role == "server" && !s.bindings.is_empty() {
-        doc.inbounds.push(PolicyInbound {
-            tag: "transport".to_string(),
-            listen: listen_host(&local.listen_host).to_string(),
-            port: local.listen_port,
-        });
+        if s.node.tunnels.is_empty() {
+            doc.inbounds.push(PolicyInbound {
+                tag: "transport".to_string(),
+                listen: listen_host(&local.listen_host).to_string(),
+                port: local.listen_port,
+            });
+        } else {
+            let active_tids: HashSet<String> = s
+                .bindings
+                .iter()
+                .filter_map(|b| {
+                    resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))
+                        .ok()
+                        .map(|(tid, _)| tid)
+                })
+                .collect();
+            for entry in effective_server_tunnels(&s.node, local) {
+                if entry.enabled && active_tids.contains(&entry.id) {
+                    doc.inbounds.push(PolicyInbound {
+                        tag: format!("transport-{}", entry.id),
+                        listen: listen_host(&entry.tunnel.listen_host).to_string(),
+                        port: entry.tunnel.listen_port,
+                    });
+                }
+            }
+        }
     }
     for b in &s.bindings {
         if s.node.role == "server" {
+            let in_tag = if s.node.tunnels.is_empty() {
+                "transport".to_string()
+            } else {
+                let (eff_tid, _) =
+                    resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))?;
+                format!("transport-{}", eff_tid)
+            };
             doc.routing.rules.push(PolicyRule {
-                inbound_tag: vec!["transport".to_string()],
+                inbound_tag: vec![in_tag],
                 user: vec![b.uuid.to_ascii_lowercase()],
                 domain: vec![format!("full:{}", b.domain)],
                 network: Some("tcp".to_string()),
@@ -2114,7 +2372,11 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
             let mut protocol = "vless".to_string();
             for gateway in &s.nodes {
                 if gateway.id == b.server_id {
-                    protocol = gateway.tunnel.effective_protocol().to_string();
+                    if let Ok(bound_gw) = binding_gateway(gateway.clone(), b) {
+                        protocol = bound_gw.tunnel.effective_protocol().to_string();
+                    } else {
+                        protocol = gateway.tunnel.effective_protocol().to_string();
+                    }
                     break;
                 }
             }
@@ -2196,6 +2458,12 @@ fn same_configuration(a: &Snapshot, b: &Snapshot) -> bool {
             n.error.clear();
             for ep in &mut n.connect_endpoints {
                 ep.name.clear();
+            }
+            for t in &mut n.tunnels {
+                t.name.clear();
+                for ep in &mut t.connect_endpoints {
+                    ep.name.clear();
+                }
             }
         }
         clear_status(&mut s.node);
@@ -2856,6 +3124,8 @@ async fn demux_stream_frame(
 
 struct ServerTransportHandle {
     local: LocalTLS,
+    /// Whether this XHTTP H3 transport also owns a TCP fallback listener on its port.
+    tcp_fallback: bool,
     bindings: Arc<parking_lot::RwLock<Vec<Binding>>>,
     stop_tx: watch::Sender<bool>,
     listeners: Vec<std::net::TcpListener>,
@@ -2916,7 +3186,7 @@ impl ServerMappingHandle {
 }
 
 struct ServerRuntime {
-    transport: Option<ServerTransportHandle>,
+    transports: HashMap<String, ServerTransportHandle>,
     mappings: HashMap<String, ServerMappingHandle>,
     sessions: SessionMap,
     pending_apps: PendingAppMap,
@@ -2926,12 +3196,15 @@ struct ServerRuntime {
     hy2_udp_routes: Hy2UdpRouteMap,
     app_req_seq: Arc<AtomicU32>,
     hy2_udp_sid_seq: Arc<AtomicU32>,
+    /// Mappings whose own listener could not be bound (mapping id -> last error). They are
+    /// isolated from the rest of the gateway and retried on every reconcile.
+    failed_mappings: HashMap<String, String>,
 }
 
 impl ServerRuntime {
     fn new() -> Self {
         Self {
-            transport: None,
+            transports: HashMap::new(),
             mappings: HashMap::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_apps: Arc::new(Mutex::new(HashMap::new())),
@@ -2941,6 +3214,7 @@ impl ServerRuntime {
             hy2_udp_routes: Arc::new(Mutex::new(HashMap::new())),
             app_req_seq: Arc::new(AtomicU32::new(1)),
             hy2_udp_sid_seq: Arc::new(AtomicU32::new(1)),
+            failed_mappings: HashMap::new(),
         }
     }
 
@@ -3004,13 +3278,14 @@ impl ServerRuntime {
         for (_, mut mh) in self.mappings.drain() {
             mh.stop();
         }
-        if let Some(mut th) = self.transport.take() {
+        for (_, mut th) in self.transports.drain() {
             th.stop();
         }
         let empty = HashSet::new();
         let dummy_notify = tokio::sync::Notify::new();
         self.evict_removed_bindings(&empty, linked, &dummy_notify);
         self.hy2_udp_routes.lock().unwrap().clear();
+        self.failed_mappings.clear();
     }
 }
 
@@ -3262,8 +3537,58 @@ impl RunningInstance {
     }
 }
 
+/// Addresses this process has already bound at least once. Re-binding them (hot reload of a
+/// transport or mapping on the same port) relies on SO_REUSEPORT and must skip the exclusivity
+/// probe, because the previous socket of this same process may still be draining.
+fn bound_addr_registry() -> &'static parking_lot::Mutex<HashSet<(bool, SocketAddr)>> {
+    static REG: std::sync::OnceLock<parking_lot::Mutex<HashSet<(bool, SocketAddr)>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+}
+
+/// SO_REUSEPORT lets any other same-user process bind the same address and silently split
+/// traffic with us. Before the first bind of an address in this process, probe it without
+/// SO_REUSEPORT so a port already held by another process fails loudly with EADDRINUSE.
+/// TCP probes keep SO_REUSEADDR so lingering TIME_WAIT connections do not cause false alarms.
+#[cfg(target_os = "linux")]
+fn ensure_exclusive_bind(sa: SocketAddr, udp: bool) -> std::io::Result<()> {
+    if bound_addr_registry().lock().contains(&(udp, sa)) {
+        return Ok(());
+    }
+    let (ty, proto) = if udp {
+        (socket2::Type::DGRAM, socket2::Protocol::UDP)
+    } else {
+        (socket2::Type::STREAM, socket2::Protocol::TCP)
+    };
+    let probe = socket2::Socket::new(socket2::Domain::for_address(sa), ty, Some(proto))?;
+    if !udp {
+        let _ = probe.set_reuse_address(true);
+    }
+    if let SocketAddr::V6(v6) = sa {
+        let _ = probe.set_only_v6(!v6.ip().is_unspecified());
+    }
+    match probe.bind(&sa.into()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "{} {} is already in use by another process",
+                if udp { "udp" } else { "tcp" },
+                sa
+            ),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_exclusive_bind(_sa: SocketAddr, _udp: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn bind_tcp_with_retry(addr: &str) -> std::io::Result<std::net::TcpListener> {
     let sa = resolve_socket_addr_io(addr)?;
+    ensure_exclusive_bind(sa, false)?;
     let sock = socket2::Socket::new(
         socket2::Domain::for_address(sa),
         socket2::Type::STREAM,
@@ -3278,11 +3603,13 @@ fn bind_tcp_with_retry(addr: &str) -> std::io::Result<std::net::TcpListener> {
     }
     sock.bind(&sa.into())?;
     sock.listen(1024)?;
+    bound_addr_registry().lock().insert((false, sa));
     Ok(sock.into())
 }
 
 fn bind_udp_with_retry(addr: &str) -> std::io::Result<std::net::UdpSocket> {
     let sa = resolve_socket_addr_io(addr)?;
+    ensure_exclusive_bind(sa, true)?;
     let sock = socket2::Socket::new(
         socket2::Domain::for_address(sa),
         socket2::Type::DGRAM,
@@ -3298,6 +3625,7 @@ fn bind_udp_with_retry(addr: &str) -> std::io::Result<std::net::UdpSocket> {
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.bind(&sa.into())?;
+    bound_addr_registry().lock().insert((true, sa));
     Ok(sock.into())
 }
 
@@ -4043,9 +4371,11 @@ async fn serve_established_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_server_transport(
     bindings_init: &[Binding],
     local: &LocalTLS,
+    allow_xhttp_tcp_fallback: bool,
     server: &ServerRuntime,
     traffic: Arc<Traffic>,
     linked: Arc<Mutex<HashSet<String>>>,
@@ -4069,7 +4399,7 @@ fn start_server_transport(
             transport_udp = Some(cloned);
         }
         udp_sockets.push(sock);
-        if local.xhttp.enabled() {
+        if local.xhttp.enabled() && allow_xhttp_tcp_fallback {
             if let Ok(ln) = bind_tcp_with_retry(&addr) {
                 if let Ok(cloned) = ln.try_clone() {
                     transport_ln = Some(cloned);
@@ -4522,6 +4852,9 @@ fn start_server_transport(
 
     Ok(ServerTransportHandle {
         local: local.clone(),
+        tcp_fallback: local.xhttp.enabled()
+            && local.xhttp.http_version == "3"
+            && allow_xhttp_tcp_fallback,
         bindings: bindings_live,
         stop_tx,
         listeners,
@@ -4999,49 +5332,134 @@ fn reconcile_server(
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
 ) -> Result<(), String> {
-    let need_transport = !s.node.disabled && !s.bindings.is_empty();
-    let keep_bids: HashSet<String> = if need_transport {
-        s.bindings.iter().map(|b| b.id.clone()).collect()
-    } else {
-        HashSet::new()
+    let srv_tunnels = effective_server_tunnels(&s.node, local);
+    let mut desired_transports: Vec<(String, LocalTLS, Vec<Binding>)> = Vec::new();
+    let mut binding_is_hy2: HashMap<String, bool> = HashMap::new();
+
+    if !s.node.disabled && !s.bindings.is_empty() {
+        let mut by_tid: HashMap<String, Vec<Binding>> = HashMap::new();
+        for b in &s.bindings {
+            let (eff_tid, entry) =
+                resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))?;
+            binding_is_hy2.insert(b.id.clone(), entry.tunnel.hysteria2.enabled());
+            by_tid.entry(eff_tid).or_default().push(b.clone());
+        }
+        for entry in &srv_tunnels {
+            if !entry.enabled {
+                continue;
+            }
+            if let Some(t_bindings) = by_tid.remove(&entry.id) {
+                if !t_bindings.is_empty() {
+                    desired_transports.push((entry.id.clone(), entry.tunnel.clone(), t_bindings));
+                }
+            }
+        }
+    }
+
+    let desired_tid_map: HashMap<String, (&LocalTLS, &[Binding])> = desired_transports
+        .iter()
+        .map(|(tid, t_loc, t_bs)| (tid.clone(), (t_loc, t_bs.as_slice())))
+        .collect();
+
+    // Precompute all explicit TCP listener addresses on this gateway so XHTTP H3 (UDP)
+    // does not opportunistically steal a TCP port owned by another protocol (e.g. REALITY :443).
+    let explicit_tcp_addrs: Vec<(IpAddr, i64)> = srv_tunnels
+        .iter()
+        .filter(|e| {
+            e.enabled
+                && port_ok(e.tunnel.listen_port)
+                && !e.tunnel.hysteria2.enabled()
+                && !(e.tunnel.xhttp.enabled() && e.tunnel.xhttp.http_version == "3")
+        })
+        .filter_map(|e| {
+            listen_host(&e.tunnel.listen_host)
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| (ip, e.tunnel.listen_port))
+        })
+        .collect();
+    let tcp_fallback_for = |t_loc: &LocalTLS| -> bool {
+        if !(t_loc.xhttp.enabled() && t_loc.xhttp.http_version == "3") {
+            return false;
+        }
+        match listen_host(&t_loc.listen_host).parse::<IpAddr>() {
+            Ok(ip) => !explicit_tcp_addrs.iter().any(|(tcp_ip, tcp_port)| {
+                *tcp_port == t_loc.listen_port && listen_overlap_ips(ip, *tcp_ip)
+            }),
+            Err(_) => true,
+        }
     };
 
-    // 1. Reconcile transport core ONLY if transport config changed or toggled on/off.
-    let reuse_transport = need_transport
-        && inst
-            .server
-            .transport
-            .as_ref()
-            .is_some_and(|t| t.local == *local);
-    if reuse_transport {
-        if let Some(ref th) = inst.server.transport {
-            *th.bindings.write() = s.bindings.clone();
+    // 1. Stop ONLY removed or reconfigured transport listeners so unchanged protocols stay up.
+    // A kept XHTTP H3 transport must also be rebuilt when its TCP fallback ownership flips
+    // (e.g. another TCP protocol is now added on the same port) so it releases the TCP port.
+    let mut stop_tids = Vec::new();
+    for (tid, existing_th) in &inst.server.transports {
+        match desired_tid_map.get(tid) {
+            Some((t_loc, _))
+                if &existing_th.local == *t_loc
+                    && existing_th.tcp_fallback == tcp_fallback_for(t_loc) => {}
+            _ => stop_tids.push(tid.clone()),
         }
-        inst.server
-            .evict_removed_bindings(&keep_bids, &inst.linked, &state_notify);
-    } else {
-        if let Some(mut old_t) = inst.server.transport.take() {
-            old_t.stop();
+    }
+    for tid in &stop_tids {
+        if let Some(mut old_th) = inst.server.transports.remove(tid) {
+            old_th.stop();
         }
-        let empty = HashSet::new();
-        inst.server
-            .evict_removed_bindings(&empty, &inst.linked, &state_notify);
-        if need_transport {
-            let th = start_server_transport(
-                &s.bindings,
-                local,
-                &inst.server,
-                traffic.clone(),
-                inst.linked.clone(),
-                state_notify.clone(),
-                logger,
-            )?;
-            inst.server.transport = Some(th);
+    }
+
+    // Update kept transports' live binding lists and retain sessions ONLY for reused transports.
+    let mut surviving_bids = HashSet::new();
+    for (tid, th) in &inst.server.transports {
+        if let Some((_, t_bs)) = desired_tid_map.get(tid) {
+            *th.bindings.write() = t_bs.to_vec();
+            for b in *t_bs {
+                surviving_bids.insert(b.id.clone());
+            }
+        }
+    }
+    inst.server
+        .evict_removed_bindings(&surviving_bids, &inst.linked, &state_notify);
+
+    let mut started_tids = Vec::new();
+    for (tid, t_loc, t_bs) in &desired_transports {
+        if inst.server.transports.contains_key(tid) {
+            continue;
+        }
+        let allow_xhttp_tcp_fallback = tcp_fallback_for(t_loc);
+        match start_server_transport(
+            t_bs,
+            t_loc,
+            allow_xhttp_tcp_fallback,
+            &inst.server,
+            traffic.clone(),
+            inst.linked.clone(),
+            state_notify.clone(),
+            logger.clone(),
+        ) {
+            Ok(th) => {
+                started_tids.push(tid.clone());
+                inst.server.transports.insert(tid.clone(), th);
+            }
+            Err(err) => {
+                for new_tid in started_tids {
+                    if let Some(mut th) = inst.server.transports.remove(&new_tid) {
+                        th.stop();
+                    }
+                }
+                return Err(err);
+            }
         }
     }
 
     // 2. Reconcile per-mapping listeners in complete isolation (keyed by mapping.id).
-    let is_hy2_server = local.hysteria2.enabled();
+    let default_is_hy2 = local.hysteria2.enabled();
+    let mapping_is_hy2 = |m: &Mapping| -> bool {
+        binding_is_hy2
+            .get(&m.binding_id)
+            .copied()
+            .unwrap_or(default_is_hy2)
+    };
     let mut desired: HashMap<String, &Mapping> = HashMap::new();
     if !s.node.disabled {
         for m in &s.mappings {
@@ -5059,7 +5477,7 @@ fn reconcile_server(
                     listen_host(&m.listen_host).to_string(),
                     m.listen_port,
                     mapping_net(&m.network).to_string(),
-                    is_hy2_server,
+                    mapping_is_hy2(m),
                 );
                 if existing.listen_key != key {
                     to_stop_ids.push(mid.clone());
@@ -5092,27 +5510,49 @@ fn reconcile_server(
         }
     }
 
-    // Bind & spawn ONLY newly added or rebound mappings
-    let mut started_new = Vec::new();
+    // Bind & spawn ONLY newly added or rebound mappings. A mapping whose port cannot be bound
+    // (e.g. held by another process) is isolated: it is recorded and retried later instead of
+    // rolling back the whole gateway revision, so every other mapping and setting still applies.
     for m in &s.mappings {
         if s.node.disabled || !m.enabled || inst.server.mappings.contains_key(&m.id) {
             continue;
         }
-        match start_server_mapping(m, is_hy2_server, &inst.server, traffic.clone(), state_notify.clone()) {
+        match start_server_mapping(
+            m,
+            mapping_is_hy2(m),
+            &inst.server,
+            traffic.clone(),
+            state_notify.clone(),
+        ) {
             Ok(mh) => {
-                started_new.push(m.id.clone());
+                if inst.server.failed_mappings.remove(&m.id).is_some() {
+                    log_tunnel(
+                        &logger,
+                        "INFO",
+                        format!(
+                            "mapping listener recovered mapping_id={} listen={}",
+                            m.id,
+                            crate::config::join_host_port(listen_host(&m.listen_host), m.listen_port)
+                        ),
+                    );
+                }
                 inst.server.mappings.insert(m.id.clone(), mh);
             }
             Err(err) => {
-                for new_id in started_new {
-                    if let Some(mut mh) = inst.server.mappings.remove(&new_id) {
-                        mh.stop();
-                    }
+                let prev = inst.server.failed_mappings.insert(m.id.clone(), err.clone());
+                if prev.as_deref() != Some(err.as_str()) {
+                    log_tunnel(
+                        &logger,
+                        "WARN",
+                        format!("mapping listener failed to start mapping_id={}: {}", m.id, err),
+                    );
                 }
-                return Err(err);
             }
         }
     }
+    inst.server
+        .failed_mappings
+        .retain(|mid, _| desired.contains_key(mid) && !inst.server.mappings.contains_key(mid));
 
     Ok(())
 }
@@ -6743,6 +7183,47 @@ impl Runtime {
         self.state.lock().unwrap().revision
     }
 
+    /// Mapping ids whose listener is currently not bound (isolated bind failures), sorted.
+    pub fn failed_mappings(&self) -> Vec<String> {
+        let g = self.state.lock().unwrap();
+        let mut ids: Vec<String> = g
+            .instance
+            .as_ref()
+            .map(|inst| inst.server.failed_mappings.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    /// Re-attempt binding isolated failed mappings against the last good snapshot.
+    /// Returns true when at least one previously failed mapping is now listening.
+    pub fn retry_failed_mappings(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        if g.closed {
+            return false;
+        }
+        let Some(good) = g.good.clone() else {
+            return false;
+        };
+        let good_local = g.good_local.clone();
+        let logger = self.logger.lock().unwrap().clone();
+        let traffic = self.traffic.clone();
+        let notify = self.state_notify.clone();
+        let Some(inst) = g.instance.as_mut() else {
+            return false;
+        };
+        let before = inst.server.failed_mappings.len();
+        if before == 0 {
+            return false;
+        }
+        let _ = reconcile_instance(inst, &good, &good_local, traffic, notify, logger);
+        let recovered = inst.server.failed_mappings.len() < before;
+        if recovered {
+            self.state_notify.notify_waiters();
+        }
+        recovered
+    }
+
     pub fn close(&self) -> Result<(), String> {
         let mut g = self.state.lock().unwrap();
         g.closed = true;
@@ -7769,6 +8250,7 @@ mod tests {
             connect_endpoint_id: String::new(),
             domain: "localhost".into(),
             uuid: "8a5eb68f-5317-4e1a-a673-1284e763fb62".into(),
+            ..Default::default()
         };
         let res = hysteria2::hy2_connect(srv_addr, &cli_no_ca, &binding, "localhost").await;
         assert!(
@@ -7832,6 +8314,122 @@ mod tests {
         assert!(handle.streams.lock().unwrap().contains_key(&1));
         handle.close_stream(id1);
         assert_eq!(handle.active_streams.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_refuses_port_held_by_foreign_reuseport_socket_but_allows_own_rebind() {
+        // A foreign SO_REUSEPORT listener (e.g. another veilink process) on the same port
+        // must make our first bind fail loudly instead of silently splitting connections.
+        let foreign = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        foreign.set_reuse_address(true).unwrap();
+        foreign.set_reuse_port(true).unwrap();
+        foreign.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        foreign.listen(16).unwrap();
+        let port = foreign.local_addr().unwrap().as_socket().unwrap().port();
+        let err = bind_tcp_with_retry(&format!("127.0.0.1:{port}")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(foreign);
+
+        // Once this process owns the address, hot re-binds on the same port stay allowed.
+        let first = bind_tcp_with_retry(&format!("127.0.0.1:{port}")).unwrap();
+        let _ = socket2::SockRef::from(&first).shutdown(std::net::Shutdown::Both);
+        let second = bind_tcp_with_retry(&format!("127.0.0.1:{port}"));
+        assert!(second.is_ok(), "own rebind must succeed: {:?}", second.err());
+        drop(first);
+
+        let foreign_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let uport = foreign_udp.local_addr().unwrap().port();
+        let uerr = bind_udp_with_retry(&format!("127.0.0.1:{uport}")).unwrap_err();
+        assert_eq!(uerr.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn mapping_port_conflict_is_isolated_and_retried_without_rolling_back_gateway() {
+        let (dec_cfg, _, _, _) = generate_vless_enc().unwrap();
+        let tp = reserve_free_tcp_port();
+        let free_port = reserve_free_tcp_port();
+        // Occupy a port with a plain (non-SO_REUSEPORT) socket so our bind fails on every OS.
+        let occupier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupier.local_addr().unwrap().port() as i64;
+
+        let local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "plain".to_string(),
+            decryption: dec_cfg,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: tp,
+            ..Default::default()
+        };
+        let srv = Node {
+            id: "srv-iso".to_string(),
+            name: "srv-iso".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: tp,
+            tunnel: local,
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-iso".to_string(),
+            server_id: "srv-iso".to_string(),
+            client_id: "cli-iso".to_string(),
+            uuid: "550e8400-e29b-41d4-a716-4466554400aa".to_string(),
+            domain: "biso.veilink.internal".to_string(),
+            ..Default::default()
+        };
+        let mk = |id: &str, port: i64, limit: &str| Mapping {
+            id: id.to_string(),
+            name: id.to_string(),
+            binding_id: "bind-iso".to_string(),
+            server_id: "srv-iso".to_string(),
+            client_id: "cli-iso".to_string(),
+            pool: 1,
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: port,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 9,
+            network: "tcp".to_string(),
+            enabled: true,
+            bandwidth_limit: limit.to_string(),
+            ..Default::default()
+        };
+        let rt = Runtime::new(LocalTLS::default());
+        let snap = |rev: i64, limit: &str| Snapshot {
+            revision: rev,
+            node: srv.clone(),
+            nodes: vec![srv.clone()],
+            bindings: vec![bind.clone()],
+            mappings: vec![mk("map-ok", free_port, limit), mk("map-busy", busy_port, "")],
+        };
+
+        // Cold start: the conflicting mapping must not take the whole gateway down.
+        rt.apply(snap(1, "")).expect("gateway must start despite one busy mapping port");
+        assert_eq!(rt.revision(), 1);
+        assert_eq!(rt.failed_mappings(), vec!["map-busy".to_string()]);
+        assert!(TcpStream::connect(format!("127.0.0.1:{free_port}")).await.is_ok());
+
+        // Later revisions (e.g. a bandwidth limit change) still apply while the conflict persists.
+        rt.apply(snap(2, "10Mbps")).expect("unrelated changes must still apply");
+        assert_eq!(rt.revision(), 2);
+        {
+            let g = rt.state.lock().unwrap();
+            let inst = g.instance.as_ref().unwrap();
+            assert_eq!(inst.server.mappings["map-ok"].raw_limit, "10Mbps");
+        }
+        assert!(!rt.retry_failed_mappings());
+
+        // Once the port is released, the retry binds it without a new revision.
+        drop(occupier);
+        assert!(rt.retry_failed_mappings());
+        assert!(rt.failed_mappings().is_empty());
+        assert!(TcpStream::connect(format!("127.0.0.1:{busy_port}")).await.is_ok());
+        let _ = rt.close();
     }
 
     #[test]
@@ -9211,32 +9809,55 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ipv6_and_dual_stack_tcp_udp_vless_hysteria2_round_trip() {
-        // Reserve free IPv6-capable ports via `[::]:0`
+        // Reserve free dual-stack ports below the OS ephemeral outbound range (32768+/49152+)
+        // so concurrent test client connections never steal the port before Runtime::apply binds.
+        static NEXT_V6_TEST_PORT: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(23500);
         let reserve_v6_tcp = || -> i64 {
-            let sock = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )
-            .unwrap();
-            let _ = sock.set_only_v6(false);
-            let sa: SocketAddr = "[::]:0".parse().unwrap();
-            sock.bind(&sa.into()).unwrap();
-            let ln: std::net::TcpListener = sock.into();
-            ln.local_addr().unwrap().port() as i64
+            for _ in 0..2000 {
+                let port =
+                    NEXT_V6_TEST_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let sock = socket2::Socket::new(
+                    socket2::Domain::IPV6,
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )
+                .unwrap();
+                let _ = sock.set_only_v6(false);
+                let sa: SocketAddr = format!("[::]:{port}").parse().unwrap();
+                if sock.bind(&sa.into()).is_ok() {
+                    drop(sock);
+                    if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                        && std::net::TcpListener::bind(("::1", port)).is_ok()
+                    {
+                        return port as i64;
+                    }
+                }
+            }
+            panic!("exhausted candidate dual-stack TCP test ports");
         };
         let reserve_v6_udp = || -> i64 {
-            let sock = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .unwrap();
-            let _ = sock.set_only_v6(false);
-            let sa: SocketAddr = "[::]:0".parse().unwrap();
-            sock.bind(&sa.into()).unwrap();
-            let u: std::net::UdpSocket = sock.into();
-            u.local_addr().unwrap().port() as i64
+            for _ in 0..2000 {
+                let port =
+                    NEXT_V6_TEST_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let sock = socket2::Socket::new(
+                    socket2::Domain::IPV6,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )
+                .unwrap();
+                let _ = sock.set_only_v6(false);
+                let sa: SocketAddr = format!("[::]:{port}").parse().unwrap();
+                if sock.bind(&sa.into()).is_ok() {
+                    drop(sock);
+                    if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+                        && std::net::UdpSocket::bind(("::1", port)).is_ok()
+                    {
+                        return port as i64;
+                    }
+                }
+            }
+            panic!("exhausted candidate dual-stack UDP test ports");
         };
 
         // IPv6 TCP + UDP echo targets on [::1]
@@ -9306,6 +9927,7 @@ mod tests {
             uuid: "550e8400-e29b-41d4-a716-446655440066".to_string(),
             domain: "dual.veilink.internal".to_string(),
             connect_endpoint_id: "ep-v6".to_string(),
+            ..Default::default()
         };
         let m_tcp = Mapping {
             id: "map-dual-tcp".to_string(),
@@ -9351,6 +9973,11 @@ mod tests {
                 mappings: vec![m_tcp.clone(), m_udp.clone()],
             })
             .unwrap();
+        assert!(
+            srv_rt.failed_mappings().is_empty(),
+            "unexpected dual-stack mapping bind failures: {:?}",
+            srv_rt.failed_mappings()
+        );
         cli_rt
             .apply(Snapshot {
                 revision: 1,
@@ -9456,6 +10083,7 @@ mod tests {
             uuid: "550e8400-e29b-41d4-a716-446655440077".to_string(),
             domain: "hy2v6.veilink.internal".to_string(),
             connect_endpoint_id: "ep-hy2-v6".to_string(),
+            ..Default::default()
         };
         let hy2_m_tcp = Mapping {
             id: "map-hy2-v6-tcp".to_string(),
@@ -9549,5 +10177,376 @@ mod tests {
         let _ = hy2_srv_rt.close();
         tcp_echo_task.abort();
         udp_echo_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_gateway_multi_protocol_concurrent_forwarding_and_isolated_hot_reload() {
+        let reserve_tcp = || -> i64 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port() as i64
+        };
+        let reserve_udp = || -> i64 {
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port() as i64
+        };
+        // Find a port free on BOTH TCP and UDP on 127.0.0.1 to prove same-port TCP+UDP coexistence!
+        let shared_port = loop {
+            let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = ln.local_addr().unwrap().port();
+            if let Ok(u) = std::net::UdpSocket::bind(("127.0.0.1", p)) {
+                drop(u);
+                drop(ln);
+                break p as i64;
+            }
+        };
+        let xhttp_port = reserve_tcp();
+        let map_vless_tcp_port = reserve_tcp();
+        let map_hy2_tcp_port = reserve_tcp();
+        let map_hy2_udp_port = reserve_udp();
+        let map_xhttp_tcp_port = reserve_tcp();
+
+        // Line-based streaming TCP echo server (keeps connection alive across multiple writes!) + UDP echo server
+        let tcp_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_target_port = tcp_target.local_addr().unwrap().port() as i64;
+        let tcp_echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_target.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let udp_target = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_target_port = udp_target.local_addr().unwrap().port() as i64;
+        let udp_target_c = udp_target.clone();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_target_c.recv_from(&mut buf).await {
+                let _ = udp_target_c.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("veilink-multiprot-rt-{}", crate::auth::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(
+            dir.join("veilink.db").to_str().unwrap(),
+            dir.join("veilink.key").to_str().unwrap(),
+        )
+        .unwrap();
+
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert("127.0.0.1");
+        let (dec_cfg, _, _, _) = generate_vless_enc().unwrap();
+
+        // Single Server Gateway simultaneously listening on:
+        // 1) "primary": VLESS + TLS + Vision on TCP 127.0.0.1:shared_port
+        // 2) "hy2":     Hysteria2 QUIC on UDP 127.0.0.1:shared_port (same port!)
+        // 3) "xhttp":   VLESS + XHTTP + Encryption on TCP 127.0.0.1:xhttp_port with custom endpoint
+        let srv = store
+            .save_node(Node {
+                name: "GW-Multi".to_string(),
+                role: "server".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: shared_port,
+                tunnels: vec![
+                    TunnelEntry {
+                        id: "primary".to_string(),
+                        name: "VLESS-Vision".to_string(),
+                        enabled: true,
+                        tunnel: LocalTLS {
+                            protocol: "vless".to_string(),
+                            transport_security: "tls".to_string(),
+                            flow: "xtls-rprx-vision".to_string(),
+                            cert_pem: cert_pem.clone(),
+                            key_pem: key_pem.clone(),
+                            ca_pem: ca_pem.clone(),
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: shared_port,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "hy2".to_string(),
+                        name: "Hysteria2".to_string(),
+                        enabled: true,
+                        tunnel: LocalTLS {
+                            protocol: "hysteria2".to_string(),
+                            cert_pem: cert_pem.clone(),
+                            key_pem: key_pem.clone(),
+                            ca_pem: ca_pem.clone(),
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: shared_port,
+                            hysteria2: Hysteria2 {
+                                password: "hy2-password-v1".to_string(),
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "xhttp".to_string(),
+                        name: "XHTTP-Custom".to_string(),
+                        enabled: true,
+                        connect_endpoints: vec![ConnectEndpoint {
+                            id: "ep-xhttp".to_string(),
+                            name: "XHTTP入口".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port: xhttp_port,
+                            enabled: true,
+                        }],
+                        tunnel: LocalTLS {
+                            protocol: "vless".to_string(),
+                            transport_security: "plain".to_string(),
+                            decryption: dec_cfg,
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: xhttp_port,
+                            xhttp: XHTTP {
+                                path: "/multi-xhttp/".to_string(),
+                                mode: "packet-up".to_string(),
+                                tls: false,
+                                max_each_post_bytes: 32768,
+                                request_timeout_seconds: 15,
+                                padding_bytes: 100,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let cli = store
+            .save_node(Node {
+                name: "Cli-Multi".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let m_vless = store
+            .save_mapping(Mapping {
+                name: "m-vless-tcp".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                tunnel_id: "primary".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: map_vless_tcp_port,
+                target_host: "127.0.0.1".to_string(),
+                target_port: tcp_target_port,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let m_hy2_tcp = store
+            .save_mapping(Mapping {
+                name: "m-hy2-tcp".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                tunnel_id: "hy2".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: map_hy2_tcp_port,
+                target_host: "127.0.0.1".to_string(),
+                target_port: tcp_target_port,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let m_hy2_udp = store
+            .save_mapping(Mapping {
+                name: "m-hy2-udp".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                tunnel_id: "hy2".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: map_hy2_udp_port,
+                target_host: "127.0.0.1".to_string(),
+                target_port: udp_target_port,
+                network: "udp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let m_xhttp = store
+            .save_mapping(Mapping {
+                name: "m-xhttp-tcp".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli.id.clone(),
+                tunnel_id: "xhttp".to_string(),
+                connect_endpoint_id: "ep-xhttp".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: map_xhttp_tcp_port,
+                target_host: "127.0.0.1".to_string(),
+                target_port: tcp_target_port,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            m_hy2_udp.binding_id, m_hy2_tcp.binding_id,
+            "TCP and UDP mappings on the same Hysteria2 tunnel entry must share one Binding"
+        );
+        let (srv_cred, srv_snap) = store.ensure_credential_and_snapshot(&srv.id).unwrap();
+        let (cli_cred, cli_snap) = store.ensure_credential_and_snapshot(&cli.id).unwrap();
+
+        let srv_rt = Runtime::new(LocalTLS::default());
+        let cli_rt = Runtime::new(LocalTLS::default());
+        srv_rt.apply(srv_snap).unwrap();
+        cli_rt.apply(cli_snap).unwrap();
+
+        let expected_bids = [
+            m_vless.binding_id.clone(),
+            m_hy2_tcp.binding_id.clone(),
+            m_xhttp.binding_id.clone(),
+        ];
+        let mut all_linked = false;
+        for _ in 0..100 {
+            let sl = srv_rt.linked_bindings();
+            let cl = cli_rt.linked_bindings();
+            if expected_bids
+                .iter()
+                .all(|bid| sl.contains(bid) && cl.contains(bid))
+            {
+                all_linked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            all_linked,
+            "all 3 concurrent protocol bindings must link on single gateway"
+        );
+
+        // Verify concurrent forwarding across all 3 protocols + keep VLESS stream open!
+        let mut live_vless_stream =
+            TcpStream::connect(format!("127.0.0.1:{}", map_vless_tcp_port))
+                .await
+                .unwrap();
+        live_vless_stream
+            .write_all(b"vless-vision-before")
+            .await
+            .unwrap();
+        let mut vbuf = [0u8; 19];
+        tokio::time::timeout(Duration::from_secs(5), live_vless_stream.read_exact(&mut vbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&vbuf, b"vless-vision-before");
+
+        for (port, payload) in [
+            (map_hy2_tcp_port, b"hy2-tcp-payload" as &[u8]),
+            (map_xhttp_tcp_port, b"xhttp-tcp-payload" as &[u8]),
+        ] {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", port))
+                .await
+                .unwrap();
+            s.write_all(payload).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let u_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        u_sock
+            .connect(format!("127.0.0.1:{}", map_hy2_udp_port))
+            .await
+            .unwrap();
+        u_sock.send(b"hy2-udp-datagram").await.unwrap();
+        let mut ubuf = [0u8; 128];
+        let un = tokio::time::timeout(Duration::from_secs(5), u_sock.recv(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..un], b"hy2-udp-datagram");
+
+        // Now hot-rotate Hysteria2 password on Tunnel #2 while live_vless_stream stays open on Tunnel #1!
+        let mut srv_rot = store
+            .nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == srv.id)
+            .unwrap();
+        srv_rot.client_tunnel = None;
+        for t in &mut srv_rot.tunnels {
+            t.client_tunnel = None;
+        }
+        srv_rot.tunnels[1].tunnel.hysteria2.password = "hy2-password-v2-rotated".to_string();
+        store.save_node(srv_rot).unwrap();
+
+        let srv_snap2 = store.snapshot(&srv.id, &srv_cred).unwrap();
+        let cli_snap2 = store.snapshot(&cli.id, &cli_cred).unwrap();
+        srv_rt.apply(srv_snap2).unwrap();
+        cli_rt.apply(cli_snap2).unwrap();
+
+        // Already-open VLESS stream on Tunnel #1 MUST continue streaming with ZERO drop!
+        live_vless_stream
+            .write_all(b"vless-survives-hot!")
+            .await
+            .unwrap();
+        let mut vbuf2 = [0u8; 19];
+        tokio::time::timeout(Duration::from_secs(5), live_vless_stream.read_exact(&mut vbuf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&vbuf2, b"vless-survives-hot!");
+
+        // Wait for rotated Hysteria2 binding to re-link and verify traffic flows again!
+        let mut hy2_relinked = false;
+        for _ in 0..100 {
+            if srv_rt.linked_bindings().contains(&m_hy2_tcp.binding_id)
+                && cli_rt.linked_bindings().contains(&m_hy2_tcp.binding_id)
+            {
+                hy2_relinked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(hy2_relinked, "rotated Hysteria2 tunnel must reconnect");
+
+        let mut s_hy2_after = TcpStream::connect(format!("127.0.0.1:{}", map_hy2_tcp_port))
+            .await
+            .unwrap();
+        s_hy2_after.write_all(b"hy2-after-rotate").await.unwrap();
+        let mut hgot = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(5), s_hy2_after.read_exact(&mut hgot))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&hgot, b"hy2-after-rotate");
+
+        drop(live_vless_stream);
+        let _ = cli_rt.close();
+        let _ = srv_rt.close();
+        tcp_echo_task.abort();
+        udp_echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

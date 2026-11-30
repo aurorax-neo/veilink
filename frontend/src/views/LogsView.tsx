@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUp, Pause, Play, RefreshCw, Search, Terminal } from 'lucide-react'
+import { ArrowUp, Pause, Play, Search, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import { byNameAndId, formatTime, isOfflineNode, logLevelTone, nodeName } from '../format'
@@ -7,7 +7,7 @@ import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReport
 import { stream } from '../stream'
 import type { LogEntry } from '../types'
 import { Alert, Badge, EmptyState } from '../components/ui/Badge'
-import { Segmented, Select } from '../components/ui/Controls'
+import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
 
 type LogSource = 'all' | 'master' | 'node'
 type LogLevel = '' | 'INFO' | 'WARN' | 'ERROR'
@@ -192,6 +192,17 @@ export function LogsView() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <PageHeaderActions>
+        <button
+          type="button"
+          className={`btn btn-sm ${autoRefresh ? 'btn-soft' : ''}`}
+          onClick={() => setAutoRefresh((v) => !v)}
+        >
+          {autoRefresh ? <Pause size={14} /> : <Play size={14} />}
+          <span>{autoRefresh ? dict.logs.stopAutoRefresh : dict.logs.autoRefresh}</span>
+        </button>
+      </PageHeaderActions>
+
       <div className="toolbar">
         <Segmented<LogSource>
           ariaLabel="日志来源"
@@ -205,7 +216,7 @@ export function LogsView() {
         />
 
         {source === 'node' && (
-          <div style={{ minWidth: 190 }}>
+          <div style={{ minWidth: 190, flex: '0 1 220px' }}>
             <Select
               ariaLabel="选择节点"
               value={nodeId}
@@ -237,20 +248,6 @@ export function LogsView() {
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-
-        <button
-          type="button"
-          className={`btn btn-sm ${autoRefresh ? 'btn-soft' : ''}`}
-          onClick={() => setAutoRefresh((v) => !v)}
-        >
-          {autoRefresh ? <Pause size={14} /> : <Play size={14} />}
-          <span>{autoRefresh ? dict.logs.stopAutoRefresh : dict.logs.autoRefresh}</span>
-        </button>
-
-        <button type="button" className="btn btn-sm" disabled={loading} onClick={() => void fetchLogs()}>
-          <RefreshCw size={14} className={loading ? 'spin' : ''} />
-          <span>{dict.common.refresh}</span>
-        </button>
       </div>
 
       {error && <Alert tone="bad">{error}</Alert>}
@@ -291,9 +288,15 @@ export function LogsView() {
                     >
                       {entry.at ? formatTime(entry.at * 1000) : '时间未知'}
                     </time>
-                    <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <Badge text={entry.level || 'INFO'} tone={logLevelTone(entry.level)} />
-                      {entry.source && <Badge text={sourceLabel(entry)} />}
+                    <div className="log-badges">
+                      <Badge text={entry.level || 'INFO'} tone={logLevelTone(entry.level)} className="badge-sm" />
+                      {entry.source && (
+                        <Badge
+                          text={sourceLabel(entry)}
+                          title={sourceLabel(entry)}
+                          className="badge-sm badge-truncate"
+                        />
+                      )}
                     </div>
                     <span className="log-msg">{entry.message}</span>
                   </div>

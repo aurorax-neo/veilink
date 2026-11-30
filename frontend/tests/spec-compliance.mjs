@@ -372,9 +372,34 @@ test('Server clock calibration eliminates false clock-ahead warnings and all edi
   const laggedNow = (serverSec - 3) * 1000
   assert.equal(format.heartbeatOnline(onlineNode), true)
   assert.equal(format.heartbeatOnline(onlineNode, laggedNow), true)
-  assert.deepEqual(JSON.parse(JSON.stringify(format.presence(onlineNode, laggedNow))), { text: '近期在线', tone: 'good' })
+  assert.deepEqual(JSON.parse(JSON.stringify(format.presence(onlineNode, laggedNow))), { text: '在线', tone: 'good' })
   assert.deepEqual(JSON.parse(JSON.stringify(format.attentionReasons(onlineNode, laggedNow))), [])
   assert.equal(format.seenText(serverSec, laggedNow, true), '0 秒前')
+
+  // A mapping whose own listener failed (port taken) is never "linked" even if its binding session is up
+  const okSt = { server: { acknowledged: true, reason: 'acknowledged', linked: true }, client: { acknowledged: true, reason: 'acknowledged', linked: true } }
+  const failedSt = { ...okSt, server: { acknowledged: false, reason: 'apply_failed', linked: true } }
+  assert.equal(format.mappingLinked(okSt), true)
+  assert.equal(format.mappingLinked(failedSt), false)
+  assert.equal(format.mappingApplyFailed(failedSt), true)
+  assert.equal(format.mappingLinked(undefined), false)
+
+  // Compact protocol badges produce concise max-2 chips per protocol stack without wrapping clutter
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        format.tunnelCompactBadges({
+          protocol: 'vless',
+          flow: 'xtls-rprx-vision',
+          reality: { dest: 'www.microsoft.com:443', public_key: 'pk', short_id: '0102' },
+        }),
+      ),
+    ),
+    [
+      { text: 'REALITY', tone: 'good' },
+      { text: 'Vision', tone: 'purple' },
+    ],
+  )
 
   // Meanwhile a genuinely dead node (5 minutes old on server) is still accurately reported as timed out even when browser is 10m behind
   const deadNode = { ...onlineNode, last_seen: serverSec - 300 }
@@ -387,10 +412,19 @@ test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients a
   assert.match(topo, /id="edgeLinked"\s+gradientUnits="userSpaceOnUse"/)
   assert.match(topo, /id="edgePending"\s+gradientUnits="userSpaceOnUse"/)
   assert.match(topo, /cx=\{nodeW - 13\}/)
+  assert.match(topo, /maxCorridor/)
+  assert.match(topo, /ctrlOffset = Math\.round\(spanX \* 0\.52\)/)
+
+  const cssFull = read('../src/styles/app.css')
+  assert.match(cssFull, /\.segmented\s*\{[\s\S]*?flex-wrap:\s*nowrap/)
+  assert.match(cssFull, /\.page-header-slot/)
 
   const ctx = read('../src/context/ConsoleContext.tsx')
-  assert.match(ctx, /scheduleLive\('node',\s*1500\)/)
-  assert.match(ctx, /streamStateRef\.current === 'connected'\s*\?\s*30_000\s*:\s*12_000/)
+  assert.match(ctx, /lastNodesSyncAtRef/)
+  assert.match(ctx, /scheduleLive\('state',\s*150\)/)
+  assert.match(ctx, /if \(dueAt >= coalesceDueAt\) return/)
+  assert.match(ctx, /pageSyncAtRef/)
+  assert.match(ctx, /streamStateRef\.current === 'connected'\s*\?\s*18_000\s*:\s*10_000/)
 
   const nodesView = read('../src/views/NodesView.tsx')
   assert.match(nodesView, /upsertNode\(saved\)/)

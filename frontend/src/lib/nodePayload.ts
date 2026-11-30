@@ -1,5 +1,7 @@
-import { stripIpBrackets, validateNode, validatePEM } from '../format'
-import type { ConnectEndpoint, Node, TunnelConfig, XhttpConfig } from '../types'
+import { listenOverlap, stripIpBrackets, validateNode, validatePEM } from '../format'
+import type { ConnectEndpoint, Node, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
+
+export const MAX_SERVER_TUNNELS = 8
 
 export type MetaPlacement = 'path' | 'query' | 'header' | 'cookie'
 export type PaddingPlacement = 'query_in_header' | 'query' | 'header' | 'cookie'
@@ -78,6 +80,46 @@ export interface NodeGenOptions {
   mode: 'native' | 'xorpub' | 'random'
   authentication: 'x25519' | 'mlkem768'
   ttl: number
+}
+
+export interface NodeMetaDraft {
+  id: string
+  name: string
+  mode: 'online' | 'offline'
+  address: string
+  port: string
+}
+
+export interface TunnelDraftEntry {
+  id: string
+  name: string
+  enabled: boolean
+  endpointMode: 'inherit' | 'custom'
+  customEndpoints: ConnectEndpoint[]
+  options: NodeGenOptions
+  originalTunnel: TunnelConfig
+  config: NodeDraft
+}
+
+export function tunnelDraftNet(draft: Pick<NodeDraft, 'protocol' | 'transport' | 'xhttpVersion'>): 'tcp' | 'udp' {
+  if (draft.protocol === 'hysteria2') return 'udp'
+  if (draft.transport === 'xhttp' && draft.xhttpVersion === '3') return 'udp'
+  return 'tcp'
+}
+
+export function tunnelDraftShortProto(draft: Pick<NodeDraft, 'protocol' | 'transport' | 'security'>): string {
+  if (draft.protocol === 'hysteria2') return 'Hysteria2'
+  if (draft.transport === 'xhttp') return 'XHTTP'
+  if (draft.security === 'reality') return 'REALITY'
+  if (draft.security === 'encryption') return 'Encryption'
+  return 'VLESS+TLS'
+}
+
+export function tunnelDraftTabLabel(entry: TunnelDraftEntry, idx: number): string {
+  const short = tunnelDraftShortProto(entry.config)
+  const port = entry.config.listenPort.trim()
+  const title = entry.name.trim() ? `${entry.name.trim()} (${short})` : `#${idx + 1} ${short}`
+  return port ? `${title} :${port}` : title
 }
 
 export function effectiveXhttpMode(draft: Pick<NodeDraft, 'xhttpMode' | 'security' | 'xhttpDownloadEndpoint'>): 'packet-up' | 'stream-up' | 'stream-one' {
@@ -206,27 +248,17 @@ export function parseXHTTPHeaders(text: string): Record<string, string> | undefi
   return fail('JSON 对象未闭合。')
 }
 
-export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
-  draft: NodeDraft
-  endpoints: ConnectEndpoint[]
-  options: NodeGenOptions
-  originalTunnel: TunnelConfig
-} {
-  const originalTunnel: TunnelConfig = node?.tunnel ? JSON.parse(JSON.stringify(node.tunnel)) : {}
-  const t = originalTunnel
+function tunnelConfigToNodeDraft(
+  t: TunnelConfig,
+  meta: { id: string; name: string; mode: 'online' | 'offline'; address: string; port: number; isExistingNode: boolean },
+): { draft: NodeDraft; options: NodeGenOptions } {
   const vlessOpts = inferVlessOptions(t.decryption)
   const options: NodeGenOptions = {
     mode: vlessOpts.mode,
     authentication: vlessOpts.authentication,
     ttl: inferCertTtlDays(t.cert_pem),
   }
-  const listenPort = String(t.listen_port || node?.port || 443)
-  const savedEndpoints: ConnectEndpoint[] = node?.connect_endpoints?.length
-    ? node.connect_endpoints.map((ep) => ({ ...ep }))
-    : node?.address
-      ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port || 443, enabled: true }]
-      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: '127.0.0.1', port: Number(listenPort) || 443, enabled: true }]
-
+  const listenPort = String(t.listen_port || meta.port || 443)
   const nextProtocol: 'vless' | 'hysteria2' = t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password) ? 'hysteria2' : 'vless'
   const nextTransport: 'tcp' | 'xhttp' | 'quic' = nextProtocol === 'hysteria2' ? 'quic' : t.xhttp?.path ? 'xhttp' : 'tcp'
   const nextSecurity: 'tls' | 'reality' | 'encryption' =
@@ -239,11 +271,11 @@ export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
           : 'tls'
 
   const draft: NodeDraft = {
-    id: node?.id || '',
-    name: node?.name || defaultName,
-    mode: !node?.embedded && node?.mode === 'offline' ? 'offline' : 'online',
-    address: node?.address || '',
-    port: String(node?.port || 443),
+    id: meta.id,
+    name: meta.name,
+    mode: meta.mode,
+    address: meta.address,
+    port: String(meta.port || 443),
     listenPort,
     protocol: nextProtocol,
     transport: nextTransport,
@@ -253,7 +285,7 @@ export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
     cert: t.cert_pem || '',
     key: t.key_pem || '',
     ca: t.ca_pem || '',
-    listen: node ? t.listen_host || '' : '0.0.0.0',
+    listen: meta.isExistingNode ? t.listen_host || '' : '0.0.0.0',
     dest: t.reality?.dest || '',
     privateKey: t.reality?.private_key || '',
     shortIDs: t.reality?.short_ids || t.reality?.short_id || '',
@@ -310,8 +342,196 @@ export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
     streamUpMin: t.xhttp?.stream_up_server_secs || '',
     streamUpMax: t.xhttp?.stream_up_server_max_secs || '',
   }
+  return { draft, options }
+}
+
+export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
+  draft: NodeDraft
+  endpoints: ConnectEndpoint[]
+  options: NodeGenOptions
+  originalTunnel: TunnelConfig
+} {
+  const originalTunnel: TunnelConfig = node?.tunnel ? JSON.parse(JSON.stringify(node.tunnel)) : {}
+  const mode: 'online' | 'offline' = !node?.embedded && node?.mode === 'offline' ? 'offline' : 'online'
+  const { draft, options } = tunnelConfigToNodeDraft(originalTunnel, {
+    id: node?.id || '',
+    name: node?.name || defaultName,
+    mode,
+    address: node?.address || '',
+    port: node?.port || 443,
+    isExistingNode: !!node,
+  })
+  const savedEndpoints: ConnectEndpoint[] = node?.connect_endpoints?.length
+    ? node.connect_endpoints.map((ep) => ({ ...ep }))
+    : node?.address
+      ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port || 443, enabled: true }]
+      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: '127.0.0.1', port: Number(draft.listenPort) || 443, enabled: true }]
 
   return { draft, endpoints: savedEndpoints, options, originalTunnel }
+}
+
+export function createNewTunnelDraftEntry(
+  existing: TunnelDraftEntry[],
+  sharedEndpoints: ConnectEndpoint[],
+): TunnelDraftEntry {
+  const usedIds = new Set(existing.map((e) => e.id))
+  // Never reuse an id: bindings and mappings reference protocol entries by id, so a recycled
+  // `proto-N` would silently re-attach the mappings of a deleted entry to a different protocol.
+  let id = ''
+  do {
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function'
+        ? Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('')
+        : Math.random().toString(16).slice(2, 10)
+    id = `proto-${Date.now().toString(36)}-${rand}`
+  } while (usedIds.has(id))
+
+  const firstPort = Number(existing[0]?.config.listenPort) || 443
+  const hasUdpOnFirstPort = existing.some(
+    (e) => e.enabled && Number(e.config.listenPort) === firstPort && tunnelDraftNet(e.config) === 'udp',
+  )
+  const hasTcpOnFirstPort = existing.some(
+    (e) => e.enabled && Number(e.config.listenPort) === firstPort && tunnelDraftNet(e.config) === 'tcp',
+  )
+  let defaultProto: 'vless' | 'hysteria2' = 'vless'
+  let defaultPort = firstPort
+  if (hasTcpOnFirstPort && !hasUdpOnFirstPort) {
+    defaultProto = 'hysteria2'
+    defaultPort = firstPort
+  } else {
+    const usedPorts = new Set(existing.map((e) => Number(e.config.listenPort)).filter(Boolean))
+    let candidate = 8443
+    while (usedPorts.has(candidate)) candidate++
+    defaultPort = candidate
+  }
+
+  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || '127.0.0.1'
+  const seedTunnel: TunnelConfig =
+    defaultProto === 'hysteria2'
+      ? { protocol: 'hysteria2', listen_host: '0.0.0.0', listen_port: defaultPort }
+      : { protocol: 'vless', reality: { dest: '' }, listen_host: '0.0.0.0', listen_port: defaultPort }
+  const { draft, options } = tunnelConfigToNodeDraft(seedTunnel, {
+    id: '',
+    name: '',
+    mode: 'online',
+    address: baseHost,
+    port: defaultPort,
+    isExistingNode: false,
+  })
+  draft.listen = '0.0.0.0'
+  draft.listenPort = String(defaultPort)
+
+  return {
+    id,
+    name: '',
+    enabled: true,
+    endpointMode: 'inherit',
+    customEndpoints: [
+      {
+        id: `${id}-ep-0`,
+        name: '独立入口',
+        host: baseHost,
+        port: defaultPort,
+        enabled: true,
+      },
+    ],
+    options,
+    originalTunnel: {},
+    config: draft,
+  }
+}
+
+export function nodeToMultiDraft(node: Node | undefined, defaultName = '1'): {
+  meta: NodeMetaDraft
+  sharedEndpoints: ConnectEndpoint[]
+  tunnels: TunnelDraftEntry[]
+} {
+  const mode: 'online' | 'offline' = !node?.embedded && node?.mode === 'offline' ? 'offline' : 'online'
+  const meta: NodeMetaDraft = {
+    id: node?.id || '',
+    name: node?.name || defaultName,
+    mode,
+    address: node?.address || '',
+    port: String(node?.port || 443),
+  }
+
+  const defaultListenPort = node?.tunnels?.[0]?.tunnel?.listen_port || node?.tunnel?.listen_port || node?.port || 443
+  const sharedEndpoints: ConnectEndpoint[] = node?.connect_endpoints?.length
+    ? node.connect_endpoints.map((ep) => ({ ...ep }))
+    : node?.address
+      ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port || defaultListenPort, enabled: true }]
+      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: '127.0.0.1', port: defaultListenPort, enabled: true }]
+
+  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || '127.0.0.1'
+
+  if (node?.tunnels?.length) {
+    const tunnels: TunnelDraftEntry[] = node.tunnels.map((entry) => {
+      const orig: TunnelConfig = entry.tunnel ? JSON.parse(JSON.stringify(entry.tunnel)) : {}
+      const { draft, options } = tunnelConfigToNodeDraft(orig, {
+        id: node.id,
+        name: node.name,
+        mode,
+        address: baseHost,
+        port: orig.listen_port || node.port || 443,
+        isExistingNode: true,
+      })
+      const hasCustomEps = Boolean(entry.connect_endpoints?.length)
+      return {
+        id: entry.id || 'primary',
+        name: entry.name || '',
+        enabled: entry.enabled !== false,
+        endpointMode: hasCustomEps ? 'custom' : 'inherit',
+        customEndpoints: hasCustomEps
+          ? entry.connect_endpoints!.map((ep) => ({ ...ep }))
+          : sharedEndpoints.map((ep, i) => ({
+              ...ep,
+              id: ep.id || `${entry.id}-ep-${i}`,
+              port: Number(draft.listenPort) || ep.port || 443,
+            })),
+        options,
+        originalTunnel: orig,
+        config: draft,
+      }
+    })
+    return { meta, sharedEndpoints, tunnels }
+  }
+
+  // Legacy single-tunnel node or brand-new node
+  const orig: TunnelConfig = node?.tunnel ? JSON.parse(JSON.stringify(node.tunnel)) : {}
+  const { draft, options } = tunnelConfigToNodeDraft(orig, {
+    id: node?.id || '',
+    name: node?.name || defaultName,
+    mode,
+    address: baseHost,
+    port: orig.listen_port || node?.port || 443,
+    isExistingNode: !!node,
+  })
+  const listenPortNum = Number(draft.listenPort) || 443
+  // Preserve custom endpoint ports (e.g. NAT port-forwarding or XHTTP split download endpoint) on legacy nodes
+  const legacyNeedsCustomEndpoints = Boolean(
+    node &&
+      (orig.xhttp?.download_endpoint_id ||
+        (orig.listen_port && orig.listen_port > 0 && sharedEndpoints.some((ep) => ep.port !== orig.listen_port))),
+  )
+  return {
+    meta,
+    sharedEndpoints,
+    tunnels: [
+      {
+        id: 'primary',
+        name: '',
+        enabled: true,
+        endpointMode: legacyNeedsCustomEndpoints ? 'custom' : 'inherit',
+        customEndpoints: sharedEndpoints.map((ep) => ({
+          ...ep,
+          port: legacyNeedsCustomEndpoints ? ep.port : listenPortNum,
+        })),
+        options,
+        originalTunnel: orig,
+        config: draft,
+      },
+    ],
+  }
 }
 
 function buildXhttpMetaFields(draft: NodeDraft, effMode: 'packet-up' | 'stream-up' | 'stream-one'): Partial<XhttpConfig> {
@@ -411,45 +631,11 @@ function buildXhttpPaddingFields(draft: NodeDraft, effMode: 'packet-up' | 'strea
   }
 }
 
-export function buildNodeSavePayload(
-  role: 'server' | 'client',
+function buildSingleTunnelConfig(
   draft: NodeDraft,
-  endpoints: ConnectEndpoint[],
+  workingEndpoints: ConnectEndpoint[],
   originalTunnel: TunnelConfig,
-): Record<string, unknown> {
-  const isServer = role === 'server'
-  const workingEndpoints = endpoints.map((ep) => ({ ...ep }))
-  const primary = workingEndpoints.find((ep) => ep.enabled) || workingEndpoints[0]
-  if (isServer && primary && !primary.host.trim() && draft.address.trim()) {
-    primary.host = draft.address.trim()
-    primary.port = Number(draft.port)
-  }
-
-  const problem = validateNode({
-    ...draft,
-    address: primary?.host || '',
-    port: String(primary?.port || ''),
-    role,
-  })
-  if (problem) throw new Error(problem)
-  if (draft.mode && draft.mode !== 'online' && draft.mode !== 'offline') {
-    throw new Error('节点模式仅支持 online 或 offline。')
-  }
-  const modeField = draft.mode === 'offline' ? { mode: 'offline' as const } : {}
-
-  if (!isServer) {
-    return { name: draft.name.trim(), role, ...modeField, address: '', port: 0 }
-  }
-
-  if (!workingEndpoints.length || !workingEndpoints.some((ep) => ep.enabled)) {
-    throw new Error('至少启用一个客户端连接地址。')
-  }
-  for (const ep of workingEndpoints) {
-    if (!ep.name?.trim() || !ep.host?.trim() || Number(ep.port) < 1 || Number(ep.port) > 65535) {
-      throw new Error('连接地址需要名称、主机/域名和端口。')
-    }
-  }
-
+): TunnelConfig {
   const tunnel: TunnelConfig = {}
   const effMode = effectiveXhttpMode(draft)
   const downloadEndpoints = workingEndpoints.filter((ep) => ep.enabled)
@@ -709,11 +895,12 @@ export function buildNodeSavePayload(
     for (const [field, val] of [
       ['spider_x', draft.spiderX],
       ['spider_y', draft.spiderY],
-      ['mldsa65_verify', draft.mldsa65Verify],
-      ['mldsa65_seed', draft.mldsa65Seed],
+      ['spider_metadata', ''],
     ] as const) {
-      if (!val.trim()) delete tunnel.reality[field]
+      if (field !== 'spider_metadata' && !val.trim()) delete tunnel.reality[field]
     }
+    if (!draft.mldsa65Verify.trim()) delete tunnel.reality.mldsa65_verify
+    if (!draft.mldsa65Seed.trim()) delete tunnel.reality.mldsa65_seed
   }
 
   if (draft.protocol === 'vless' && draft.transport === 'tcp' && draft.security === 'encryption' && (!draft.enc.trim() || draft.enc.trim() === 'none')) {
@@ -725,6 +912,66 @@ export function buildNodeSavePayload(
   if (isFlowAllowed(draft) && draft.flow) tunnel.flow = draft.flow
   if (draft.listen.trim()) tunnel.listen_host = stripIpBrackets(draft.listen)
   tunnel.listen_port = Number(draft.listenPort)
+  return tunnel
+}
+
+function validateEndpointList(list: ConnectEndpoint[], prefix = ''): ConnectEndpoint[] {
+  if (!list.length || !list.some((ep) => ep.enabled)) {
+    throw new Error(`${prefix}至少启用一个客户端连接地址。`)
+  }
+  const seen = new Set<string>()
+  return list.map((ep) => {
+    const id = ep.id.trim()
+    const name = ep.name?.trim() || ''
+    const host = stripIpBrackets(ep.host || '')
+    const port = Number(ep.port)
+    if (!id || seen.has(id)) throw new Error(`${prefix}连接入口 ID 无效或重复。`)
+    seen.add(id)
+    if (!name || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`${prefix}连接地址需要名称、主机/域名和端口（1–65535）。`)
+    }
+    return {
+      id,
+      name,
+      host,
+      port,
+      enabled: ep.enabled,
+    }
+  })
+}
+
+export function buildNodeSavePayload(
+  role: 'server' | 'client',
+  draft: NodeDraft,
+  endpoints: ConnectEndpoint[],
+  originalTunnel: TunnelConfig,
+): Record<string, unknown> {
+  const isServer = role === 'server'
+  const workingEndpoints = endpoints.map((ep) => ({ ...ep }))
+  const primary = workingEndpoints.find((ep) => ep.enabled) || workingEndpoints[0]
+  if (isServer && primary && !primary.host.trim() && draft.address.trim()) {
+    primary.host = draft.address.trim()
+    primary.port = Number(draft.port)
+  }
+
+  const problem = validateNode({
+    ...draft,
+    address: primary?.host || '',
+    port: String(primary?.port || ''),
+    role,
+  })
+  if (problem) throw new Error(problem)
+  if (draft.mode && draft.mode !== 'online' && draft.mode !== 'offline') {
+    throw new Error('节点模式仅支持 online 或 offline。')
+  }
+  const modeField = draft.mode === 'offline' ? { mode: 'offline' as const } : {}
+
+  if (!isServer) {
+    return { name: draft.name.trim(), role, ...modeField, address: '', port: 0 }
+  }
+
+  const normalizedEndpoints = validateEndpointList(workingEndpoints)
+  const tunnel = buildSingleTunnelConfig(draft, workingEndpoints, originalTunnel)
 
   return {
     name: draft.name.trim(),
@@ -732,13 +979,135 @@ export function buildNodeSavePayload(
     ...modeField,
     address: stripIpBrackets(primary!.host),
     port: Number(primary!.port),
-    connect_endpoints: workingEndpoints.map((ep) => ({
-      id: ep.id,
-      name: ep.name.trim(),
-      host: stripIpBrackets(ep.host),
-      port: Number(ep.port),
-      enabled: ep.enabled,
-    })),
+    connect_endpoints: normalizedEndpoints,
     tunnel,
+  }
+}
+
+export function buildMultiNodeSavePayload(
+  role: 'server' | 'client',
+  meta: NodeMetaDraft,
+  sharedEndpoints: ConnectEndpoint[],
+  tunnelEntries: TunnelDraftEntry[],
+): Record<string, unknown> {
+  const name = meta.name.trim()
+  if (!name || name.length > 128) throw new Error('节点名称需要 1 到 128 个字符。')
+  if (meta.mode && meta.mode !== 'online' && meta.mode !== 'offline') {
+    throw new Error('节点模式仅支持 online 或 offline。')
+  }
+  const modeField = meta.mode === 'offline' ? { mode: 'offline' as const } : {}
+
+  if (role !== 'server') {
+    return { name, role, ...modeField, address: '', port: 0 }
+  }
+
+  if (!tunnelEntries.length || tunnelEntries.length > MAX_SERVER_TUNNELS) {
+    throw new Error(`单个公网网关最多支持 1 到 ${MAX_SERVER_TUNNELS} 个协议栈。`)
+  }
+  if (!tunnelEntries.some((e) => e.enabled)) {
+    throw new Error('至少需要启用一个协议栈。')
+  }
+
+  const firstEnabled = tunnelEntries.find((e) => e.enabled)!
+  const firstListenPort = Number(firstEnabled.config.listenPort) || 443
+  const workingShared = sharedEndpoints.map((ep) => ({
+    ...ep,
+    port: Number(ep.port) >= 1 && Number(ep.port) <= 65535 ? Number(ep.port) : firstListenPort,
+  }))
+  const sharedPrimary = workingShared.find((ep) => ep.enabled) || workingShared[0]
+  if (sharedPrimary && !sharedPrimary.host.trim() && meta.address.trim()) {
+    sharedPrimary.host = meta.address.trim()
+  }
+  const normalizedShared = validateEndpointList(workingShared, '网关默认连接地址：')
+
+  const seenTunnelIds = new Set<string>()
+  const builtTunnels: TunnelEntry[] = []
+
+  for (let idx = 0; idx < tunnelEntries.length; idx++) {
+    const entry = tunnelEntries[idx]
+    const labelPrefix = `协议「${tunnelDraftTabLabel(entry, idx)}」：`
+    const tid = entry.id.trim()
+    if (!tid || tid.length > 128 || !/^[A-Za-z0-9_-]+$/.test(tid) || seenTunnelIds.has(tid)) {
+      throw new Error(`${labelPrefix}协议标识无效或重复。`)
+    }
+    seenTunnelIds.add(tid)
+    if (entry.name.trim().length > 128) {
+      throw new Error(`${labelPrefix}协议备注名称不能超过 128 个字符。`)
+    }
+
+    const listenPortNum = Number(entry.config.listenPort)
+    const effectiveEndpoints: ConnectEndpoint[] =
+      entry.endpointMode === 'custom'
+        ? validateEndpointList(entry.customEndpoints, labelPrefix)
+        : normalizedShared.map((ep) => ({
+            ...ep,
+            port: Number.isInteger(listenPortNum) && listenPortNum >= 1 && listenPortNum <= 65535 ? listenPortNum : ep.port,
+          }))
+
+    const epPrimary = effectiveEndpoints.find((ep) => ep.enabled) || effectiveEndpoints[0]
+    const vProblem = validateNode({
+      ...entry.config,
+      name,
+      role: 'server',
+      address: epPrimary?.host || '',
+      port: String(epPrimary?.port || ''),
+    })
+    if (vProblem) throw new Error(`${labelPrefix}${vProblem}`)
+
+    let builtTunnel: TunnelConfig
+    try {
+      builtTunnel = buildSingleTunnelConfig(entry.config, effectiveEndpoints, entry.originalTunnel)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      throw new Error(`${labelPrefix}${msg}`)
+    }
+
+    builtTunnels.push({
+      id: tid,
+      ...(entry.name.trim() ? { name: entry.name.trim() } : {}),
+      enabled: entry.enabled,
+      tunnel: builtTunnel,
+      ...(entry.endpointMode === 'custom' ? { connect_endpoints: effectiveEndpoints } : {}),
+    })
+  }
+
+  // Check same-gateway listener overlaps among enabled protocols (TCP + UDP on same port is allowed!)
+  const activeEntries = tunnelEntries
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(({ entry }) => entry.enabled)
+  for (let i = 0; i < activeEntries.length; i++) {
+    const a = activeEntries[i]
+    const aNet = tunnelDraftNet(a.entry.config)
+    const aHost = a.entry.config.listen.trim() || '127.0.0.1'
+    const aPort = Number(a.entry.config.listenPort)
+    for (let j = i + 1; j < activeEntries.length; j++) {
+      const b = activeEntries[j]
+      const bNet = tunnelDraftNet(b.entry.config)
+      const bHost = b.entry.config.listen.trim() || '127.0.0.1'
+      const bPort = Number(b.entry.config.listenPort)
+      if (aNet === bNet && aPort === bPort && listenOverlap(aHost, bHost)) {
+        throw new Error(
+          `协议「${tunnelDraftTabLabel(a.entry, a.idx)}」与「${tunnelDraftTabLabel(b.entry, b.idx)}」的本地监听（${aNet.toUpperCase()} :${aPort}）冲突；同端口仅允许 TCP 与 UDP 协议共存。`,
+        )
+      }
+    }
+  }
+
+  const primaryBuilt = builtTunnels.find((t) => t.enabled)!
+  const topEndpoints =
+    firstEnabled.endpointMode === 'inherit'
+      ? normalizedShared.map((ep) => ({ ...ep, port: primaryBuilt.tunnel.listen_port || ep.port }))
+      : normalizedShared
+  const topPrimary = topEndpoints.find((ep) => ep.enabled) || topEndpoints[0]
+
+  return {
+    name,
+    role,
+    ...modeField,
+    address: stripIpBrackets(topPrimary!.host),
+    port: Number(topPrimary!.port),
+    connect_endpoints: topEndpoints,
+    tunnel: primaryBuilt.tunnel,
+    tunnels: builtTunnels,
   }
 }

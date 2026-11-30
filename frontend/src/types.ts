@@ -88,6 +88,15 @@ export interface TunnelConfig {
   xhttp?: XhttpConfig
 }
 
+export interface TunnelEntry {
+  id: string
+  name?: string
+  enabled: boolean
+  tunnel: TunnelConfig
+  client_tunnel?: TunnelConfig
+  connect_endpoints?: ConnectEndpoint[]
+}
+
 export interface Node {
   id: string
   name: string
@@ -98,6 +107,7 @@ export interface Node {
   connect_endpoints?: ConnectEndpoint[]
   tunnel?: TunnelConfig
   client_tunnel?: TunnelConfig
+  tunnels?: TunnelEntry[]
   embedded?: boolean
   software_version?: string
   software_commit?: string
@@ -114,8 +124,10 @@ export interface Mapping {
   bandwidth_limit?: string
   id: string
   name: string
+  binding_id?: string
   server_id: string
   client_id: string
+  tunnel_id?: string
   connect_endpoint_id?: string
   pool: number
   mux: boolean

@@ -1187,11 +1187,19 @@ impl Api {
                 if body.applied_revision < 0 || body.applied_revision > 9_007_199_254_740_991 {
                     return failure_response(StatusCode::BAD_REQUEST, true);
                 }
-                let (mut rev, node_changed) = match self.store.heartbeat_software_with_change(
+                let failed_mapping_ids: Vec<String> = body
+                    .failed_mappings
+                    .iter()
+                    .filter(|id| !id.is_empty() && id.len() <= 128)
+                    .take(64)
+                    .cloned()
+                    .collect();
+                let (mut rev, node_changed) = match self.store.heartbeat_report(
                     &body.node_id,
                     &body.credential,
                     body.applied_revision,
                     !body.error.is_empty(),
+                    &failed_mapping_ids,
                     SoftwareReport {
                         software_version: body.software_version.clone(),
                         software_commit: body.software_commit.clone(),
@@ -1405,7 +1413,7 @@ impl Api {
         let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, "no-cache, no-transform")
             .header("X-Accel-Buffering", "no");
         // RFC 9113 §8.2.2 forbids hop-by-hop `Connection` headers in HTTP/2 responses.
         if version < axum::http::Version::HTTP_2 {
@@ -1576,13 +1584,24 @@ impl Api {
                 if (*method == Method::POST && p.len() == 1)
                     || (*method == Method::PUT && p.len() == 2)
                 {
-                    let val: serde_json::Value = match decode_json_body(req, 512 << 10).await {
+                    let val: serde_json::Value = match decode_json_body(req, 1 << 20).await {
                         Ok(v) => v,
                         Err(resp) => return resp,
                     };
                     if let Some(obj) = val.as_object() {
                         if obj.contains_key("client_tunnel") && !obj["client_tunnel"].is_null() {
                             return failure_response(StatusCode::BAD_REQUEST, true);
+                        }
+                        if let Some(arr) = obj.get("tunnels").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(t_obj) = item.as_object() {
+                                    if t_obj.contains_key("client_tunnel")
+                                        && !t_obj["client_tunnel"].is_null()
+                                    {
+                                        return failure_response(StatusCode::BAD_REQUEST, true);
+                                    }
+                                }
+                            }
                         }
                     }
                     let mut node: Node = match serde_json::from_value(val) {
@@ -1595,7 +1614,7 @@ impl Api {
                     return match self.store.save_node(node) {
                         Ok(saved) => {
                             if had_listener {
-                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(60))
+                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(120))
                                     .await;
                             }
                             let latest = self
@@ -1682,7 +1701,7 @@ impl Api {
                     return match self.store.set_node_disabled(id, input.disabled) {
                         Ok(()) => {
                             if had_listener {
-                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(60))
+                                self.wait_node_heartbeat(&mut hb_rx, id, Duration::from_millis(120))
                                     .await;
                             }
                             self.log_mgmt("nodes", method.as_str(), id);
@@ -1780,7 +1799,7 @@ impl Api {
                     return match self.store.save_mapping(m) {
                         Ok(mut saved) => {
                             if wait_srv || wait_cli {
-                                let _ = tokio::time::timeout(Duration::from_millis(60), async {
+                                let _ = tokio::time::timeout(Duration::from_millis(120), async {
                                     let mut got_srv = !wait_srv;
                                     let mut got_cli = !wait_cli;
                                     while !(got_srv && got_cli) {
@@ -1841,8 +1860,8 @@ impl Api {
                 !n.revoked
                     && !n.is_offline()
                     && n.last_seen > 0
-                    && now + 10 >= n.last_seen
-                    && (now - n.last_seen) < 90
+                    && ((now + 10 >= n.last_seen && (now - n.last_seen) < 90)
+                        || self.store.has_active_listener(&n.id))
             })
             .count();
         let offline_mode = nodes
@@ -2537,6 +2556,12 @@ fn redact_reported(mut n: ReportedNode) -> ReportedNode {
     n.node.tunnel = redact_tunnel(n.node.tunnel);
     if let Some(ct) = n.node.client_tunnel {
         n.node.client_tunnel = Some(redact_tunnel(ct));
+    }
+    for entry in &mut n.node.tunnels {
+        entry.tunnel = redact_tunnel(entry.tunnel.clone());
+        if let Some(ct) = entry.client_tunnel.take() {
+            entry.client_tunnel = Some(redact_tunnel(ct));
+        }
     }
     n
 }

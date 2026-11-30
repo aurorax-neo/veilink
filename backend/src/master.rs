@@ -346,16 +346,28 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
 
     let (_, listen_port_str) = split_host_port(&c.listen_addr);
     let listen_port: i64 = listen_port_str.parse().unwrap_or(0);
-    let actual_port = if n.tunnel.listen_port > 0 {
-        n.tunnel.listen_port
-    } else {
-        n.port
-    };
-    if actual_port == listen_port && listen_port != 0 {
-        return Err(format!(
-            "embedded server port {} collides with master listen_addr",
-            actual_port
-        ));
+    if listen_port != 0 {
+        for entry in n.effective_tunnels() {
+            if !entry.enabled {
+                continue;
+            }
+            let is_udp = entry.tunnel.hysteria2.enabled()
+                || (entry.tunnel.xhttp.enabled() && entry.tunnel.xhttp.http_version == "3");
+            if is_udp {
+                continue;
+            }
+            let actual_port = if entry.tunnel.listen_port > 0 {
+                entry.tunnel.listen_port
+            } else {
+                n.port
+            };
+            if actual_port == listen_port {
+                return Err(format!(
+                    "embedded server port {} collides with master listen_addr",
+                    actual_port
+                ));
+            }
+        }
     }
     Ok(n)
 }
