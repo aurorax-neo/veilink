@@ -1062,14 +1062,13 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                 <div className="form-grid-2">
                   <div className="field">
                     <span className="field-label">生成模式</span>
-                    <Segmented<'native' | 'xorpub' | 'random'>
+                    <Segmented<'xorpub' | 'random'>
                       ariaLabel="生成模式"
                       value={options.mode}
                       onChange={(mode) => updateOptions((p) => ({ ...p, mode }))}
                       options={[
-                        { value: 'native', label: 'native' },
-                        { value: 'xorpub', label: 'xorpub' },
                         { value: 'random', label: 'random' },
+                        { value: 'xorpub', label: 'xorpub' },
                       ]}
                     />
                   </div>

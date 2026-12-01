@@ -77,7 +77,7 @@ export interface NodeDraft {
 }
 
 export interface NodeGenOptions {
-  mode: 'native' | 'xorpub' | 'random'
+  mode: 'xorpub' | 'random'
   authentication: 'x25519' | 'mlkem768'
   ttl: number
 }
@@ -132,14 +132,14 @@ export function isFlowAllowed(draft: Pick<NodeDraft, 'protocol' | 'transport' | 
   return draft.protocol === 'vless' && draft.transport === 'tcp' && (draft.security === 'tls' || draft.security === 'reality')
 }
 
-export function inferVlessOptions(dec?: string): { mode: 'native' | 'xorpub' | 'random'; authentication: 'x25519' | 'mlkem768' } {
+export function inferVlessOptions(dec?: string): { mode: 'xorpub' | 'random'; authentication: 'x25519' | 'mlkem768' } {
   const parts = (dec || '').trim().split('.')
   if (parts.length >= 4 && parts[0] === 'mlkem768x25519plus') {
-    const mode = (['native', 'xorpub', 'random'].includes(parts[1]) ? parts[1] : 'native') as 'native' | 'xorpub' | 'random'
+    const mode = (['xorpub', 'random'].includes(parts[1]) ? parts[1] : 'random') as 'xorpub' | 'random'
     const authentication = parts[3] && parts[3].length > 50 ? 'mlkem768' : 'x25519'
     return { mode, authentication }
   }
-  return { mode: 'native', authentication: 'x25519' }
+  return { mode: 'random', authentication: 'x25519' }
 }
 
 export function inferCertTtlDays(pem?: string): number {
@@ -549,9 +549,9 @@ function buildXhttpMetaFields(draft: NodeDraft, effMode: 'packet-up' | 'stream-u
     if (
       placement === 'header' &&
       key &&
-      (!/^X-Veilink-[A-Za-z0-9-]+$/.test(key) || key.length > 48 || /^X-Veilink-(EOF|Upload-Complete)$/i.test(key))
+      (!/^X-[A-Za-z0-9-]{2,46}$/.test(key) || key.length > 48 || /^X-(Veilink-)?(EOF|Upload-Complete)$/i.test(key))
     ) {
-      throw new Error(`${label}请求头键名须以 X-Veilink- 开头，最多 48 位且不能使用保留名称。`)
+      throw new Error(`${label}请求头键名须以 X- 开头，4–48 位字母、数字或连字符且不能使用保留名称。`)
     }
   }
   check(draft.xhttpSessionPlacement, draft.xhttpSessionKey, '会话 ID')
@@ -562,8 +562,8 @@ function buildXhttpMetaFields(draft: NodeDraft, effMode: 'packet-up' | 'stream-u
     if (draft.xhttpSeqPlacement !== 'path') fields.seq_placement = draft.xhttpSeqPlacement
     if (draft.xhttpSeqKey) fields.seq_key = draft.xhttpSeqKey
     if (draft.xhttpSessionPlacement === draft.xhttpSeqPlacement && draft.xhttpSessionPlacement !== 'path') {
-      const sessionKey = draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Veilink-Session' : 'x_session')
-      const seqKey = draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Veilink-Seq' : 'x_seq')
+      const sessionKey = draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Session-Id' : 'x_session')
+      const seqKey = draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Request-Seq' : 'x_seq')
       if (sessionKey.toLowerCase() === seqKey.toLowerCase()) throw new Error('会话 ID 与序号在相同位置不能使用同一个键名。')
     }
   }
@@ -603,13 +603,13 @@ function buildXhttpPaddingFields(draft: NodeDraft, effMode: 'packet-up' | 'strea
     throw new Error('XHTTP 填充 Cookie 键名须为私有 x_ 名称。')
   }
   if (placement === 'header' || placement === 'query_in_header') {
-    if (header !== 'Referer' && header !== 'X-Padding' && (!/^X-Custom-[A-Za-z0-9-]+$/.test(header) || header.length > 48)) {
+    if (header !== 'Referer' && header !== 'X-Padding' && (!/^X-[A-Za-z0-9-]{2,46}$/.test(header) || header.length > 48)) {
       throw new Error('XHTTP 填充请求头名无效。')
     }
     if (placement === 'header' && header === 'Referer') throw new Error('XHTTP 请求头填充不能覆盖 Referer。')
   }
-  const sessionKey = draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Veilink-Session' : 'x_session')
-  const seqKey = draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Veilink-Seq' : 'x_seq')
+  const sessionKey = draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Session-Id' : 'x_session')
+  const seqKey = draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Request-Seq' : 'x_seq')
   const activeMeta =
     effMode === 'stream-one'
       ? []
@@ -733,7 +733,7 @@ function buildSingleTunnelConfig(
         draft.xhttpDataPlacement !== 'body' &&
         draft.xhttpDataKey &&
         (draft.xhttpDataPlacement === 'header'
-          ? !/^X-Veilink-[A-Za-z0-9-]{1,48}$/.test(draft.xhttpDataKey) || draft.xhttpDataKey.toLowerCase() === 'x-veilink-eof'
+          ? !/^X-[A-Za-z0-9-]{2,46}$/.test(draft.xhttpDataKey) || /^x-(veilink-)?eof$/i.test(draft.xhttpDataKey)
           : !/^x_[a-z0-9_]{1,48}$/.test(draft.xhttpDataKey))
       ) {
         throw new Error('XHTTP 上行数据键名无效。')
@@ -751,10 +751,10 @@ function buildSingleTunnelConfig(
       }
       if (draft.xhttpDataPlacement !== 'body') {
         const placement = draft.xhttpDataPlacement
-        const prefix = (draft.xhttpDataKey || (placement === 'header' ? 'X-Veilink-Data' : 'x_data')) + (placement === 'header' ? '-' : '_')
+        const prefix = (draft.xhttpDataKey || (placement === 'header' ? 'X-Payload-Data' : 'x_data')) + (placement === 'header' ? '-' : '_')
         const metaKeys = [
-          [draft.xhttpSessionPlacement, draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Veilink-Session' : 'x_session')],
-          [draft.xhttpSeqPlacement, draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Veilink-Seq' : 'x_seq')],
+          [draft.xhttpSessionPlacement, draft.xhttpSessionKey || (draft.xhttpSessionPlacement === 'header' ? 'X-Session-Id' : 'x_session')],
+          [draft.xhttpSeqPlacement, draft.xhttpSeqKey || (draft.xhttpSeqPlacement === 'header' ? 'X-Request-Seq' : 'x_seq')],
           ...(draft.xhttpPaddingObfs && draft.xhttpPaddingPlacement === 'cookie' ? [['cookie', draft.xhttpPaddingKey]] : []),
         ]
         if (metaKeys.some(([pos, key]) => pos === placement && (placement === 'header' ? key.toLowerCase().startsWith(prefix.toLowerCase()) : key.startsWith(prefix)))) {
@@ -907,7 +907,12 @@ function buildSingleTunnelConfig(
     throw new Error('plain 无 TLS：请输入 VLESS 解密配置，或点击生成配对配置；不能使用 none。')
   }
   if (draft.protocol === 'vless' && draft.enc.trim() && draft.enc.trim() !== 'none') {
-    tunnel.decryption = draft.enc.trim()
+    const cleanEnc = draft.enc.trim()
+    const encParts = cleanEnc.split('.')
+    if (encParts.length < 4 || encParts[0] !== 'mlkem768x25519plus' || (encParts[1] !== 'random' && encParts[1] !== 'xorpub')) {
+      throw new Error('VLESS Decryption 格式无效，仅支持 mlkem768x25519plus.random.* 或 xorpub.*。')
+    }
+    tunnel.decryption = cleanEnc
   }
   if (isFlowAllowed(draft) && draft.flow) tunnel.flow = draft.flow
   if (draft.listen.trim()) tunnel.listen_host = stripIpBrackets(draft.listen)

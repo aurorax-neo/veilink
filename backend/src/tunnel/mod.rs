@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future as _;
 use std::io::{BufReader, Cursor};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -28,17 +29,112 @@ pub mod vision;
 pub mod vless_enc;
 pub mod xhttp;
 
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn stream_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+}
+
 pub type BoxStream = Box<dyn AsyncStream>;
 pub type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 pub type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
-fn split_tunnel_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
+pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
+    use std::any::TypeId;
+    let tid = (&*stream).stream_type_id();
+    if tid == TypeId::of::<TcpStream>() {
+        let s = *stream.into_any().downcast::<TcpStream>().unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<hysteria2::QuicBidiStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<hysteria2::QuicBidiStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<hysteria2::H3BodyStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<hysteria2::H3BodyStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<mux_proto::SmuxSubStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<mux_proto::SmuxSubStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<mux_proto::H2DirectStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<mux_proto::H2DirectStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<mux_proto::DeferredSingMuxStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<mux_proto::DeferredSingMuxStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<reality::RealityTlsStream<TcpStream>>() {
+        let s = *stream
+            .into_any()
+            .downcast::<reality::RealityTlsStream<TcpStream>>()
+            .unwrap();
+        let (r, w) = s.into_split_tcp();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<vless_enc::VlessEncStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<vless_enc::VlessEncStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<DeferredVlessRespStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<DeferredVlessRespStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<xhttp::PrefixedStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<xhttp::PrefixedStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
     let (rd, wr) = tokio::io::split(stream);
+    (Box::new(rd), Box::new(wr))
+}
+
+fn split_tunnel_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
+    let (rd, wr) = split_box_stream(stream);
     (
         Box::new(tokio::io::BufReader::with_capacity(65536, rd)),
-        Box::new(wr),
+        wr,
     )
 }
 
@@ -71,19 +167,18 @@ const STREAM_CHAN_CAP: usize = 256;
 const SESSION_DATA_CHAN_CAP: usize = 256;
 const SESSION_CTRL_CHAN_CAP: usize = 2048;
 const MAX_BINDING_SESSIONS: usize = 64;
-const PING_INTERVAL: Duration = Duration::from_secs(8);
 const PING_SUSPECT_MS: u64 = 1_500;
 const OPPORTUNISTIC_PING_IDLE_MS: u64 = 1_000;
 const SESSION_FRESH_RX_MS: u64 = 18_000;
-const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(25);
-const SESSION_READ_TIMEOUT_MS: u64 = 25_000;
-const SESSION_STALE_RX_MS: u64 = 28_000;
+const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const SESSION_READ_TIMEOUT_MS: u64 = 45_000;
+const SESSION_STALE_RX_MS: u64 = 50_000;
 const SESSION_WRITE_SLICE: Duration = Duration::from_secs(10);
-const STREAM_OPEN_IDLE_MS: u64 = 300_000;
-const STREAM_HALF_CLOSE_IDLE_MS: u64 = 60_000;
-const STREAM_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_OPEN_IDLE_MS: u64 = 86_400_000;
+const STREAM_HALF_CLOSE_IDLE_MS: u64 = 600_000;
+const STREAM_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEMUX_SINGLE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
-const DEMUX_MULTI_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const DEMUX_MULTI_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const FRAME_HDR_LEN: usize = 7;
@@ -96,8 +191,23 @@ const XHTTP_MAX_DATA_CHUNKS: usize = 32;
 const WARM_DATA_WINDOW_MS: u64 = 8_000;
 const HY2_SOFT_STREAMS_PER_CONN: usize = 8;
 const STANDBY_POOL_TARGET: usize = 6;
-const STANDBY_SERVER_MAX_AGE_MS: u64 = 120_000;
+const STANDBY_SERVER_MAX_AGE_MS: u64 = 60_000;
 const STANDBY_HOT_WINDOW_MS: u64 = 300_000;
+
+fn sample_ping_interval() -> Duration {
+    let mut b = [0u8; 2];
+    rand::rng().fill_bytes(&mut b);
+    Duration::from_millis(6_500 + (u16::from_le_bytes(b) as u64 % 5_001))
+}
+
+fn random_ping_padding() -> Vec<u8> {
+    let mut hdr = [0u8; 2];
+    rand::rng().fill_bytes(&mut hdr);
+    let pad_len = 16 + (hdr[0] as usize % 81);
+    let mut pad = vec![0u8; pad_len];
+    rand::rng().fill_bytes(&mut pad);
+    pad
+}
 
 pub(crate) fn mono_now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -109,8 +219,8 @@ pub(crate) fn mono_now_ms() -> u64 {
 }
 
 pub struct BandwidthLimiter {
-    rate: f64,
-    burst: f64,
+    rate_bps: AtomicU64,
+    burst_div: u64,
     state: parking_lot::Mutex<LimiterState>,
 }
 
@@ -125,16 +235,15 @@ impl BandwidthLimiter {
     }
 
     pub fn with_burst_div(rate_bps: u64, burst_div: u64) -> Arc<Self> {
-        let rate = rate_bps as f64;
-        let div = burst_div.max(1) as f64;
+        let div = burst_div.max(1);
         let burst = if rate_bps == 0 {
             0.0
         } else {
-            (rate / div).max(1.0)
+            ((rate_bps as f64) / (div as f64)).max(1.0)
         };
         Arc::new(Self {
-            rate,
-            burst,
+            rate_bps: AtomicU64::new(rate_bps),
+            burst_div: div,
             state: parking_lot::Mutex::new(LimiterState {
                 tokens: burst,
                 last: std::time::Instant::now(),
@@ -142,29 +251,50 @@ impl BandwidthLimiter {
         })
     }
 
+    pub fn set_rate(&self, rate_bps: u64) {
+        self.rate_bps.store(rate_bps, Ordering::Relaxed);
+        let burst = if rate_bps == 0 {
+            0.0
+        } else {
+            ((rate_bps as f64) / (self.burst_div as f64)).max(1.0)
+        };
+        let mut st = self.state.lock();
+        st.tokens = st.tokens.clamp(0.0, burst);
+        if st.tokens == 0.0 && burst > 0.0 {
+            st.tokens = burst;
+        }
+        st.last = std::time::Instant::now();
+    }
+
+    #[inline]
     pub fn read_size(&self, max_len: usize) -> usize {
-        if self.rate <= 0.0 {
+        let r = self.rate_bps.load(Ordering::Relaxed);
+        if r == 0 {
             return max_len;
         }
-        let chunk = ((self.rate / 20.0) as usize).clamp(1, 32 << 10);
+        let chunk = ((r as f64 / 20.0) as usize).clamp(1, 32 << 10);
         max_len.min(chunk)
     }
 
+    #[inline]
     pub async fn wait(&self, n: usize) {
-        if n == 0 || self.rate <= 0.0 {
+        let r = self.rate_bps.load(Ordering::Relaxed);
+        if n == 0 || r == 0 {
             return;
         }
+        let rate = r as f64;
+        let burst = (rate / (self.burst_div as f64)).max(1.0);
         let wait_dur = {
             let mut st = self.state.lock();
             let now = std::time::Instant::now();
             let elapsed = now.saturating_duration_since(st.last).as_secs_f64();
             st.last = now;
-            st.tokens = (st.tokens + elapsed * self.rate).min(self.burst);
+            st.tokens = (st.tokens + elapsed * rate).min(burst);
             st.tokens -= n as f64;
             if st.tokens >= 0.0 {
                 Duration::ZERO
             } else {
-                Duration::from_secs_f64((-st.tokens) / self.rate)
+                Duration::from_secs_f64((-st.tokens) / rate)
             }
         };
         if !wait_dur.is_zero() {
@@ -188,9 +318,46 @@ pub struct TrafficBytes {
     pub down: u64,
 }
 
+const MAX_TRAFFIC_COUNTER: u64 = (1u64 << 53) - 1;
+
+pub struct MappingTraffic {
+    up: AtomicU64,
+    down: AtomicU64,
+    active: AtomicBool,
+}
+
+impl MappingTraffic {
+    fn new(active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+            active: AtomicBool::new(active),
+        })
+    }
+
+    #[inline]
+    pub fn add(&self, up: usize, down: usize) {
+        if (up == 0 && down == 0) || !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if up > 0 {
+            let prev = self.up.fetch_add(up as u64, Ordering::Relaxed);
+            if prev.saturating_add(up as u64) > MAX_TRAFFIC_COUNTER {
+                self.up.store(MAX_TRAFFIC_COUNTER, Ordering::Relaxed);
+            }
+        }
+        if down > 0 {
+            let prev = self.down.fetch_add(down as u64, Ordering::Relaxed);
+            if prev.saturating_add(down as u64) > MAX_TRAFFIC_COUNTER {
+                self.down.store(MAX_TRAFFIC_COUNTER, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct TrafficInner {
-    totals: HashMap<String, TrafficBytes>,
+    counters: HashMap<String, Arc<MappingTraffic>>,
     active: Option<HashSet<String>>,
 }
 
@@ -204,37 +371,66 @@ impl Traffic {
         Self::default()
     }
 
+    pub fn counter(&self, id: &str) -> Arc<MappingTraffic> {
+        let mut g = self.inner.lock().unwrap();
+        let is_active = g.active.as_ref().map_or(true, |set| set.contains(id));
+        if let Some(existing) = g.counters.get(id) {
+            existing.active.store(is_active, Ordering::Relaxed);
+            return existing.clone();
+        }
+        let c = MappingTraffic::new(is_active);
+        if is_active {
+            g.counters.insert(id.to_string(), c.clone());
+        }
+        c
+    }
+
     pub fn add(&self, id: &str, up: usize, down: usize) {
         if up == 0 && down == 0 {
             return;
         }
-        let mut g = self.inner.lock().unwrap();
-        if let Some(ref active) = g.active {
-            if !active.contains(id) {
-                return;
+        let counter = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(ref active) = g.active {
+                if !active.contains(id) {
+                    return;
+                }
             }
-        }
-        let entry = g.totals.entry(id.to_string()).or_default();
-        const MAX: u64 = (1u64 << 53) - 1;
-        if up > 0 {
-            entry.up = entry.up.saturating_add(up as u64).min(MAX);
-        }
-        if down > 0 {
-            entry.down = entry.down.saturating_add(down as u64).min(MAX);
-        }
+            g.counters
+                .entry(id.to_string())
+                .or_insert_with(|| MappingTraffic::new(true))
+                .clone()
+        };
+        counter.add(up, down);
     }
 
     pub fn snapshot(&self) -> HashMap<String, TrafficBytes> {
-        self.inner.lock().unwrap().totals.clone()
+        let g = self.inner.lock().unwrap();
+        let mut out = HashMap::with_capacity(g.counters.len());
+        for (k, c) in &g.counters {
+            let up = c.up.load(Ordering::Relaxed).min(MAX_TRAFFIC_COUNTER);
+            let down = c.down.load(Ordering::Relaxed).min(MAX_TRAFFIC_COUNTER);
+            if up > 0 || down > 0 {
+                out.insert(k.clone(), TrafficBytes { up, down });
+            }
+        }
+        out
     }
 
     pub fn prepare_active(&self, mappings: &[Mapping], server: bool) {
         let mut g = self.inner.lock().unwrap();
-        let active = g.active.get_or_insert_with(HashSet::new);
+        let TrafficInner {
+            ref mut counters,
+            ref mut active,
+        } = *g;
+        let active_set = active.get_or_insert_with(HashSet::new);
         if server {
             for m in mappings {
                 if m.enabled {
-                    active.insert(m.id.clone());
+                    active_set.insert(m.id.clone());
+                    if let Some(c) = counters.get(&m.id) {
+                        c.active.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -250,7 +446,11 @@ impl Traffic {
                 }
             }
         }
-        g.totals.retain(|k, _| active.contains(k));
+        g.counters.retain(|k, c| {
+            let keep = active.contains(k);
+            c.active.store(keep, Ordering::Relaxed);
+            keep
+        });
         g.active = Some(active);
     }
 }
@@ -511,16 +711,22 @@ fn safe_xhttp_meta_cookie_key(key: &str) -> bool {
 }
 
 fn safe_xhttp_meta_header_key(key: &str) -> bool {
-    if key.len() <= "X-Veilink-".len() || key.len() > 48 || !key.starts_with("X-Veilink-") {
+    let valid_prefix = key.starts_with("X-") || key.starts_with("x-");
+    if key.len() < 4 || key.len() > 48 || !valid_prefix {
         return false;
     }
-    if !key["X-Veilink-".len()..]
+    if !key[2..]
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || c == b'-')
     {
         return false;
     }
-    for reserved in ["X-Veilink-EOF", "X-Veilink-Upload-Complete"] {
+    for reserved in [
+        "X-Veilink-EOF",
+        "X-Veilink-Upload-Complete",
+        "X-Forwarded-For",
+        "X-Real-IP",
+    ] {
         if key.eq_ignore_ascii_case(reserved) {
             return false;
         }
@@ -530,7 +736,7 @@ fn safe_xhttp_meta_header_key(key: &str) -> bool {
 
 fn xhttp_session_key(x: &XHTTP) -> &str {
     if xhttp_meta_placement(&x.session_id_placement) == "header" {
-        xhttp_meta_key(&x.session_id_key, "X-Veilink-Session")
+        xhttp_meta_key(&x.session_id_key, "X-Session-Id")
     } else {
         xhttp_meta_key(&x.session_id_key, "x_session")
     }
@@ -538,7 +744,7 @@ fn xhttp_session_key(x: &XHTTP) -> &str {
 
 fn xhttp_sequence_key(x: &XHTTP) -> &str {
     if xhttp_meta_placement(&x.seq_placement) == "header" {
-        xhttp_meta_key(&x.seq_key, "X-Veilink-Seq")
+        xhttp_meta_key(&x.seq_key, "X-Request-Seq")
     } else {
         xhttp_meta_key(&x.seq_key, "x_seq")
     }
@@ -762,7 +968,7 @@ fn xhttp_data_key(x: &XHTTP) -> &str {
     if !x.uplink_data_key.is_empty() {
         &x.uplink_data_key
     } else if xhttp_data_placement(x) == "header" {
-        "X-Veilink-Data"
+        "X-Payload-Data"
     } else {
         "x_data"
     }
@@ -863,13 +1069,11 @@ fn check_xhttp_data(x: &XHTTP, mode: &str) -> Result<(), String> {
     }
     if p == "header" {
         if key.is_empty() {
-            key = "X-Veilink-Data";
+            key = "X-Payload-Data";
         }
-        let re = Regex::new(r"^X-Veilink-[A-Za-z0-9-]{1,48}$").unwrap();
+        let re = Regex::new(r"^[Xx]-[A-Za-z0-9-]{2,46}$").unwrap();
         if !re.is_match(key) || key.eq_ignore_ascii_case("X-Veilink-EOF") {
-            return Err(
-                "xhttp header uplink data key must be a private X-Veilink header".to_string(),
-            );
+            return Err("xhttp header uplink data key must be a valid X-* header".to_string());
         }
     }
     if p == "cookie" {
@@ -1152,7 +1356,7 @@ pub fn require_transport_security(local: &LocalTLS) -> Result<(), String> {
 
 #[derive(Clone, Debug)]
 struct CryptSpec {
-    xor: u32,
+    random_xor: bool,
     from: i64,
     to: i64,
     seconds: u32,
@@ -1211,20 +1415,19 @@ fn parse_vless_key(raw: &str, client: bool) -> Result<Option<CryptSpec>, String>
     if parts.len() < 4 || parts[0] != VLESS_SCHEME {
         return Err(bad());
     }
+    let random_xor = match parts[1] {
+        "xorpub" => false,
+        "random" => true,
+        _ => return Err(bad()),
+    };
     let mut spec = CryptSpec {
-        xor: 0,
+        random_xor,
         from: 0,
         to: 0,
         seconds: 0,
         padding: String::new(),
         keys: Vec::new(),
     };
-    match parts[1] {
-        "native" => {}
-        "xorpub" => spec.xor = 1,
-        "random" => spec.xor = 2,
-        _ => return Err(bad()),
-    }
     if client {
         match parts[2] {
             "1rtt" => {}
@@ -1717,15 +1920,15 @@ pub fn generate_vless_enc() -> Result<(String, String, String, String), String> 
     let priv_bytes =
         chosen_priv.ok_or_else(|| "VLESS encryption could not generate an X25519 key".to_string())?;
     let pub_bytes = chosen_pub.unwrap();
-    let x_dec = vless_dot("native", "600s", &priv_bytes);
-    let x_enc = vless_dot("native", "0rtt", &pub_bytes);
+    let x_dec = vless_dot("random", "600s", &priv_bytes);
+    let x_enc = vless_dot("random", "0rtt", &pub_bytes);
 
     let mut kem_seed = [0u8; 64];
     rand::rng().fill_bytes(&mut kem_seed);
     let dk = DecapsulationKey::<MlKem768>::from_seed(kem_seed.into());
     let ek_bytes = dk.encapsulation_key().to_bytes();
-    let pq_dec = vless_dot("native", "600s", &kem_seed);
-    let pq_enc = vless_dot("native", "0rtt", ek_bytes.as_slice());
+    let pq_dec = vless_dot("random", "600s", &kem_seed);
+    let pq_enc = vless_dot("random", "0rtt", ek_bytes.as_slice());
     Ok((x_dec, x_enc, pq_dec, pq_enc))
 }
 
@@ -2569,14 +2772,22 @@ pub async fn read_vless<R: AsyncRead + Unpin>(
 pub async fn read_vless_with_flow<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<([u8; 16], String, u16, String), String> {
-    let mut head = [0u8; 18];
-    r.read_exact(&mut head).await.map_err(|e| e.to_string())?;
-    if head[0] != 0 {
+    let mut first = [0u8; 1];
+    r.read_exact(&mut first).await.map_err(|e| e.to_string())?;
+    if first[0] != 0 {
         return Err("unsupported vless version".to_string());
     }
+    read_vless_after_version(r).await
+}
+
+async fn read_vless_after_version<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<([u8; 16], String, u16, String), String> {
+    let mut head = [0u8; 17];
+    r.read_exact(&mut head).await.map_err(|e| e.to_string())?;
     let mut id = [0u8; 16];
-    id.copy_from_slice(&head[1..17]);
-    let addons = head[17] as usize;
+    id.copy_from_slice(&head[..16]);
+    let addons = head[16] as usize;
     let mut flow = String::new();
     if addons > 0 {
         let mut addon_buf = vec![0u8; addons];
@@ -2616,6 +2827,62 @@ pub async fn read_vless_with_flow<R: AsyncRead + Unpin>(
         _ => return Err("invalid address type".to_string()),
     };
     Ok((id, host, port, flow))
+}
+
+async fn respond_plain_vless_http_probe<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut IO,
+    first_byte: u8,
+) {
+    let mut buf = Vec::with_capacity(512);
+    buf.push(first_byte);
+    let mut tmp = [0u8; 512];
+    let _ = tokio::time::timeout(Duration::from_millis(180), async {
+        while buf.len() < 512 {
+            match io.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                        || buf.windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    if buf.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+        const H2_SERVER_PREFACE_GOAWAY: &[u8] = &[
+            0x00, 0x00, 0x12, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0x80, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x00, 0x00,
+            0x00, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let _ = io.write_all(H2_SERVER_PREFACE_GOAWAY).await;
+        let _ = io.flush().await;
+        let _ = io.shutdown().await;
+        return;
+    }
+
+    let is_http1 = matches!(
+        buf.get(..4),
+        Some(b"GET " | b"HEAD" | b"POST" | b"PUT " | b"OPTI" | b"DELE" | b"PATC")
+    );
+    if is_http1 {
+        const NGINX_404_BODY: &[u8] = b"<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            NGINX_404_BODY.len()
+        );
+        let _ = io.write_all(resp.as_bytes()).await;
+        if !buf.starts_with(b"HEAD") {
+            let _ = io.write_all(NGINX_404_BODY).await;
+        }
+        let _ = io.flush().await;
+        let _ = io.shutdown().await;
+    }
 }
 
 pub fn encode_xudp(pkt: &[u8]) -> Vec<u8> {
@@ -2882,23 +3149,31 @@ fn pick_session(sessions: &SessionMap, binding_id: &str) -> Option<SessionHandle
     let now_ms = mono_now_ms();
     let guard = sessions.lock().unwrap();
     let list = guard.get(binding_id)?;
-    let alive: Vec<&SessionHandle> = list
-        .iter()
-        .filter(|h| !h.is_closed() && h.active_streams.load(Ordering::Relaxed) < MAX_STREAMS)
-        .collect();
-    if alive.is_empty() {
-        return None;
+    let mut first_alive: Option<&SessionHandle> = None;
+    let mut has_healthy_fresh = false;
+    let mut has_any_fresh = false;
+    for h in list {
+        if h.is_closed() || h.active_streams.load(Ordering::Relaxed) >= MAX_STREAMS {
+            continue;
+        }
+        if first_alive.is_none() {
+            first_alive = Some(h);
+        }
+        if now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS {
+            has_any_fresh = true;
+            if !h.is_suspect(now_ms) {
+                has_healthy_fresh = true;
+                break;
+            }
+        }
     }
-    let has_healthy_fresh = alive.iter().any(|h| {
-        now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS
-            && !h.is_suspect(now_ms)
-    });
-    let has_any_fresh = alive.iter().any(|h| {
-        now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS
-    });
+    first_alive?;
     let mut best: Option<&SessionHandle> = None;
     let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX);
-    for (idx, &h) in alive.iter().enumerate() {
+    for (idx, h) in list.iter().enumerate() {
+        if h.is_closed() || h.active_streams.load(Ordering::Relaxed) >= MAX_STREAMS {
+            continue;
+        }
         let is_fresh =
             now_ms.saturating_sub(h.last_rx_ms.load(Ordering::Relaxed)) <= SESSION_FRESH_RX_MS;
         let suspect = h.is_suspect(now_ms);
@@ -2923,7 +3198,7 @@ fn pick_session(sessions: &SessionMap, binding_id: &str) -> Option<SessionHandle
             best = Some(h);
         }
     }
-    best.or_else(|| alive.first().copied()).cloned()
+    best.or(first_alive).cloned()
 }
 
 /// Selects the warmest healthy Hysteria2 QUIC server session for a binding.
@@ -3206,7 +3481,7 @@ impl ServerTransportHandle {
     fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
         for ep in self.quic_endpoints.drain(..) {
-            ep.close(0u32.into(), b"shutdown");
+            ep.close(0u32.into(), b"");
             if let Ok(dummy) = std::net::UdpSocket::bind("127.0.0.1:0") {
                 let _ = ep.rebind(dummy);
             }
@@ -3222,9 +3497,20 @@ impl ServerTransportHandle {
     }
 }
 
-type LiveLimiter = Arc<parking_lot::RwLock<Arc<BandwidthLimiter>>>;
+type LiveLimiter = Arc<BandwidthLimiter>;
 type Hy2UdpRouteMap = Arc<
-    Mutex<HashMap<u32, (SocketAddr, Arc<tokio::net::UdpSocket>, String, LiveLimiter)>>,
+    Mutex<
+        HashMap<
+            u32,
+            (
+                SocketAddr,
+                Arc<tokio::net::UdpSocket>,
+                String,
+                Arc<MappingTraffic>,
+                LiveLimiter,
+            ),
+        >,
+    >,
 >;
 
 struct ServerMappingHandle {
@@ -3314,7 +3600,7 @@ impl ServerRuntime {
                     true
                 } else {
                     for s in list.drain(..) {
-                        s.conn.close(0u32.into(), b"binding removed");
+                        s.conn.close(0u32.into(), b"");
                     }
                     false
                 }
@@ -3380,11 +3666,13 @@ impl ClientSharedTable {
                 if !m.enabled {
                     continue;
                 }
-                let reuse = lg
-                    .get(&m.id)
-                    .is_some_and(|(raw, _)| raw == &m.bandwidth_limit);
-                if !reuse {
-                    let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
+                let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
+                if let Some((raw, existing_lim)) = lg.get_mut(&m.id) {
+                    if raw != &m.bandwidth_limit {
+                        existing_lim.set_rate(rate_bps);
+                        *raw = m.bandwidth_limit.clone();
+                    }
+                } else {
                     lg.insert(
                         m.id.clone(),
                         (m.bandwidth_limit.clone(), BandwidthLimiter::new(rate_bps)),
@@ -3563,7 +3851,7 @@ struct ClientBindingSpec {
 }
 
 struct ClientWorkerHandle {
-    stop_tx: watch::Sender<bool>,
+    drain_tx: watch::Sender<bool>,
     abort: tokio::task::AbortHandle,
 }
 
@@ -3571,13 +3859,15 @@ struct ClientBindingGroup {
     spec: ClientBindingSpec,
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     active_workers: Arc<AtomicUsize>,
+    hard_stop_tx: watch::Sender<bool>,
     workers: Vec<ClientWorkerHandle>,
 }
 
 impl ClientBindingGroup {
     fn stop_all(&mut self, linked: &Mutex<HashSet<String>>, state_notify: &tokio::sync::Notify) {
+        let _ = self.hard_stop_tx.send(true);
         for w in self.workers.drain(..) {
-            let _ = w.stop_tx.send(true);
+            let _ = w.drain_tx.send(true);
             w.abort.abort();
         }
         self.active_workers.store(0, Ordering::SeqCst);
@@ -3718,11 +4008,29 @@ fn bind_udp_with_retry(addr: &str) -> std::io::Result<std::net::UdpSocket> {
         // `[::]` binds dual-stack (IPv4 + IPv6); specific IPv6 addresses bind v6-only.
         let _ = sock.set_only_v6(!v6.ip().is_unspecified());
     }
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    hysteria2::configure_udp_socket_buffers(&sock);
     sock.bind(&sa.into())?;
     bound_addr_registry().lock().insert((true, sa));
     Ok(sock.into())
+}
+
+fn bind_client_udp_ephemeral(target_sa: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let bind_sa: SocketAddr = if target_sa.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(bind_sa),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = sock.set_nonblocking(true);
+    hysteria2::configure_udp_socket_buffers(&sock);
+    sock.bind(&bind_sa.into())?;
+    sock.connect(&target_sa.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    tokio::net::UdpSocket::from_std(std_sock)
 }
 
 fn resolve_socket_addr_io(addr: &str) -> std::io::Result<SocketAddr> {
@@ -3758,16 +4066,9 @@ pub(crate) fn fast_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn build_tls_server_config(local: &LocalTLS) -> Result<Arc<rustls::ServerConfig>, String> {
     let (certs, key) = hysteria2::load_cert_and_key(&local.cert_pem, &local.key_pem)?;
     let provider = fast_crypto_provider();
-    let is_vision = normalize_flow(&local.flow).unwrap_or_default() == FLOW_VISION;
-    let builder = if is_vision {
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| e.to_string())?
-    } else {
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-    };
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?;
     let mut cfg = builder
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -3789,16 +4090,9 @@ fn build_tls_client_config_with_sni(
     enable_sni: bool,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = fast_crypto_provider();
-    let is_vision = normalize_flow(&local.flow).unwrap_or_default() == FLOW_VISION;
-    let builder = if is_vision {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| e.to_string())?
-    } else {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-    };
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?;
     let roots: Arc<rustls::RootCertStore> = if !local.ca_pem.trim().is_empty() {
         let mut custom = rustls::RootCertStore::empty();
         let mut reader = BufReader::new(local.ca_pem.as_bytes());
@@ -3983,63 +4277,23 @@ async fn connect_outer_vision_inner(
         let server_name = ServerName::try_from(cert_verify_name)
             .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
         if is_vision && !local.xhttp.enabled() {
-            let first_try = tokio::time::timeout(
+            let s = tokio::time::timeout(
                 Duration::from_secs(8),
-                vision::RustlsSpliceStream::connect(tcp, cfg_sni, server_name.clone()),
+                vision::RustlsSpliceStream::connect(tcp, cfg_sni, server_name),
             )
-            .await;
-            match first_try {
-                Ok(Ok(s)) => Ok(vision::VisionInner::Rustls(Box::new(s))),
-                _ => {
-                    let tcp2 = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        TcpStream::connect(remote_addr),
-                    )
-                    .await
-                    .map_err(|_| "tcp connect timeout".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    configure_tcp_stream(&tcp2);
-                    let cfg_no_sni = build_tls_client_config_with_sni(&local, false)?;
-                    let s2 = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        vision::RustlsSpliceStream::connect(tcp2, cfg_no_sni, server_name),
-                    )
-                    .await
-                    .map_err(|_| "tls handshake timeout".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    Ok(vision::VisionInner::Rustls(Box::new(s2)))
-                }
-            }
+            .await
+            .map_err(|_| "tls handshake timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+            Ok(vision::VisionInner::Rustls(Box::new(s)))
         } else {
             let connector = tokio_rustls::TlsConnector::from(cfg_sni);
-            let first_try = tokio::time::timeout(
+            let s = tokio::time::timeout(
                 Duration::from_secs(8),
-                connector.connect(server_name.clone(), tcp),
+                connector.connect(server_name, tcp),
             )
-            .await;
-            let s = match first_try {
-                Ok(Ok(s)) => s,
-                _ => {
-                    let tcp2 = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        TcpStream::connect(remote_addr),
-                    )
-                    .await
-                    .map_err(|_| "tcp connect timeout".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    configure_tcp_stream(&tcp2);
-                    let no_sni_connector = tokio_rustls::TlsConnector::from(
-                        build_tls_client_config_with_sni(&local, false)?,
-                    );
-                    tokio::time::timeout(
-                        Duration::from_secs(8),
-                        no_sni_connector.connect(server_name, tcp2),
-                    )
-                    .await
-                    .map_err(|_| "tls handshake timeout".to_string())?
-                    .map_err(|e| e.to_string())?
-                }
-            };
+            .await
+            .map_err(|_| "tls handshake timeout".to_string())?
+            .map_err(|e| e.to_string())?;
             Ok(vision::VisionInner::Boxed(Box::new(s)))
         }
     } else {
@@ -4203,7 +4457,14 @@ async fn accept_reverse_subchannel(
                     .or_default();
                 list.retain(|o| !o.is_closed());
                 while list.len() >= 32 {
-                    list.remove(0);
+                    if let Some(idle_idx) = list
+                        .iter()
+                        .position(|o| o.active_streams.load(Ordering::Relaxed) == 0)
+                    {
+                        list.remove(idle_idx);
+                    } else {
+                        break;
+                    }
                 }
                 list.push(opener);
             }
@@ -4231,6 +4492,7 @@ async fn serve_vless_session(
     if *conn_stop.borrow() {
         return;
     }
+    let has_vless_dec = vless_dec.is_some();
     if let Some(dec) = vless_dec {
         let raw_stream = outer.into_box_stream();
         tokio::select! {
@@ -4312,7 +4574,15 @@ async fn serve_vless_session(
         _ = conn_stop.changed() => return,
         res = tokio::time::timeout(Duration::from_secs(8), async {
             let mut io = VisionInnerIo(&mut outer);
-            read_vless_with_flow(&mut io).await
+            let mut first = [0u8; 1];
+            io.read_exact(&mut first).await.map_err(|e| e.to_string())?;
+            if first[0] != 0 {
+                if !has_vless_dec {
+                    respond_plain_vless_http_probe(&mut io, first[0]).await;
+                }
+                return Err("unsupported vless version".to_string());
+            }
+            read_vless_after_version(&mut io).await
         }) => {
             match res {
                 Ok(Ok(v)) => v,
@@ -4446,12 +4716,25 @@ async fn serve_established_session(
             }
         }
         while kept.len() >= MAX_BINDING_SESSIONS {
-            if let Some((oldest_idx, _)) = kept
+            let evict_idx = kept
                 .iter()
                 .enumerate()
+                .filter(|(_, h)| h.active_streams.load(Ordering::Relaxed) == 0)
                 .min_by_key(|(_, h)| h.last_rx_ms.load(Ordering::Relaxed))
-            {
-                to_evict.push(kept.remove(oldest_idx));
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    kept.iter()
+                        .enumerate()
+                        .min_by_key(|(_, h)| {
+                            (
+                                h.active_streams.load(Ordering::Relaxed),
+                                h.last_rx_ms.load(Ordering::Relaxed),
+                            )
+                        })
+                        .map(|(i, _)| i)
+                });
+            if let Some(idx) = evict_idx {
+                to_evict.push(kept.remove(idx));
             } else {
                 break;
             }
@@ -4489,18 +4772,15 @@ async fn serve_established_session(
     let pa_ping = pending_apps.clone();
     let bid_ping = binding.id.clone();
     let ping_task = tokio::spawn(async move {
-        let mut ping_interval = tokio::time::interval(PING_INTERVAL);
-        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ping_interval.tick().await;
         loop {
-            ping_interval.tick().await;
+            tokio::time::sleep(sample_ping_interval()).await;
             if let Some(ref pa) = pa_ping {
                 pa.prune_expired_standby(&bid_ping, STANDBY_SERVER_MAX_AGE_MS);
             }
             handle_ping.note_ping_sent();
             if handle_ping
                 .sender
-                .send_ctrl(FRAME_PING, 0, Vec::new())
+                .send_ctrl(FRAME_PING, 0, random_ping_padding())
                 .await
                 .is_err()
             {
@@ -4518,7 +4798,7 @@ async fn serve_established_session(
                 handle.touch_rx();
                 match kind {
                     FRAME_PING => {
-                        handle.sender.send_ctrl_bg(FRAME_PONG, 0, Vec::new());
+                        handle.sender.send_ctrl_bg(FRAME_PONG, 0, random_ping_padding());
                     }
                     FRAME_PONG => {}
                     FRAME_DATA | FRAME_HALF | FRAME_RESET => {
@@ -4567,7 +4847,7 @@ fn start_server_transport(
     local: &LocalTLS,
     allow_xhttp_tcp_fallback: bool,
     server: &ServerRuntime,
-    traffic: Arc<Traffic>,
+    _traffic: Arc<Traffic>,
     linked: Arc<Mutex<HashSet<String>>>,
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
@@ -4639,7 +4919,6 @@ fn start_server_transport(
                     let mux_notify_c = server.mux_notify.clone();
                     let hy2_sessions_c = server.hy2_sessions.clone();
                     let hy2_udp_routes_c = server.hy2_udp_routes.clone();
-                    let traffic_hy2 = traffic.clone();
                     let linked_clone = linked.clone();
                     let notify_clone = state_notify.clone();
                     let logger_clone = logger.clone();
@@ -4648,7 +4927,7 @@ fn start_server_transport(
                         loop {
                             tokio::select! {
                                 _ = rx.changed() => {
-                                    quic_ep.close(0x100u32.into(), b"shutdown");
+                                    quic_ep.close(0x100u32.into(), b"");
                                     break;
                                 }
                                 inc = quic_ep.accept() => {
@@ -4661,7 +4940,6 @@ fn start_server_transport(
                                     let mn = mux_notify_c.clone();
                                     let hs_map = hy2_sessions_c.clone();
                                     let udp_routes = hy2_udp_routes_c.clone();
-                                    let t_hy2 = traffic_hy2.clone();
                                     let linked = linked_clone.clone();
                                     let notify_c = notify_clone.clone();
                                     let log_c = logger_clone.clone();
@@ -4683,6 +4961,17 @@ fn start_server_transport(
                                             let mut g = hs_map.lock().unwrap();
                                             let list = g.entry(binding_id.clone()).or_default();
                                             list.retain(|x| x.conn.close_reason().is_none());
+                                            while list.len() >= MAX_BINDING_SESSIONS {
+                                                if let Some(idle_idx) = list
+                                                    .iter()
+                                                    .position(|x| x.active_streams.load(Ordering::Relaxed) == 0)
+                                                {
+                                                    let evicted = list.remove(idle_idx);
+                                                    evicted.conn.close(0u32.into(), b"");
+                                                } else {
+                                                    break;
+                                                }
+                                            }
                                             list.push(hy2_sess.clone());
                                         }
                                         notify_c.notify_waiters();
@@ -4697,10 +4986,9 @@ fn start_server_transport(
                                                         let Ok(dg) = dg_res else { break };
                                                         if let Some((sid, _addr, payload)) = defrag.push(&dg) {
                                                             let route = udp_routes.lock().unwrap().get(&sid).cloned();
-                                                            if let Some((peer_sa, sock, mid, dn_lim_ref)) = route {
-                                                                let cur_lim = dn_lim_ref.read().clone();
-                                                                cur_lim.wait(payload.len()).await;
-                                                                t_hy2.add(&mid, 0, payload.len());
+                                                            if let Some((peer_sa, sock, _mid, t_cnt, dn_lim)) = route {
+                                                                dn_lim.wait(payload.len()).await;
+                                                                t_cnt.add(0, payload.len());
                                                                 let _ = sock.send_to(&payload, peer_sa).await;
                                                             }
                                                         }
@@ -4793,7 +5081,7 @@ fn start_server_transport(
                         loop {
                             tokio::select! {
                                 _ = rx.changed() => {
-                                    quic_ep.close(0x100u32.into(), b"shutdown");
+                                    quic_ep.close(0x100u32.into(), b"");
                                     break;
                                 }
                                 inc = quic_ep.accept() => {
@@ -4823,13 +5111,13 @@ fn start_server_transport(
                                         )
                                         .await
                                         else {
-                                            conn.close(0x100u32.into(), b"h3 control err");
+                                            conn.close(0x100u32.into(), b"");
                                             return;
                                         };
                                         loop {
                                             tokio::select! {
                                                 _ = conn_stop.changed() => {
-                                                    conn.close(0x100u32.into(), b"shutdown");
+                                                    conn.close(0x100u32.into(), b"");
                                                     break;
                                                 }
                                                 bi = conn.accept_bi() => {
@@ -5069,8 +5357,9 @@ fn start_server_mapping(
     let (stop_tx, stop_rx) = watch::channel(false);
     let route = Arc::new(parking_lot::RwLock::new(m.clone()));
     let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
-    let up_limiter: LiveLimiter = Arc::new(parking_lot::RwLock::new(BandwidthLimiter::new(rate_bps)));
-    let dn_limiter: LiveLimiter = Arc::new(parking_lot::RwLock::new(BandwidthLimiter::new(rate_bps)));
+    let up_limiter: LiveLimiter = BandwidthLimiter::new(rate_bps);
+    let dn_limiter: LiveLimiter = BandwidthLimiter::new(rate_bps);
+    let traffic_cnt = traffic.counter(&m.id);
 
     if net == "udp" {
         let sock = bind_udp_with_retry(&addr)
@@ -5084,7 +5373,7 @@ fn start_server_mapping(
                 let hy2_sessions_u = server.hy2_sessions.clone();
                 let hy2_routes_u = server.hy2_udp_routes.clone();
                 let hy2_sid_gen = server.hy2_udp_sid_seq.clone();
-                let traffic_clone = traffic.clone();
+                let t_cnt_udp = traffic_cnt.clone();
                 let route_ref = route.clone();
                 let up_lim_ref = up_limiter.clone();
                 let dn_lim_ref = dn_limiter.clone();
@@ -5094,7 +5383,7 @@ fn start_server_mapping(
                     rand::rng().fill_bytes(&mut xudp_base_key);
                     let mut peer_streams: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
                     let mut peer_hy2_sids: HashMap<SocketAddr, (u32, std::time::Instant)> = HashMap::new();
-                    let mut last_target: Option<(String, String, i64)> = None;
+                    let mut last_target: Option<(String, String, i64, String, String)> = None;
                     let mut hy2_pkt_id: u16 = 0;
                     let mut next_xudp_sid: u16 = 1;
                     let mut buf = vec![0u8; 65535];
@@ -5103,25 +5392,40 @@ fn start_server_mapping(
                             _ = rx.changed() => break,
                             recv_res = udp_sock.recv_from(&mut buf) => {
                                 let Ok((n, peer_addr)) = recv_res else { break };
-                                let m_cur = route_ref.read().clone();
-                                let cur_target = (
-                                    m_cur.binding_id.clone(),
-                                    m_cur.target_host.clone(),
-                                    m_cur.target_port,
-                                );
-                                if last_target.as_ref() != Some(&cur_target) {
+                                let needs_refresh = {
+                                    let rg = route_ref.read();
+                                    last_target.as_ref().map_or(true, |(b, h, p, _, _)| {
+                                        b != &rg.binding_id || h != &rg.target_host || *p != rg.target_port
+                                    })
+                                };
+                                if needs_refresh {
+                                    let rg = route_ref.read();
+                                    let hy2_addr = hysteria2::format_hy2_addr(
+                                        &rg.target_host,
+                                        rg.target_port as u16,
+                                    );
+                                    let cur_t = (
+                                        rg.binding_id.clone(),
+                                        rg.target_host.clone(),
+                                        rg.target_port,
+                                        rg.id.clone(),
+                                        hy2_addr,
+                                    );
+                                    drop(rg);
                                     peer_streams.clear();
                                     if !peer_hy2_sids.is_empty() {
-                                        let mut rg = hy2_routes_u.lock().unwrap();
+                                        let mut hrg = hy2_routes_u.lock().unwrap();
                                         for (_, (sid, _)) in peer_hy2_sids.drain() {
-                                            rg.remove(&sid);
+                                            hrg.remove(&sid);
                                         }
                                     }
-                                    last_target = Some(cur_target);
+                                    last_target = Some(cur_t);
                                 }
+                                let (ref cur_bid, ref cur_host, cur_port, ref cur_mid, ref cur_hy2_addr) =
+                                    *last_target.as_ref().unwrap();
                                 if is_hy2_server {
                                     let hy2_sess_opt =
-                                        pick_hy2_session(&hy2_sessions_u, &m_cur.binding_id, false);
+                                        pick_hy2_session(&hy2_sessions_u, cur_bid, false);
                                     if let Some(hy2_sess) = hy2_sess_opt {
                                         hy2_sess
                                             .last_data_ms
@@ -5157,24 +5461,25 @@ fn start_server_mapping(
                                                 peer_hy2_sids.insert(peer_addr, (sid, now_inst));
                                                 hy2_routes_u.lock().unwrap().insert(
                                                     sid,
-                                                    (peer_addr, udp_sock.clone(), m_cur.id.clone(), dn_lim_ref.clone()),
+                                                    (
+                                                        peer_addr,
+                                                        udp_sock.clone(),
+                                                        cur_mid.clone(),
+                                                        t_cnt_udp.clone(),
+                                                        dn_lim_ref.clone(),
+                                                    ),
                                                 );
                                                 sid
                                             }
                                         };
-                                        let cur_up = up_lim_ref.read().clone();
-                                        cur_up.wait(n).await;
-                                        traffic_clone.add(&m_cur.id, n, 0);
+                                        up_lim_ref.wait(n).await;
+                                        t_cnt_udp.add(n, 0);
                                         hy2_pkt_id = hy2_pkt_id.wrapping_add(1);
-                                        let target_addr = hysteria2::format_hy2_addr(
-                                            &m_cur.target_host,
-                                            m_cur.target_port as u16,
-                                        );
                                         let max_dg = hy2_sess.conn.max_datagram_size().unwrap_or(1200);
                                         for dg in hysteria2::encode_hy2_udp_datagrams(
                                             sid,
                                             hy2_pkt_id,
-                                            &target_addr,
+                                            cur_hy2_addr,
                                             &buf[..n],
                                             max_dg,
                                         ) {
@@ -5187,17 +5492,18 @@ fn start_server_mapping(
                                 if n + 64 > MAX_PAYLOAD {
                                     continue;
                                 }
-                                let pkt = buf[..n].to_vec();
+                                let mut pkt_opt = Some(buf[..n].to_vec());
                                 if let Some(tx) = peer_streams.get(&peer_addr) {
-                                    match tx.try_send(pkt.clone()) {
+                                    match tx.try_send(pkt_opt.take().unwrap()) {
                                         Ok(()) => {
-                                            traffic_clone.add(&m_cur.id, n, 0);
+                                            t_cnt_udp.add(n, 0);
                                             continue;
                                         }
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             continue;
                                         }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                            pkt_opt = Some(returned);
                                             peer_streams.remove(&peer_addr);
                                         }
                                     }
@@ -5208,24 +5514,27 @@ fn start_server_mapping(
                                         continue;
                                     }
                                 }
-                                let Some(sess) = pick_session(&sessions_clone, &m_cur.binding_id) else { continue };
+                                let Some(sess) = pick_session(&sessions_clone, cur_bid) else { continue };
                                 let Some((stream_id, mut in_rx)) = sess.open_stream() else { continue };
                                 let xudp_sid = next_xudp_sid;
                                 next_xudp_sid = next_xudp_sid.wrapping_add(1).max(1);
                                 let global_id = mux_proto::compute_xudp_global_id(peer_addr, &xudp_base_key);
                                 let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(256);
-                                let _ = pkt_tx.try_send(pkt);
-                                traffic_clone.add(&m_cur.id, n, 0);
+                                if let Some(pkt) = pkt_opt {
+                                    let _ = pkt_tx.try_send(pkt);
+                                }
+                                t_cnt_udp.add(n, 0);
                                 peer_streams.insert(peer_addr, pkt_tx);
-                                let m_clone = m_cur;
+                                let target_host = cur_host.clone();
+                                let target_port = cur_port as u16;
                                 let udp_reply = udp_sock.clone();
-                                let traffic_down = traffic_clone.clone();
+                                let traffic_down = t_cnt_udp.clone();
                                 let up_lim = up_lim_ref.clone();
                                 let dn_lim = dn_lim_ref.clone();
                                 tokio::spawn(async move {
-                                    let meta = format!("{}\0udp\0", m_clone.target_host);
+                                    let meta = format!("{}\0udp\0", target_host);
                                     let mut open_payload = Vec::with_capacity(2 + meta.len());
-                                    open_payload.extend_from_slice(&(m_clone.target_port as u16).to_be_bytes());
+                                    open_payload.extend_from_slice(&target_port.to_be_bytes());
                                     open_payload.extend_from_slice(meta.as_bytes());
                                     sess.maybe_probe_on_open();
                                     if sess
@@ -5238,13 +5547,10 @@ fn start_server_mapping(
                                         return;
                                     }
                                     let sender_up = sess.sender.clone();
-                                    let target_host = m_clone.target_host.clone();
-                                    let target_port = m_clone.target_port as u16;
                                     let up_task = tokio::spawn(async move {
                                         let mut sent_new = false;
                                         while let Some(dg) = pkt_rx.recv().await {
-                                            let cur_up = up_lim.read().clone();
-                                            cur_up.wait(dg.len()).await;
+                                            up_lim.wait(dg.len()).await;
                                             let xudp = if !sent_new {
                                                 sent_new = true;
                                                 let Ok(f) = mux_proto::encode_xudp_new(
@@ -5284,9 +5590,8 @@ fn start_server_mapping(
                                                     break;
                                                 }
                                                 if !dec.payload.is_empty() {
-                                                    let cur_dn = dn_lim.read().clone();
-                                                    cur_dn.wait(dec.payload.len()).await;
-                                                    traffic_down.add(&m_clone.id, 0, dec.payload.len());
+                                                    dn_lim.wait(dec.payload.len()).await;
+                                                    traffic_down.add(0, dec.payload.len());
                                                     let _ = udp_reply.send_to(dec.payload, peer_addr).await;
                                                 }
                                             }
@@ -5333,7 +5638,7 @@ fn start_server_mapping(
                 let mux_pool_c = server.mux_pool.clone();
                 let mux_notify_c = server.mux_notify.clone();
                 let app_seq_c = server.app_req_seq.clone();
-                let traffic_clone = traffic.clone();
+                let t_cnt_tcp = traffic_cnt;
                 let notify_map = state_notify.clone();
                 let route_ref = route.clone();
                 let up_lim_ref = up_limiter.clone();
@@ -5356,11 +5661,11 @@ fn start_server_mapping(
                                 let seq_req = app_seq_c.clone();
                                 let notify_req = notify_map.clone();
                                 let mut stop_req = rx.clone();
-                                let traffic_conn = traffic_clone.clone();
+                                let traffic_conn = t_cnt_tcp.clone();
                                 let up_lim = up_lim_ref.clone();
                                 let dn_lim = dn_lim_ref.clone();
                                 tokio::spawn(async move {
-                                    let peek_cap = up_lim.read().read_size(16384);
+                                    let peek_cap = up_lim.read_size(16384);
                                     let init_bytes =
                                         match peek_initial_visitor_bytes(&pub_stream, peek_cap).await {
                                             Ok(Some(v)) => v,
@@ -5398,8 +5703,7 @@ fn start_server_mapping(
                                                 break;
                                             };
                                             if !init_bytes.is_empty() {
-                                                let cur_lim = up_lim.read().clone();
-                                                cur_lim.wait(init_bytes.len()).await;
+                                                up_lim.wait(init_bytes.len()).await;
                                             }
                                             match hy2_sess
                                                 .open_reverse_tcp_stream(
@@ -5411,11 +5715,7 @@ fn start_server_mapping(
                                             {
                                                 Ok(s) => {
                                                     if !init_bytes.is_empty() {
-                                                        traffic_conn.add(
-                                                            &m_clone.id,
-                                                            init_bytes.len(),
-                                                            0,
-                                                        );
+                                                        traffic_conn.add(init_bytes.len(), 0);
                                                     }
                                                     hy2_opened = Some(s);
                                                     break;
@@ -5430,7 +5730,6 @@ fn start_server_mapping(
                                                 up_lim,
                                                 dn_lim,
                                                 traffic_conn,
-                                                &m_clone.id,
                                             )
                                             .await;
                                             return;
@@ -5465,8 +5764,7 @@ fn start_server_mapping(
                                                 STANDBY_SERVER_MAX_AGE_MS,
                                             ) {
                                                 if !init_bytes.is_empty() {
-                                                    let cur_lim = up_lim.read().clone();
-                                                    cur_lim.wait(init_bytes.len()).await;
+                                                    up_lim.wait(init_bytes.len()).await;
                                                 }
                                                 let mut act_meta =
                                                     Vec::with_capacity(4 + m_clone.target_host.len());
@@ -5495,11 +5793,7 @@ fn start_server_mapping(
                                                 .is_ok_and(|r| r.is_ok())
                                                 {
                                                     if !init_bytes.is_empty() {
-                                                        traffic_conn.add(
-                                                            &m_clone.id,
-                                                            init_bytes.len(),
-                                                            0,
-                                                        );
+                                                        traffic_conn.add(init_bytes.len(), 0);
                                                     }
                                                     standby_claimed = Some(sb);
                                                     break;
@@ -5551,13 +5845,8 @@ fn start_server_mapping(
                                             };
                                             drop(_dial_guard);
                                             if !init_bytes.is_empty() {
-                                                let cur_lim = up_lim.read().clone();
-                                                cur_lim.wait(init_bytes.len()).await;
-                                                traffic_conn.add(
-                                                    &m_clone.id,
-                                                    init_bytes.len(),
-                                                    0,
-                                                );
+                                                up_lim.wait(init_bytes.len()).await;
+                                                traffic_conn.add(init_bytes.len(), 0);
                                                 if tokio::time::timeout(
                                                     STREAM_SOCKET_WRITE_TIMEOUT,
                                                     async {
@@ -5590,8 +5879,7 @@ fn start_server_mapping(
                                             return;
                                         };
                                         if !init_bytes.is_empty() {
-                                            let cur_lim = up_lim.read().clone();
-                                            cur_lim.wait(init_bytes.len()).await;
+                                            up_lim.wait(init_bytes.len()).await;
                                         }
                                         let sub_res = opener
                                             .open_tcp_substream_with_guard(
@@ -5643,7 +5931,7 @@ fn start_server_mapping(
                                             }
                                         };
                                         if !init_bytes.is_empty() {
-                                            traffic_conn.add(&m_clone.id, init_bytes.len(), 0);
+                                            traffic_conn.add(init_bytes.len(), 0);
                                         }
                                         sub
                                     };
@@ -5654,7 +5942,6 @@ fn start_server_mapping(
                                         up_lim,
                                         dn_lim,
                                         traffic_conn,
-                                        &m_clone.id,
                                     )
                                     .await;
                                 });
@@ -5854,7 +6141,7 @@ fn reconcile_server(
             .hy2_udp_routes
             .lock()
             .unwrap()
-            .retain(|_, (_, _, route_mid, _)| route_mid != mid);
+            .retain(|_, (_, _, route_mid, _, _)| route_mid != mid);
     }
 
     // Update kept mappings in-place (zero listener drop; live rate-limit & target updates)
@@ -5863,8 +6150,8 @@ fn reconcile_server(
             *mh.route.write() = (*m).clone();
             if mh.raw_limit != m.bandwidth_limit {
                 let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
-                *mh.up_limiter.write() = BandwidthLimiter::new(rate_bps);
-                *mh.dn_limiter.write() = BandwidthLimiter::new(rate_bps);
+                mh.up_limiter.set_rate(rate_bps);
+                mh.dn_limiter.set_rate(rate_bps);
                 mh.raw_limit = m.bandwidth_limit.clone();
             }
         }
@@ -5925,11 +6212,12 @@ fn spawn_client_worker(
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     shared: Arc<ClientSharedTable>,
     active_workers: Arc<AtomicUsize>,
+    hard_rx: watch::Receiver<bool>,
     linked: Arc<Mutex<HashSet<String>>>,
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
 ) -> ClientWorkerHandle {
-    let (stop_tx, mut rx) = watch::channel(false);
+    let (drain_tx, mut rx) = watch::channel(false);
     let b_clone = spec.binding.clone();
     let eps_clone = spec.eps.clone();
     let cfg_clone = spec.client_cfg.clone();
@@ -6062,7 +6350,8 @@ fn spawn_client_worker(
                         let b_mux = b_clone.clone();
                         let sh_mux = shared.clone();
                         let dl_mux = dialer.clone();
-                        let rx_mux = rx.clone();
+                        let mut drain_mux = rx.clone();
+                        let hard_mux = hard_rx.clone();
                         aux_aborts.push(
                             tokio::spawn(async move {
                                 for (i, mux_p) in worker_mux_protos.into_iter().enumerate() {
@@ -6072,13 +6361,16 @@ fn spawn_client_worker(
                                         + (u16::from_le_bytes(jb) as u64 % 55)
                                         + (worker_idx as u64 * 12)
                                         + (i as u64 * 25);
-                                    tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                                    tokio::select! {
+                                        _ = drain_mux.changed() => return,
+                                        _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+                                    }
                                     handle_client_dial_mux(
                                         mux_p.as_bytes().to_vec(),
                                         &b_mux,
                                         &sh_mux,
                                         dl_mux.clone(),
-                                        rx_mux.clone(),
+                                        hard_mux.clone(),
                                     );
                                 }
                             })
@@ -6140,14 +6432,10 @@ fn spawn_client_worker(
                     );
                     let sender_ping = sender.clone();
                     let ping_task = tokio::spawn(async move {
-                        let mut ping_interval = tokio::time::interval(PING_INTERVAL);
-                        ping_interval
-                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        ping_interval.tick().await;
                         loop {
-                            ping_interval.tick().await;
+                            tokio::time::sleep(sample_ping_interval()).await;
                             if sender_ping
-                                .send_ctrl(FRAME_PING, 0, Vec::new())
+                                .send_ctrl(FRAME_PING, 0, random_ping_padding())
                                 .await
                                 .is_err()
                             {
@@ -6164,7 +6452,7 @@ fn spawn_client_worker(
                                 last_rx_ms.store(mono_now_ms(), Ordering::Relaxed);
                                 match kind {
                                     FRAME_PING => {
-                                        sender.send_ctrl_bg(FRAME_PONG, 0, Vec::new());
+                                        sender.send_ctrl_bg(FRAME_PONG, 0, random_ping_padding());
                                     }
                                     FRAME_PONG => {}
                                     FRAME_DIAL_APP => {
@@ -6188,7 +6476,7 @@ fn spawn_client_worker(
                                             &b_clone,
                                             &shared,
                                             sub_dialer.clone(),
-                                            rx.clone(),
+                                            hard_rx.clone(),
                                         );
                                     }
                                     FRAME_OPEN => {
@@ -6283,7 +6571,7 @@ fn spawn_client_worker(
     });
 
     ClientWorkerHandle {
-        stop_tx,
+        drain_tx,
         abort: jh.abort_handle(),
     }
 }
@@ -6312,9 +6600,12 @@ fn reconcile_client(
         let Ok(bound_gw) = binding_gateway(gw, b) else {
             continue;
         };
-        let eps = enabled_endpoints(&bound_gw);
+        let mut eps = enabled_endpoints(&bound_gw);
         if eps.is_empty() {
             continue;
+        }
+        for ep in &mut eps {
+            ep.name.clear();
         }
         let Ok(client_cfg) = gateway_client_config(local, &bound_gw) else {
             continue;
@@ -6370,6 +6661,7 @@ fn reconcile_client(
                         grp.vless_enc_cli.clone(),
                         inst.client.shared.clone(),
                         grp.active_workers.clone(),
+                        grp.hard_stop_tx.subscribe(),
                         inst.linked.clone(),
                         state_notify.clone(),
                         logger.clone(),
@@ -6380,12 +6672,13 @@ fn reconcile_client(
                 // Gracefully signal surplus workers to exit so active_workers decrements cleanly
                 // while keeping workers 0..pool_count continuously connected!
                 for w in grp.workers.drain(pool_count..) {
-                    let _ = w.stop_tx.send(true);
+                    let _ = w.drain_tx.send(true);
                 }
             }
         } else {
             let vless_enc_cli = vless_enc::ClientInstance::from_raw(&spec.client_cfg.encryption)?;
             let active_workers = Arc::new(AtomicUsize::new(0));
+            let (hard_stop_tx, hard_rx) = watch::channel(false);
             let mut workers = Vec::with_capacity(pool_count);
             for worker_idx in 0..pool_count {
                 workers.push(spawn_client_worker(
@@ -6395,6 +6688,7 @@ fn reconcile_client(
                     vless_enc_cli.clone(),
                     inst.client.shared.clone(),
                     active_workers.clone(),
+                    hard_rx.clone(),
                     inst.linked.clone(),
                     state_notify.clone(),
                     logger.clone(),
@@ -6406,6 +6700,7 @@ fn reconcile_client(
                     spec,
                     vless_enc_cli,
                     active_workers,
+                    hard_stop_tx,
                     workers,
                 },
             );
@@ -6662,102 +6957,228 @@ async fn acquire_mux_opener(
     None
 }
 
+async fn write_all_pinned_timeout<W: AsyncWrite + Unpin + ?Sized>(
+    wr: &mut W,
+    mut data: &[u8],
+    mut sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> std::io::Result<()> {
+    let mut armed = false;
+    while !data.is_empty() {
+        let n = std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *wr).poll_write(cx, data) {
+            std::task::Poll::Ready(Ok(0)) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "relay write zero",
+            ))),
+            std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => {
+                if !armed {
+                    armed = true;
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + STREAM_SOCKET_WRITE_TIMEOUT);
+                }
+                match sleep.as_mut().poll(cx) {
+                    std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "relay write timeout",
+                    ))),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }
+        })
+        .await?;
+        data = &data[n..];
+        armed = false;
+    }
+    Ok(())
+}
+
+async fn flush_pinned_timeout<W: AsyncWrite + Unpin + ?Sized>(
+    wr: &mut W,
+    mut sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> std::io::Result<()> {
+    let mut armed = false;
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *wr).poll_flush(cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+        std::task::Poll::Pending => {
+            if !armed {
+                armed = true;
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + STREAM_SOCKET_WRITE_TIMEOUT);
+            }
+            match sleep.as_mut().poll(cx) {
+                std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay flush timeout",
+                ))),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_one_way_coalesced<R, W>(
+    mut rd: R,
+    mut wr: W,
+    lim: Option<Arc<BandwidthLimiter>>,
+    traffic_cnt: Option<(Arc<MappingTraffic>, bool)>,
+    last_active_ms: Arc<AtomicU64>,
+    my_closed: Arc<AtomicBool>,
+    peer_closed: Arc<AtomicBool>,
+    peer_closes_shorten_my_idle: bool,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 65536];
+    let idle_sleep = tokio::time::sleep(Duration::from_secs(15));
+    let write_sleep = tokio::time::sleep(STREAM_SOCKET_WRITE_TIMEOUT);
+    tokio::pin!(idle_sleep);
+    tokio::pin!(write_sleep);
+    let mut pending_flush = false;
+    let mut unflushed_bytes = 0usize;
+
+    loop {
+        let read_cap = match lim {
+            Some(ref l) => l.read_size(buf.len()),
+            None => buf.len(),
+        };
+        let mut armed_idle = false;
+        let read_res = std::future::poll_fn(|cx| {
+            let mut rbuf = tokio::io::ReadBuf::new(&mut buf[..read_cap]);
+            match std::pin::Pin::new(&mut rd).poll_read(cx, &mut rbuf) {
+                std::task::Poll::Ready(Ok(())) => {
+                    std::task::Poll::Ready(Some(Ok(rbuf.filled().len())))
+                }
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+                std::task::Poll::Pending => {
+                    if pending_flush {
+                        return std::task::Poll::Ready(None);
+                    }
+                    if !armed_idle {
+                        armed_idle = true;
+                        idle_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(15));
+                    }
+                    match idle_sleep.as_mut().poll(cx) {
+                        std::task::Poll::Ready(()) => std::task::Poll::Ready(None),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                }
+            }
+        })
+        .await;
+
+        match read_res {
+            Some(Ok(0)) => {
+                if pending_flush {
+                    let _ = flush_pinned_timeout(&mut wr, write_sleep.as_mut()).await;
+                }
+                my_closed.store(true, Ordering::Relaxed);
+                let _ = tokio::time::timeout(Duration::from_secs(5), wr.shutdown()).await;
+                break;
+            }
+            Some(Ok(n)) => {
+                last_active_ms.store(mono_now_ms(), Ordering::Relaxed);
+                if let Some(ref l) = lim {
+                    l.wait(n).await;
+                }
+                if let Some((ref tc, is_up)) = traffic_cnt {
+                    if is_up {
+                        tc.add(n, 0);
+                    } else {
+                        tc.add(0, n);
+                    }
+                }
+                if write_all_pinned_timeout(&mut wr, &buf[..n], write_sleep.as_mut())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                pending_flush = true;
+                unflushed_bytes = unflushed_bytes.saturating_add(n);
+                if unflushed_bytes >= 65536 {
+                    if flush_pinned_timeout(&mut wr, write_sleep.as_mut())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pending_flush = false;
+                    unflushed_bytes = 0;
+                }
+            }
+            Some(Err(_)) => break,
+            None => {
+                if pending_flush {
+                    pending_flush = false;
+                    unflushed_bytes = 0;
+                    if flush_pinned_timeout(&mut wr, write_sleep.as_mut())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let idle_limit =
+                    if peer_closes_shorten_my_idle && peer_closed.load(Ordering::Relaxed) {
+                        STREAM_HALF_CLOSE_IDLE_MS
+                    } else {
+                        STREAM_OPEN_IDLE_MS
+                    };
+                if mono_now_ms().saturating_sub(last_active_ms.load(Ordering::Relaxed))
+                    >= idle_limit
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn relay_raw_streams_gateway(
     pub_stream: TcpStream,
     remote_stream: BoxStream,
     up_lim: LiveLimiter,
     dn_lim: LiveLimiter,
-    traffic: Arc<Traffic>,
-    mapping_id: &str,
+    traffic_cnt: Arc<MappingTraffic>,
 ) {
-    let (mut pr, mut pw) = pub_stream.into_split();
-    let (mut rr, mut rw) = tokio::io::split(remote_stream);
+    let (pr, pw) = pub_stream.into_split();
+    let (mut rr, mut rw) = split_box_stream(remote_stream);
     let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
-    let half_closed = Arc::new(AtomicBool::new(false));
+    let up_closed = Arc::new(AtomicBool::new(false));
+    let dn_closed = Arc::new(AtomicBool::new(false));
 
-    let up_active = last_active_ms.clone();
-    let up_half = half_closed.clone();
-    let t_up = traffic.clone();
-    let mid_up = mapping_id.to_string();
-    let up_fut = async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let cur_lim = up_lim.read().clone();
-            let read_cap = cur_lim.read_size(buf.len());
-            match tokio::time::timeout(Duration::from_secs(15), pr.read(&mut buf[..read_cap])).await {
-                Ok(Ok(0)) => {
-                    up_half.store(true, Ordering::Relaxed);
-                    let _ = rw.shutdown().await;
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    up_active.store(mono_now_ms(), Ordering::Relaxed);
-                    cur_lim.wait(n).await;
-                    t_up.add(&mid_up, n, 0);
-                    if tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, async {
-                        rw.write_all(&buf[..n]).await?;
-                        rw.flush().await
-                    })
-                    .await
-                    .map_or(true, |r| r.is_err())
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    let idle = if up_half.load(Ordering::Relaxed) {
-                        STREAM_HALF_CLOSE_IDLE_MS
-                    } else {
-                        STREAM_OPEN_IDLE_MS
-                    };
-                    if mono_now_ms().saturating_sub(up_active.load(Ordering::Relaxed)) >= idle {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    let dn_active = last_active_ms;
-    let dn_half = half_closed;
-    let mid_dn = mapping_id.to_string();
-    let dn_fut = async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let cur_lim = dn_lim.read().clone();
-            let read_cap = cur_lim.read_size(buf.len());
-            match tokio::time::timeout(Duration::from_secs(15), rr.read(&mut buf[..read_cap])).await {
-                Ok(Ok(0)) => {
-                    dn_half.store(true, Ordering::Relaxed);
-                    let _ = pw.shutdown().await;
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    dn_active.store(mono_now_ms(), Ordering::Relaxed);
-                    cur_lim.wait(n).await;
-                    traffic.add(&mid_dn, 0, n);
-                    if tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, pw.write_all(&buf[..n]))
-                        .await
-                        .map_or(true, |r| r.is_err())
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    let idle = if dn_half.load(Ordering::Relaxed) {
-                        STREAM_HALF_CLOSE_IDLE_MS
-                    } else {
-                        STREAM_OPEN_IDLE_MS
-                    };
-                    if mono_now_ms().saturating_sub(dn_active.load(Ordering::Relaxed)) >= idle {
-                        break;
-                    }
-                }
-            }
-        }
-    };
+    // Only remote server closing stdout (`dn_closed == true`) shortens client->server idle timeout.
+    // Client closing stdin (`ssh host cmd < /dev/null`, `up_closed == true`) NEVER shortens the
+    // 24h idle timeout of server->client stdout!
+    let up_fut = copy_one_way_coalesced(
+        pr,
+        &mut *rw,
+        Some(up_lim),
+        Some((traffic_cnt.clone(), true)),
+        last_active_ms.clone(),
+        up_closed.clone(),
+        dn_closed.clone(),
+        true,
+    );
+    let dn_fut = copy_one_way_coalesced(
+        &mut *rr,
+        pw,
+        Some(dn_lim),
+        Some((traffic_cnt, false)),
+        last_active_ms,
+        dn_closed,
+        up_closed,
+        false,
+    );
 
     let _ = tokio::join!(up_fut, dn_fut);
 }
@@ -6768,86 +7189,35 @@ async fn relay_raw_streams_client(
     shared: Arc<ClientSharedTable>,
     mapping_id: String,
 ) {
-    let (mut tr, mut tw) = target_stream.into_split();
-    let (mut rr, mut rw) = tokio::io::split(tunnel_stream);
+    let (tr, tw) = target_stream.into_split();
+    let (mut rr, mut rw) = split_box_stream(tunnel_stream);
+    let lim = shared.limiter_for_id(&mapping_id);
     let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
-    let half_closed = Arc::new(AtomicBool::new(false));
+    let target_to_tunnel_closed = Arc::new(AtomicBool::new(false));
+    let tunnel_to_target_closed = Arc::new(AtomicBool::new(false));
 
-    let rt_active = last_active_ms.clone();
-    let rt_half = half_closed.clone();
-    let target_to_tunnel = async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let cur_lim = shared.limiter_for_id(&mapping_id);
-            let read_cap = cur_lim.read_size(buf.len());
-            match tokio::time::timeout(Duration::from_secs(15), tr.read(&mut buf[..read_cap])).await {
-                Ok(Ok(0)) => {
-                    rt_half.store(true, Ordering::Relaxed);
-                    let _ = rw.shutdown().await;
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    rt_active.store(mono_now_ms(), Ordering::Relaxed);
-                    cur_lim.wait(n).await;
-                    if tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, async {
-                        rw.write_all(&buf[..n]).await?;
-                        rw.flush().await
-                    })
-                    .await
-                    .map_or(true, |r| r.is_err())
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    let idle = if rt_half.load(Ordering::Relaxed) {
-                        STREAM_HALF_CLOSE_IDLE_MS
-                    } else {
-                        STREAM_OPEN_IDLE_MS
-                    };
-                    if mono_now_ms().saturating_sub(rt_active.load(Ordering::Relaxed)) >= idle {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    let tt_active = last_active_ms;
-    let tt_half = half_closed;
-    let tunnel_to_target = async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match tokio::time::timeout(Duration::from_secs(15), rr.read(&mut buf)).await {
-                Ok(Ok(0)) => {
-                    tt_half.store(true, Ordering::Relaxed);
-                    let _ = tw.shutdown().await;
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    tt_active.store(mono_now_ms(), Ordering::Relaxed);
-                    if tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, tw.write_all(&buf[..n]))
-                        .await
-                        .map_or(true, |r| r.is_err())
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    let idle = if tt_half.load(Ordering::Relaxed) {
-                        STREAM_HALF_CLOSE_IDLE_MS
-                    } else {
-                        STREAM_OPEN_IDLE_MS
-                    };
-                    if mono_now_ms().saturating_sub(tt_active.load(Ordering::Relaxed)) >= idle {
-                        break;
-                    }
-                }
-            }
-        }
-    };
+    // Client stdin EOF (`tunnel_to_target_closed == true`) must NOT shorten target->tunnel stdout's
+    // 24h idle timeout; target stdout EOF (`target_to_tunnel_closed == true`) shortens stdin drain to 10m.
+    let target_to_tunnel = copy_one_way_coalesced(
+        tr,
+        &mut *rw,
+        Some(lim),
+        None,
+        last_active_ms.clone(),
+        target_to_tunnel_closed.clone(),
+        tunnel_to_target_closed.clone(),
+        false,
+    );
+    let tunnel_to_target = copy_one_way_coalesced(
+        &mut *rr,
+        tw,
+        None,
+        None,
+        last_active_ms,
+        tunnel_to_target_closed,
+        target_to_tunnel_closed,
+        true,
+    );
 
     let _ = tokio::join!(target_to_tunnel, tunnel_to_target);
 }
@@ -7079,11 +7449,13 @@ fn spawn_hy2_client_udp_responder(
                     let Some((sid, addr_str, payload)) = defrag.push(&dg) else {
                         continue;
                     };
+                    let mut payload_opt = Some(payload);
                     if let Some(tx) = sessions.get(&sid) {
-                        match tx.try_send(payload.clone()) {
+                        match tx.try_send(payload_opt.take().unwrap()) {
                             Ok(()) => continue,
                             Err(mpsc::error::TrySendError::Full(_)) => continue,
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                payload_opt = Some(returned);
                                 sessions.remove(&sid);
                             }
                         }
@@ -7091,7 +7463,7 @@ fn spawn_hy2_client_udp_responder(
                     let Ok((host, port)) = hysteria2::parse_hy2_addr(&addr_str) else {
                         continue;
                     };
-                    let Some((m, _)) = shared.find_hy2_udp(&binding.id, &host, port as i64) else {
+                    let Some((_m, dn_lim)) = shared.find_hy2_udp(&binding.id, &host, port as i64) else {
                         continue;
                     };
                     if sessions.len() >= 256 {
@@ -7100,27 +7472,19 @@ fn spawn_hy2_client_udp_responder(
                             continue;
                         }
                     }
-                    let mid = m.id.clone();
-                    let shared_lim = shared.clone();
                     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-                    let _ = tx.try_send(payload);
+                    if let Some(pkt) = payload_opt {
+                        let _ = tx.try_send(pkt);
+                    }
                     sessions.insert(sid, tx);
                     let sess_c = hy2_sess.clone();
                     tokio::spawn(async move {
                         let Ok(target_sa) = resolve_socket_addr(&host, port as i64).await else {
                             return;
                         };
-                        let bind_sa: SocketAddr = if target_sa.is_ipv6() {
-                            "[::]:0".parse().unwrap()
-                        } else {
-                            "0.0.0.0:0".parse().unwrap()
-                        };
-                        let Ok(udp_sock) = tokio::net::UdpSocket::bind(bind_sa).await else {
+                        let Ok(udp_sock) = bind_client_udp_ephemeral(target_sa) else {
                             return;
                         };
-                        if udp_sock.connect(target_sa).await.is_err() {
-                            return;
-                        }
                         let udp_arc = Arc::new(udp_sock);
                         let udp_recv = udp_arc.clone();
                         let sess_reply = sess_c.clone();
@@ -7131,7 +7495,7 @@ fn spawn_hy2_client_udp_responder(
                             while let Ok(Ok(n)) =
                                 tokio::time::timeout(Duration::from_secs(30), udp_recv.recv(&mut buf)).await
                             {
-                                shared_lim.limiter_for_id(&mid).wait(n).await;
+                                dn_lim.wait(n).await;
                                 pkt_id = pkt_id.wrapping_add(1);
                                 let max_dg = sess_reply.max_datagram_size();
                                 for out_dg in hysteria2::encode_hy2_udp_datagrams(
@@ -7267,14 +7631,75 @@ async fn dial_client_session_addr(
 /// 0-RTT VLESS client stream wrapper: allows the client to transmit application/subchannel
 /// preface bytes immediately in the same flight as the VLESS request header without waiting
 /// 1 full RTT for the server's 2-byte `[0, 0]` response header.
-struct DeferredVlessRespStream {
+pub(crate) struct DeferredVlessRespStream {
     inner: BoxStream,
+    rem: u8,
+}
+
+pub(crate) struct DeferredVlessRespReadHalf {
+    inner: BoxRead,
     rem: u8,
 }
 
 impl DeferredVlessRespStream {
     fn new(inner: BoxStream) -> Self {
         Self { inner, rem: 2 }
+    }
+
+    pub(crate) fn into_split(self) -> (DeferredVlessRespReadHalf, BoxWrite) {
+        let (r, w) = split_box_stream(self.inner);
+        (
+            DeferredVlessRespReadHalf {
+                inner: r,
+                rem: self.rem,
+            },
+            w,
+        )
+    }
+}
+
+fn poll_deferred_vless_read<R: AsyncRead + Unpin + ?Sized>(
+    inner: &mut R,
+    rem: &mut u8,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+) -> std::task::Poll<std::io::Result<()>> {
+    while *rem > 0 {
+        let mut hdr = [0u8; 2];
+        let need = *rem as usize;
+        let mut rbuf = tokio::io::ReadBuf::new(&mut hdr[..need]);
+        match std::pin::Pin::new(&mut *inner).poll_read(cx, &mut rbuf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let filled = rbuf.filled();
+                if filled.is_empty() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "vless closed before response header",
+                    )));
+                }
+                if filled.iter().any(|&b| b != 0) {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid vless response header",
+                    )));
+                }
+                *rem -= filled.len() as u8;
+            }
+            std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
+    }
+    std::pin::Pin::new(inner).poll_read(cx, buf)
+}
+
+impl AsyncRead for DeferredVlessRespReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        poll_deferred_vless_read(&mut this.inner, &mut this.rem, cx, buf)
     }
 }
 
@@ -7285,32 +7710,7 @@ impl AsyncRead for DeferredVlessRespStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        while this.rem > 0 {
-            let mut hdr = [0u8; 2];
-            let need = this.rem as usize;
-            let mut rbuf = tokio::io::ReadBuf::new(&mut hdr[..need]);
-            match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
-                std::task::Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        return std::task::Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "vless closed before response header",
-                        )));
-                    }
-                    if filled.iter().any(|&b| b != 0) {
-                        return std::task::Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid vless response header",
-                        )));
-                    }
-                    this.rem -= filled.len() as u8;
-                }
-                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-            }
-        }
-        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+        poll_deferred_vless_read(&mut this.inner, &mut this.rem, cx, buf)
     }
 }
 
@@ -7668,12 +8068,12 @@ fn handle_client_frame_open(
     let req_mux = parts.next().unwrap_or("");
     let has_meta = raw_meta.contains('\0');
 
-    let Some((matched_m, _)) = shared.find_frame_open(&binding.id, &host, port, has_meta, req_net, req_mux) else {
+    let Some((_matched_m, map_lim)) =
+        shared.find_frame_open(&binding.id, &host, port, has_meta, req_net, req_mux)
+    else {
         sender.send_ctrl_bg(FRAME_RESET, id, Vec::new());
         return;
     };
-    let mid_lim = matched_m.id.clone();
-    let shared_lim = shared.clone();
 
     let (stx, mut srx) = mpsc::channel::<(u8, Vec<u8>)>(STREAM_CHAN_CAP);
     streams_map.lock().unwrap().insert(id, stx);
@@ -7687,17 +8087,7 @@ fn handle_client_frame_open(
                 sender_back.send_ctrl_bg(FRAME_RESET, id, Vec::new());
                 return;
             };
-            let bind_sa: SocketAddr = if target_sa.is_ipv6() {
-                "[::]:0".parse().unwrap()
-            } else {
-                "0.0.0.0:0".parse().unwrap()
-            };
-            let Ok(udp_sock) = tokio::net::UdpSocket::bind(bind_sa).await else {
-                streams_done.lock().unwrap().remove(&id);
-                sender_back.send_ctrl_bg(FRAME_RESET, id, Vec::new());
-                return;
-            };
-            if udp_sock.connect(target_sa).await.is_err() {
+            let Ok(udp_sock) = bind_client_udp_ephemeral(target_sa) else {
                 streams_done.lock().unwrap().remove(&id);
                 sender_back.send_ctrl_bg(FRAME_RESET, id, Vec::new());
                 return;
@@ -7705,8 +8095,7 @@ fn handle_client_frame_open(
             let udp_arc = Arc::new(udp_sock);
             let udp_recv = udp_arc.clone();
             let sender_read = sender_back.clone();
-            let shared_read = shared_lim.clone();
-            let mid_read = mid_lim.clone();
+            let lim_read = map_lim;
             let xudp_sid_shared = Arc::new(std::sync::atomic::AtomicU16::new(0));
             let xudp_sid_reply = xudp_sid_shared.clone();
             let read_target = tokio::spawn(async move {
@@ -7714,7 +8103,7 @@ fn handle_client_frame_open(
                 while let Ok(Ok(n)) =
                     tokio::time::timeout(Duration::from_secs(30), udp_recv.recv(&mut buf)).await
                 {
-                    shared_read.limiter_for_id(&mid_read).wait(n).await;
+                    lim_read.wait(n).await;
                     let sid = xudp_sid_reply.load(Ordering::Relaxed);
                     let xudp = mux_proto::encode_xudp_keep(sid, &buf[..n]);
                     if xudp.len() > MAX_PAYLOAD {
@@ -7774,26 +8163,24 @@ fn handle_client_frame_open(
             configure_tcp_stream(&target_stream);
             let (mut tr, mut tw) = target_stream.into_split();
             let sender_read = sender_back.clone();
-            let shared_read = shared_lim.clone();
-            let mid_read = mid_lim.clone();
+            let lim_read = map_lim;
             let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
-            let any_half_closed = Arc::new(AtomicBool::new(false));
+            let target_eof = Arc::new(AtomicBool::new(false));
             let rt_active = last_active_ms.clone();
-            let rt_half = any_half_closed.clone();
+            let rt_target_eof = target_eof.clone();
             let mut read_target = tokio::spawn(async move {
                 let mut buf = vec![0u8; OPTIMAL_DATA_CHUNK];
                 loop {
-                    let cur_lim = shared_read.limiter_for_id(&mid_read);
-                    let read_cap = cur_lim.read_size(buf.len());
+                    let read_cap = lim_read.read_size(buf.len());
                     match tokio::time::timeout(Duration::from_secs(15), tr.read(&mut buf[..read_cap])).await {
                         Ok(Ok(0)) => {
-                            rt_half.store(true, Ordering::Relaxed);
+                            rt_target_eof.store(true, Ordering::Relaxed);
                             let _ = sender_read.send_data(FRAME_HALF, id, Vec::new()).await;
                             break;
                         }
                         Ok(Ok(n)) => {
                             rt_active.store(mono_now_ms(), Ordering::Relaxed);
-                            cur_lim.wait(n).await;
+                            lim_read.wait(n).await;
                             if sender_read
                                 .send_data(FRAME_DATA, id, buf[..n].to_vec())
                                 .await
@@ -7807,13 +8194,8 @@ fn handle_client_frame_open(
                             break;
                         }
                         Err(_) => {
-                            let idle_limit = if rt_half.load(Ordering::Relaxed) {
-                                STREAM_HALF_CLOSE_IDLE_MS
-                            } else {
-                                STREAM_OPEN_IDLE_MS
-                            };
                             if mono_now_ms().saturating_sub(rt_active.load(Ordering::Relaxed))
-                                >= idle_limit
+                                >= STREAM_OPEN_IDLE_MS
                             {
                                 sender_read.send_ctrl_bg(FRAME_RESET, id, Vec::new());
                                 break;
@@ -7841,7 +8223,6 @@ fn handle_client_frame_open(
                         }
                         FRAME_HALF => {
                             half_closed = true;
-                            any_half_closed.store(true, Ordering::Relaxed);
                             let _ = tw.shutdown().await;
                             break;
                         }
@@ -7853,7 +8234,7 @@ fn handle_client_frame_open(
                     },
                     Ok(None) => break,
                     Err(_) => {
-                        let idle_limit = if any_half_closed.load(Ordering::Relaxed) {
+                        let idle_limit = if target_eof.load(Ordering::Relaxed) {
                             STREAM_HALF_CLOSE_IDLE_MS
                         } else {
                             STREAM_OPEN_IDLE_MS
@@ -11949,5 +12330,340 @@ mod tests {
         let _ = srv_rt.close();
         tcp_proxy_task.abort();
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_vless_masquerade_xhttp_anti_oracle_and_vless_enc_random_defaults() {
+        // 1. VLESS Encryption generator must default to zero-header-fingerprint `random` mode
+        let (x_dec, x_enc, pq_dec, pq_enc) = generate_vless_enc().unwrap();
+        assert!(x_dec.contains(".random.") && !x_dec.contains(".native."));
+        assert!(x_enc.contains(".random.") && !x_enc.contains(".native."));
+        assert!(pq_dec.contains(".random.") && !pq_dec.contains(".native."));
+        assert!(pq_enc.contains(".random.") && !pq_enc.contains(".native."));
+
+        // 2. XHTTP default headers & UA must contain zero `Veilink` or `Electron` brand strings
+        assert!(!xhttp::DEFAULT_USER_AGENT.contains("Electron"));
+        assert!(!xhttp::DEFAULT_USER_AGENT.to_ascii_lowercase().contains("veilink"));
+        let mut xcfg = XHTTP::default();
+        xcfg.session_id_placement = "header".to_string();
+        xcfg.seq_placement = "header".to_string();
+        xcfg.uplink_data_placement = "header".to_string();
+        assert_eq!(xhttp_session_key(&xcfg), "X-Session-Id");
+        assert_eq!(xhttp_sequence_key(&xcfg), "X-Request-Seq");
+        assert_eq!(xhttp_data_key(&xcfg), "X-Payload-Data");
+
+        // 3. XHTTP server must NOT leak path existence via OPTIONS / or 400 vs 404
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert("probe.matrix.example.com");
+        let x_local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "tls".to_string(),
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            ca_pem: ca_pem.clone(),
+            xhttp: XHTTP {
+                path: "/secret-xhttp/".to_string(),
+                mode: "packet-up".to_string(),
+                tls: true,
+                http_version: "1.1".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let x_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let x_addr = x_ln.local_addr().unwrap();
+        let x_acc = tokio_rustls::TlsAcceptor::from(build_tls_server_config(&x_local).unwrap());
+        let x_state = xhttp::XhttpServerState::new();
+        let x_srv_local = x_local.clone();
+        let x_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = x_ln.accept().await {
+                let acc = x_acc.clone();
+                let lc = x_srv_local.clone();
+                let st = x_state.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        xhttp::handle_xhttp_server_conn(Box::new(tls), lc, st, |_| {}).await;
+                    }
+                });
+            }
+        });
+
+        let cli_tls = tokio_rustls::TlsConnector::from(
+            build_tls_client_config_with_sni(&x_local, true).unwrap(),
+        );
+        // 3a. OPTIONS on `/` (wrong path) must return 404, NOT 200 CORS oracle
+        {
+            let tcp = TcpStream::connect(x_addr).await.unwrap();
+            let sni = ServerName::try_from("probe.matrix.example.com".to_string()).unwrap();
+            let mut tls = cli_tls.connect(sni, tcp).await.unwrap();
+            tls.write_all(
+                b"OPTIONS / HTTP/1.1\r\nHost: probe.matrix.example.com\r\nOrigin: https://example.com\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 256];
+            let n = tls.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                head.starts_with("HTTP/1.1 404"),
+                "OPTIONS / must return 404 instead of leaking XHTTP server, got: {}",
+                head
+            );
+        }
+        // 3b. Unpadded GET on `/secret-xhttp/` must return uniform 404, NOT 400 path oracle
+        {
+            let tcp = TcpStream::connect(x_addr).await.unwrap();
+            let sni = ServerName::try_from("probe.matrix.example.com".to_string()).unwrap();
+            let mut tls = cli_tls.connect(sni, tcp).await.unwrap();
+            tls.write_all(b"GET /secret-xhttp/ HTTP/1.1\r\nHost: probe.matrix.example.com\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 256];
+            let n = tls.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                head.starts_with("HTTP/1.1 404"),
+                "unpadded request to base path must return uniform 404, got: {}",
+                head
+            );
+        }
+        x_task.abort();
+
+        // 4. Plain VLESS + TLS active HTTP/1.1 probe must receive realistic Nginx 404 HTML instead of silent FIN
+        let v_port = reserve_free_tcp_port();
+        let v_local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "tls".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: v_port,
+            cert_pem,
+            key_pem,
+            ca_pem,
+            ..Default::default()
+        };
+        let srv_node = Node {
+            id: "srv-probe".to_string(),
+            name: "srv-probe".to_string(),
+            role: "server".to_string(),
+            address: "probe.matrix.example.com".to_string(),
+            port: v_port,
+            tunnel: v_local.clone(),
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-probe".to_string(),
+            server_id: "srv-probe".to_string(),
+            client_id: "cli-probe".to_string(),
+            uuid: "550e8400-e29b-41d4-a716-4466554400fe".to_string(),
+            domain: "probe.matrix.example.com".to_string(),
+            ..Default::default()
+        };
+        let srv_rt = Runtime::new(v_local);
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv_node.clone(),
+                nodes: vec![srv_node],
+                bindings: vec![bind],
+                mappings: Vec::new(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let tcp = TcpStream::connect(format!("127.0.0.1:{v_port}"))
+            .await
+            .unwrap();
+        let sni = ServerName::try_from("probe.matrix.example.com".to_string()).unwrap();
+        let mut tls = cli_tls.connect(sni, tcp).await.unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: probe.matrix.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 404 Not Found\r\nServer: nginx\r\n"),
+            "plain VLESS+TLS HTTP probe must receive Nginx 404 masquerade, got: {}",
+            resp_str
+        );
+        let _ = srv_rt.close();
+    }
+
+    #[tokio::test]
+    async fn reconcile_endpoint_rename_and_pool_shrink_preserve_active_ssh_mux_stream() {
+        let ssh_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = ssh_ln.local_addr().unwrap().port() as i64;
+        let ssh_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ssh_ln.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+                    let (mut r, mut w) = s.into_split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+
+        let srv_port = reserve_free_tcp_port();
+        let map_port = reserve_free_tcp_port();
+        let (x_priv, x_pub) = generate_x25519().unwrap();
+        let srv_local = LocalTLS {
+            protocol: "vless".to_string(),
+            transport_security: "tls".to_string(),
+            flow: FLOW_VISION.to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            reality: Reality {
+                dest: "127.0.0.1:9".to_string(),
+                private_key: x_priv,
+                public_key: x_pub,
+                short_id: "aabbccdd".to_string(),
+                server_names: "www.cloudflare.com".to_string(),
+                fingerprint: "chrome".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let make_srv_node = |ep_name: &str| Node {
+            id: "srv-ssh".to_string(),
+            name: "srv-ssh".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: srv_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-main".to_string(),
+                name: ep_name.to_string(),
+                host: "127.0.0.1".to_string(),
+                port: srv_port,
+                enabled: true,
+            }],
+            tunnel: srv_local.clone(),
+            ..Default::default()
+        };
+        let cli_node = Node {
+            id: "cli-ssh".to_string(),
+            name: "cli-ssh".to_string(),
+            role: "client".to_string(),
+            ..Default::default()
+        };
+        let bind = Binding {
+            id: "bind-ssh".to_string(),
+            server_id: "srv-ssh".to_string(),
+            client_id: "cli-ssh".to_string(),
+            uuid: "550e8400-e29b-41d4-a716-446655440077".to_string(),
+            domain: "ssh.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-main".to_string(),
+            ..Default::default()
+        };
+        let make_mapping = |pool: i64| Mapping {
+            id: "map-ssh".to_string(),
+            name: "ssh".to_string(),
+            server_id: "srv-ssh".to_string(),
+            client_id: "cli-ssh".to_string(),
+            binding_id: "bind-ssh".to_string(),
+            connect_endpoint_id: "ep-main".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: map_port,
+            target_host: "127.0.0.1".to_string(),
+            target_port: ssh_port,
+            network: "tcp".to_string(),
+            mux: true,
+            mux_type: "yamux".to_string(),
+            pool,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let srv1 = make_srv_node("Tokyo Primary");
+        let mut srv1_cli = srv1.clone();
+        srv1_cli.tunnel = derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv1).unwrap();
+
+        let srv_rt = Runtime::new(srv_local.clone());
+        let cli_rt = Runtime::new(LocalTLS::default());
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv1.clone(),
+                nodes: vec![srv1],
+                bindings: vec![bind.clone()],
+                mappings: vec![make_mapping(4)],
+            })
+            .unwrap();
+        cli_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: cli_node.clone(),
+                nodes: vec![srv1_cli],
+                bindings: vec![bind.clone()],
+                mappings: vec![make_mapping(4)],
+            })
+            .unwrap();
+
+        for _ in 0..80 {
+            if srv_rt.linked_bindings().contains(&bind.id)
+                && cli_rt.linked_bindings().contains(&bind.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(srv_rt.linked_bindings().contains(&bind.id));
+
+        // Open 4 concurrent SSH sessions (spreading across workers 0..4), including worker #3!
+        let mut ssh_clients = Vec::new();
+        for i in 0..4 {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{map_port}"))
+                .await
+                .unwrap();
+            let mut banner = [0u8; 21];
+            c.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.9\r\n");
+            let hello = format!("cmd-{i}\n");
+            c.write_all(hello.as_bytes()).await.unwrap();
+            let mut echoed = vec![0u8; hello.len()];
+            c.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, hello.as_bytes());
+            ssh_clients.push(c);
+        }
+
+        // Hot-reconcile: rename ConnectEndpoint AND shrink pool from 4 -> 1!
+        let srv2 = make_srv_node("Tokyo Renamed Label");
+        let mut srv2_cli = srv2.clone();
+        srv2_cli.tunnel = derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv2).unwrap();
+        srv_rt
+            .apply(Snapshot {
+                revision: 2,
+                node: srv2.clone(),
+                nodes: vec![srv2],
+                bindings: vec![bind.clone()],
+                mappings: vec![make_mapping(1)],
+            })
+            .unwrap();
+        cli_rt
+            .apply(Snapshot {
+                revision: 2,
+                node: cli_node,
+                nodes: vec![srv2_cli],
+                bindings: vec![bind],
+                mappings: vec![make_mapping(1)],
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Every single active SSH session (including those on drained workers 1..3) MUST stay alive!
+        for (i, c) in ssh_clients.iter_mut().enumerate() {
+            let msg = format!("after-reconcile-keepalive-{i}\n");
+            c.write_all(msg.as_bytes()).await.unwrap();
+            let mut echoed = vec![0u8; msg.len()];
+            tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut echoed))
+                .await
+                .expect("SSH session must not freeze or disconnect on endpoint rename / pool shrink")
+                .unwrap();
+            assert_eq!(echoed, msg.as_bytes());
+        }
+
+        drop(ssh_clients);
+        let _ = cli_rt.close();
+        let _ = srv_rt.close();
+        ssh_srv.abort();
     }
 }

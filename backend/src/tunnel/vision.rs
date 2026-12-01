@@ -23,7 +23,6 @@ const VISION_PACKET_FILTER_COUNT: usize = 8;
 const MAX_OUTER_TLS_CIPHERTEXT: usize = 16384 + 256;
 
 const TLS_HANDSHAKE_HDR_CLIENT: [u8; 2] = [0x16, 0x03];
-const TLS_APP_DATA_PREFIX: [u8; 3] = [0x17, 0x03, 0x03];
 
 pub fn encode_flow(flow: &str) -> Vec<u8> {
     if flow.is_empty() {
@@ -171,6 +170,7 @@ pub struct RustlsSpliceStream {
     pending_write_len: usize,
     write_raw_passthrough: bool,
     read_raw_passthrough: bool,
+    yield_per_record: bool,
     sent_close_notify: bool,
     eof: bool,
 }
@@ -204,7 +204,7 @@ impl RustlsSpliceStream {
         Self {
             tcp,
             tls,
-            read_raw_buf: Vec::with_capacity(65536),
+            read_raw_buf: Vec::with_capacity(65664),
             read_raw_pos: 0,
             read_plain_buf: Vec::with_capacity(32768),
             read_plain_pos: 0,
@@ -213,6 +213,7 @@ impl RustlsSpliceStream {
             pending_write_len: 0,
             write_raw_passthrough: false,
             read_raw_passthrough: false,
+            yield_per_record: false,
             sent_close_notify: false,
             eof: false,
         }
@@ -283,6 +284,10 @@ impl RustlsSpliceStream {
         self.read_raw_passthrough = true;
     }
 
+    pub fn set_yield_per_record(&mut self, enable: bool) {
+        self.yield_per_record = enable;
+    }
+
     fn drain_tls_writes(&mut self) -> io::Result<()> {
         while self.tls.wants_write() {
             let n = self.tls.write_tls(&mut self.write_cipher_buf)?;
@@ -321,7 +326,11 @@ impl AsyncRead for RustlsSpliceStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
+        let mut produced = false;
         loop {
             if this.read_plain_pos < this.read_plain_buf.len() {
                 let avail = &this.read_plain_buf[this.read_plain_pos..];
@@ -345,6 +354,9 @@ impl AsyncRead for RustlsSpliceStream {
                         this.read_raw_buf.clear();
                         this.read_raw_pos = 0;
                     }
+                    return Poll::Ready(Ok(()));
+                }
+                if produced {
                     return Poll::Ready(Ok(()));
                 }
                 return Pin::new(&mut this.tcp).poll_read(cx, buf);
@@ -380,10 +392,21 @@ impl AsyncRead for RustlsSpliceStream {
                             .tls
                             .process_new_packets()
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        let plain_n = state.plaintext_bytes_to_read();
-                        if plain_n > 0 {
+                        let mut plain_rem = state.plaintext_bytes_to_read();
+                        while plain_rem > 0 && buf.remaining() > 0 {
+                            let dst = buf.initialize_unfilled();
+                            let cap = dst.len().min(plain_rem);
+                            let got = this.tls.reader().read(&mut dst[..cap])?;
+                            if got == 0 {
+                                break;
+                            }
+                            buf.advance(got);
+                            plain_rem -= got;
+                            produced = true;
+                        }
+                        if plain_rem > 0 {
                             let start = this.read_plain_buf.len();
-                            this.read_plain_buf.resize(start + plain_n, 0);
+                            this.read_plain_buf.resize(start + plain_rem, 0);
                             let got = this.tls.reader().read(&mut this.read_plain_buf[start..])?;
                             this.read_plain_buf.truncate(start + got);
                         }
@@ -395,26 +418,19 @@ impl AsyncRead for RustlsSpliceStream {
                         this.read_raw_buf.clear();
                         this.read_raw_pos = 0;
                     }
-                    if this.read_plain_pos < this.read_plain_buf.len() {
-                        let avail = &this.read_plain_buf[this.read_plain_pos..];
-                        let direct = avail.len().min(buf.remaining());
-                        buf.put_slice(&avail[..direct]);
-                        this.read_plain_pos += direct;
-                        if this.read_plain_pos >= this.read_plain_buf.len() {
-                            this.read_plain_buf.clear();
-                            this.read_plain_pos = 0;
-                        }
-                        if peer_closed && this.read_plain_pos >= this.read_plain_buf.len() {
-                            this.eof = true;
-                        }
+                    if peer_closed && this.read_plain_pos >= this.read_plain_buf.len() {
+                        this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    if peer_closed {
-                        this.eof = true;
+                    if produced && (this.yield_per_record || buf.remaining() == 0) {
                         return Poll::Ready(Ok(()));
                     }
                     continue;
                 }
+            }
+
+            if produced {
+                return Poll::Ready(Ok(()));
             }
 
             if this.read_raw_pos > 0 {
@@ -424,23 +440,22 @@ impl AsyncRead for RustlsSpliceStream {
                 this.read_raw_pos = 0;
             }
 
-            let mut tmp = [0u8; 32768];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.tcp).poll_read(cx, &mut rbuf) {
-                Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        this.eof = true;
-                        if this.read_raw_pos == this.read_raw_buf.len() {
-                            return Poll::Ready(Ok(()));
-                        }
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "outer TLS record truncated on EOF",
-                        )));
+            if this.read_raw_buf.capacity() - this.read_raw_buf.len() < 32832 {
+                this.read_raw_buf.reserve(65664);
+            }
+            match tokio_util::io::poll_read_buf(Pin::new(&mut this.tcp), cx, &mut this.read_raw_buf)
+            {
+                Poll::Ready(Ok(0)) => {
+                    this.eof = true;
+                    if this.read_raw_pos == this.read_raw_buf.len() {
+                        return Poll::Ready(Ok(()));
                     }
-                    this.read_raw_buf.extend_from_slice(filled);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "outer TLS record truncated on EOF",
+                    )));
                 }
+                Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -580,6 +595,14 @@ impl VisionInner {
         }
     }
 
+    fn set_yield_per_record(&mut self, enable: bool) {
+        match self {
+            Self::Boxed(_) => {}
+            Self::Reality(s) => s.set_yield_per_record(enable),
+            Self::Rustls(s) => s.set_yield_per_record(enable),
+        }
+    }
+
     fn poll_read_inner(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self {
             Self::Boxed(s) => Pin::new(s).poll_read(cx, buf),
@@ -714,36 +737,121 @@ impl VisionFilterState {
     }
 }
 
-/// Finds the byte offset of the first inner TLS 1.3 ApplicationData record (`[0x17, 0x03, 0x03]`)
-/// when coalesced behind TLS Handshake (`0x16`) or ChangeCipherSpec (`0x14`) records.
-fn find_tls_appdata_boundary(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 5 {
-        return None;
+/// Tracks inner TLS record boundaries on the Vision write path so `VISION_CMD_DIRECT` (`0x02`)
+/// and raw TCP splicing ONLY activate at the exact final byte of a complete inner TLS `0x17`
+/// record — never splitting a >8,171-byte inner TLS record half-framed onto raw TCP.
+#[derive(Default)]
+struct VisionTlsWriteTracker {
+    hdr_buf: [u8; 5],
+    hdr_len: u8,
+    body_rem: usize,
+    seen_appdata: bool,
+    invalid: bool,
+}
+
+impl VisionTlsWriteTracker {
+    fn limit_chunk(&self, buf: &[u8], max_cap: usize) -> usize {
+        let cap = buf.len().min(max_cap);
+        if self.invalid || cap == 0 {
+            return cap;
+        }
+        let mut hdr_buf = self.hdr_buf;
+        let mut hdr_len = self.hdr_len;
+        let mut body_rem = self.body_rem;
+        let mut seen_appdata = self.seen_appdata;
+        let mut pos = 0usize;
+        while pos < cap {
+            if hdr_len < 5 {
+                let start_hdr = hdr_len as usize;
+                let need = (5 - start_hdr).min(cap - pos);
+                hdr_buf[start_hdr..start_hdr + need].copy_from_slice(&buf[pos..pos + need]);
+                hdr_len += need as u8;
+                pos += need;
+                if hdr_len < 5 {
+                    break;
+                }
+                let [ct, maj, min, hi, lo] = hdr_buf;
+                let rlen = u16::from_be_bytes([hi, lo]) as usize;
+                if maj != 0x03
+                    || !(1..=3).contains(&min)
+                    || !matches!(ct, 0x14..=0x17)
+                    || rlen > 16640
+                {
+                    return cap;
+                }
+                if ct == 0x17 && !seen_appdata {
+                    // If Handshake/CCS records precede the first ApplicationData record in `buf`,
+                    // emit Handshake/CCS in their own CONTINUE frame first.
+                    if start_hdr == 0 && pos > 5 {
+                        return pos - 5;
+                    }
+                    seen_appdata = true;
+                }
+                body_rem = rlen;
+                if body_rem == 0 {
+                    hdr_len = 0;
+                    if seen_appdata {
+                        return pos;
+                    }
+                }
+            } else {
+                let step = body_rem.min(cap - pos);
+                pos += step;
+                body_rem -= step;
+                if body_rem == 0 {
+                    hdr_len = 0;
+                    if seen_appdata {
+                        return pos;
+                    }
+                }
+            }
+        }
+        cap
     }
-    if buf.starts_with(&TLS_APP_DATA_PREFIX) {
-        return Some(0);
+
+    fn advance(&mut self, buf: &[u8]) -> bool {
+        if self.invalid {
+            return false;
+        }
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            if self.hdr_len < 5 {
+                let start_hdr = self.hdr_len as usize;
+                let need = (5 - start_hdr).min(buf.len() - pos);
+                self.hdr_buf[start_hdr..start_hdr + need].copy_from_slice(&buf[pos..pos + need]);
+                self.hdr_len += need as u8;
+                pos += need;
+                if self.hdr_len < 5 {
+                    break;
+                }
+                let [ct, maj, min, hi, lo] = self.hdr_buf;
+                let rlen = u16::from_be_bytes([hi, lo]) as usize;
+                if maj != 0x03
+                    || !(1..=3).contains(&min)
+                    || !matches!(ct, 0x14..=0x17)
+                    || rlen > 16640
+                {
+                    self.invalid = true;
+                    return false;
+                }
+                if ct == 0x17 {
+                    self.seen_appdata = true;
+                }
+                self.body_rem = rlen;
+                if self.body_rem == 0 {
+                    self.hdr_len = 0;
+                }
+            } else {
+                let step = self.body_rem.min(buf.len() - pos);
+                pos += step;
+                self.body_rem -= step;
+                if self.body_rem == 0 {
+                    self.hdr_len = 0;
+                }
+            }
+        }
+        !self.invalid && self.seen_appdata && self.hdr_len == 0 && self.body_rem == 0
     }
-    let mut pos = 0usize;
-    while pos + 5 <= buf.len() {
-        let ct = buf[pos];
-        let v_maj = buf[pos + 1];
-        let v_min = buf[pos + 2];
-        if v_maj != 0x03 || !(1..=3).contains(&v_min) {
-            return None;
-        }
-        if ct == 0x17 && v_min == 0x03 {
-            return Some(pos);
-        }
-        if ct != 0x14 && ct != 0x16 {
-            return None;
-        }
-        let rlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
-        if rlen > 16640 || pos + 5 + rlen > buf.len() {
-            return None;
-        }
-        pos += 5 + rlen;
-    }
-    None
 }
 
 pub struct VisionStream {
@@ -751,6 +859,7 @@ pub struct VisionStream {
     user_uuid: [u8; 16],
     wrote_uuid: bool,
     filter: VisionFilterState,
+    tls_write_tracker: VisionTlsWriteTracker,
     write_direct: bool,
     pending_raw_write_switch: bool,
     write_buf: Vec<u8>,
@@ -891,8 +1000,10 @@ impl AsyncRead for VisionStream {
                         this.read_raw_pos += total_frame;
                         if cmd == VISION_CMD_END {
                             this.read_direct = true;
+                            this.inner.set_yield_per_record(false);
                         } else if cmd == VISION_CMD_DIRECT {
                             this.read_direct = true;
+                            this.inner.set_yield_per_record(false);
                             this.inner.enable_raw_read();
                         }
                         if content_len > 0 {
@@ -940,12 +1051,15 @@ impl AsyncRead for VisionStream {
                 }
             }
 
-            let mut tmp = [0u8; 32768];
-            let mut rbuf = ReadBuf::new(&mut tmp);
+            if this.read_raw_buf.capacity() - this.read_raw_buf.len() < 32832 {
+                this.read_raw_buf.reserve(65664);
+            }
+            let prev_len = this.read_raw_buf.len();
+            let mut rbuf = ReadBuf::uninit(this.read_raw_buf.spare_capacity_mut());
             match this.inner.poll_read_inner(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
                         this.eof = true;
                         if this.read_raw_pos == this.read_raw_buf.len() {
                             return Poll::Ready(Ok(()));
@@ -955,7 +1069,10 @@ impl AsyncRead for VisionStream {
                             "vision frame truncated on EOF",
                         )));
                     }
-                    this.read_raw_buf.extend_from_slice(filled);
+                    // SAFETY: `rbuf.filled().len()` bytes were initialized by `poll_read_inner`.
+                    unsafe {
+                        this.read_raw_buf.set_len(prev_len + n);
+                    }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
@@ -993,23 +1110,12 @@ impl AsyncWrite for VisionStream {
             return this.inner.poll_write_inner(cx, buf);
         }
 
-        let mut max_take = buf.len().min(VISION_MAX_CONTENT);
-        if this.filter.is_tls {
-            if let Some(app_off) = find_tls_appdata_boundary(&buf[..max_take]) {
-                if app_off > 0 {
-                    // Reshape: emit handshake/CCS records in their own CONTINUE frame first so
-                    // `[0x17, 0x03, 0x03]` begins cleanly on the next frame boundary.
-                    max_take = app_off;
-                }
-            }
-        }
-
+        let max_take = this.tls_write_tracker.limit_chunk(buf, VISION_MAX_CONTENT);
         let chunk = &buf[..max_take];
         this.filter.filter_packet(chunk);
+        let at_complete_appdata_end = this.tls_write_tracker.advance(chunk);
 
-        let is_appdata_start =
-            this.filter.is_tls && chunk.len() >= 3 && chunk[..3] == TLS_APP_DATA_PREFIX;
-        let cmd = if is_appdata_start {
+        let cmd = if this.filter.is_tls && at_complete_appdata_end {
             this.write_direct = true;
             if this.filter.enable_xtls && this.inner.supports_splice() {
                 this.pending_raw_write_switch = true;
@@ -1017,7 +1123,9 @@ impl AsyncWrite for VisionStream {
             } else {
                 VISION_CMD_END
             }
-        } else if this.filter.packets_to_filter == 0 && !this.filter.is_tls {
+        } else if this.filter.packets_to_filter == 0
+            && (!this.filter.is_tls || this.tls_write_tracker.invalid)
+        {
             this.write_direct = true;
             VISION_CMD_END
         } else {
@@ -1104,15 +1212,17 @@ pub fn wrap_vision_inner_started_deferred_vless_resp(
 }
 
 fn wrap_vision_inner_started_with_vless_resp(
-    inner: VisionInner,
+    mut inner: VisionInner,
     user_uuid: [u8; 16],
     vless_resp_rem: u8,
 ) -> BoxStream {
+    inner.set_yield_per_record(true);
     Box::new(VisionStream {
         inner,
         user_uuid,
         wrote_uuid: true,
         filter: VisionFilterState::new(),
+        tls_write_tracker: VisionTlsWriteTracker::default(),
         write_direct: false,
         pending_raw_write_switch: false,
         write_buf: Vec::with_capacity(VISION_MAX_RECORD + 64),
@@ -1121,7 +1231,7 @@ fn wrap_vision_inner_started_with_vless_resp(
         vless_resp_rem,
         read_uuid: false,
         read_direct: false,
-        read_raw_buf: Vec::with_capacity(65536),
+        read_raw_buf: Vec::with_capacity(65664),
         read_raw_pos: 0,
         read_plain_buf: Vec::with_capacity(32768),
         read_plain_pos: 0,
@@ -1134,10 +1244,11 @@ pub fn wrap_vision_stream_started(inner: BoxStream, user_uuid: [u8; 16]) -> BoxS
 }
 
 pub fn wrap_vision_inner(
-    inner: VisionInner,
+    mut inner: VisionInner,
     user_uuid: [u8; 16],
     send_initial_camouflage: bool,
 ) -> BoxStream {
+    inner.set_yield_per_record(true);
     let mut wrote_uuid = false;
     let mut write_buf = Vec::with_capacity(VISION_MAX_RECORD + 64);
     if send_initial_camouflage {
@@ -1156,6 +1267,7 @@ pub fn wrap_vision_inner(
         user_uuid,
         wrote_uuid,
         filter: VisionFilterState::new(),
+        tls_write_tracker: VisionTlsWriteTracker::default(),
         write_direct: false,
         pending_raw_write_switch: false,
         write_buf,
@@ -1164,7 +1276,7 @@ pub fn wrap_vision_inner(
         vless_resp_rem: 0,
         read_uuid: false,
         read_direct: false,
-        read_raw_buf: Vec::with_capacity(32768),
+        read_raw_buf: Vec::with_capacity(65664),
         read_raw_pos: 0,
         read_plain_buf: Vec::new(),
         read_plain_pos: 0,
@@ -1359,5 +1471,133 @@ mod tests {
         assert_eq!(echoed, payload);
         let _ = inner_cli_tls.shutdown().await;
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vision_never_splits_16k_inner_tls13_record_mid_frame_onto_raw_wire() {
+        struct WireSpy {
+            inner: tokio::io::DuplexStream,
+            captured: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl AsyncRead for WireSpy {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for WireSpy {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        self.captured.lock().unwrap().extend_from_slice(&buf[..n]);
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        // Build synthetic TLS 1.3 inner ClientHello + ServerHello (0x1301 + supported_versions=0x0304)
+        // followed by a 16,401-byte (5 + 16,396 > 8,171!) TLS 1.3 ApplicationData record and a
+        // second 4,101-byte TLS 1.3 ApplicationData record.
+        let mut sh_body = Vec::new();
+        sh_body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        sh_body.extend_from_slice(&[0x11u8; 32]); // random
+        sh_body.push(0); // session_id len = 0
+        sh_body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        sh_body.push(0); // compression = null
+        let ext = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]; // supported_versions = TLS 1.3
+        sh_body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        sh_body.extend_from_slice(&ext);
+
+        let mut sh_rec = vec![0x16, 0x03, 0x03];
+        sh_rec.extend_from_slice(&((sh_body.len() + 4) as u16).to_be_bytes());
+        sh_rec.push(0x02); // ServerHello
+        let sh_len = sh_body.len() as u32;
+        sh_rec.extend_from_slice(&sh_len.to_be_bytes()[1..]);
+        sh_rec.extend_from_slice(&sh_body);
+
+        let mut big_app = vec![0x17, 0x03, 0x03];
+        let big_body_len: usize = 16_396;
+        big_app.extend_from_slice(&(big_body_len as u16).to_be_bytes());
+        big_app.extend((0..big_body_len).map(|i| (i % 251) as u8));
+
+        let mut next_app = vec![0x17, 0x03, 0x03];
+        let next_body_len: usize = 4_096;
+        next_app.extend_from_slice(&(next_body_len as u16).to_be_bytes());
+        next_app.extend((0..next_body_len).map(|i| ((i * 7) % 253) as u8));
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let uuid = [0x5au8; 16];
+        let mut writer = wrap_vision_stream(
+            Box::new(WireSpy {
+                inner: a,
+                captured: captured.clone(),
+            }),
+            uuid,
+            false,
+        );
+        let mut reader = wrap_vision_stream(Box::new(b), uuid, false);
+
+        writer.write_all(&sh_rec).await.unwrap();
+        writer.flush().await.unwrap();
+        // Write the 16,401-byte ApplicationData record in one shot (triggers multiple Vision chunks)
+        writer.write_all(&big_app).await.unwrap();
+        writer.flush().await.unwrap();
+        // Write the second ApplicationData record (now in VISION_CMD_DIRECT raw splice mode)
+        writer.write_all(&next_app).await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&sh_rec);
+        expected.extend_from_slice(&big_app);
+        expected.extend_from_slice(&next_app);
+        assert_eq!(got, expected);
+
+        // Parse outer wire frames and verify VISION_CMD_DIRECT (0x02) switched ONLY at the exact
+        // end of `big_app`, so the raw spliced tail starts cleanly with `next_app`'s TLS header!
+        let wire = captured.lock().unwrap().clone();
+        assert_eq!(&wire[..16], &uuid);
+        let mut pos = 16usize;
+        let mut saw_terminal_frame = false;
+        while pos < wire.len() {
+            let cmd = wire[pos];
+            let clen = u16::from_be_bytes([wire[pos + 1], wire[pos + 2]]) as usize;
+            let plen = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+            pos += 5 + clen + plen;
+            if cmd == VISION_CMD_DIRECT || cmd == VISION_CMD_END {
+                saw_terminal_frame = true;
+                break;
+            }
+            assert_eq!(cmd, VISION_CMD_CONTINUE, "unexpected vision cmd {}", cmd);
+        }
+        assert!(
+            saw_terminal_frame,
+            "VisionStream must transition out of CONTINUE framing after first complete 0x17 record"
+        );
+        assert_eq!(
+            &wire[pos..],
+            next_app.as_slice(),
+            "bytes after terminal Vision frame must start at an exact TLS 0x17 record boundary, never mid-record!"
+        );
     }
 }

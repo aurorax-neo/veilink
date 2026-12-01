@@ -256,7 +256,7 @@ test('Transport badges avoid neutral surface collision and offline nodes suppres
     tunnel: {
       protocol: 'vless',
       flow: 'xtls-rprx-vision',
-      decryption: 'mlkem768x25519plus.native.600s.demo',
+      decryption: 'mlkem768x25519plus.random.600s.demo',
       reality: { dest: 'www.microsoft.com:443', public_key: 'pk', short_id: '0102' },
     },
   })

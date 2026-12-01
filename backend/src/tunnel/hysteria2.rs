@@ -33,10 +33,25 @@ const HY2_MAX_PADDING_LEN: usize = 4096;
 const HY2_PADDING_CHARS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-const QUIC_STREAM_RWND: u32 = 16 * 1024 * 1024;
-const QUIC_CONN_RWND: u32 = 32 * 1024 * 1024;
-const QUIC_SEND_WND: u64 = 32 * 1024 * 1024;
+const QUIC_STREAM_RWND: u32 = 32 * 1024 * 1024;
+const QUIC_CONN_RWND: u32 = 64 * 1024 * 1024;
+const QUIC_SEND_WND: u64 = 64 * 1024 * 1024;
 const QUIC_DGRAM_BUF: usize = 4 * 1024 * 1024;
+
+const H3_MASQUERADE_404_HTML: &[u8] = b"<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
+pub(crate) fn configure_udp_socket_buffers(sock: &socket2::Socket) {
+    for &sz in &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for &sz in &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
 
 pub fn format_hy2_addr(host: &str, port: u16) -> String {
     let h = host.trim();
@@ -70,19 +85,16 @@ pub fn parse_hy2_addr(addr: &str) -> Result<(String, u16), String> {
     Ok((host.to_string(), port))
 }
 
-pub struct QuicBidiStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
+struct QuicConnOwner {
     conn: quinn::Connection,
     endpoint: Option<quinn::Endpoint>,
     uni_abort: Option<tokio::task::AbortHandle>,
-    keep: Option<Arc<dyn Send + Sync>>,
+    _keep: Option<Arc<dyn Send + Sync>>,
     owns_conn: bool,
 }
 
-impl Drop for QuicBidiStream {
+impl Drop for QuicConnOwner {
     fn drop(&mut self) {
-        let _ = self.send.finish();
         if self.owns_conn {
             let conn = self.conn.clone();
             let ep = self.endpoint.take();
@@ -93,26 +105,51 @@ impl Drop for QuicBidiStream {
                     if let Some(ab) = uni {
                         ab.abort();
                     }
-                    conn.close(H3_NO_ERROR.into(), b"closed");
+                    conn.close(H3_NO_ERROR.into(), b"");
                     if let Some(e) = ep {
-                        e.close(H3_NO_ERROR.into(), b"closed");
+                        e.close(H3_NO_ERROR.into(), b"");
                     }
                 });
             } else {
                 if let Some(ab) = uni {
                     ab.abort();
                 }
-                conn.close(H3_NO_ERROR.into(), b"closed");
+                conn.close(H3_NO_ERROR.into(), b"");
                 if let Some(e) = ep {
-                    e.close(H3_NO_ERROR.into(), b"closed");
+                    e.close(H3_NO_ERROR.into(), b"");
                 }
             }
         }
-        let _ = self.keep.take();
     }
 }
 
-impl AsyncRead for QuicBidiStream {
+pub struct QuicBidiStream {
+    send: Option<quinn::SendStream>,
+    recv: Option<quinn::RecvStream>,
+    conn: quinn::Connection,
+    endpoint: Option<quinn::Endpoint>,
+    uni_abort: Option<tokio::task::AbortHandle>,
+    keep: Option<Arc<dyn Send + Sync>>,
+    owns_conn: bool,
+}
+
+pub struct QuicBidiReadHalf {
+    recv: quinn::RecvStream,
+    _owner: Arc<QuicConnOwner>,
+}
+
+pub struct QuicBidiWriteHalf {
+    send: quinn::SendStream,
+    _owner: Arc<QuicConnOwner>,
+}
+
+impl Drop for QuicBidiWriteHalf {
+    fn drop(&mut self) {
+        let _ = self.send.finish();
+    }
+}
+
+impl AsyncRead for QuicBidiReadHalf {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -122,7 +159,7 @@ impl AsyncRead for QuicBidiStream {
     }
 }
 
-impl AsyncWrite for QuicBidiStream {
+impl AsyncWrite for QuicBidiWriteHalf {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -147,33 +184,147 @@ impl AsyncWrite for QuicBidiStream {
     }
 }
 
+impl Drop for QuicBidiStream {
+    fn drop(&mut self) {
+        if let Some(ref mut send) = self.send {
+            let _ = send.finish();
+        }
+        if self.owns_conn {
+            let conn = self.conn.clone();
+            let ep = self.endpoint.take();
+            let uni = self.uni_abort.take();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if let Some(ab) = uni {
+                        ab.abort();
+                    }
+                    conn.close(H3_NO_ERROR.into(), b"");
+                    if let Some(e) = ep {
+                        e.close(H3_NO_ERROR.into(), b"");
+                    }
+                });
+            } else {
+                if let Some(ab) = uni {
+                    ab.abort();
+                }
+                conn.close(H3_NO_ERROR.into(), b"");
+                if let Some(e) = ep {
+                    e.close(H3_NO_ERROR.into(), b"");
+                }
+            }
+        }
+        let _ = self.keep.take();
+    }
+}
+
+impl AsyncRead for QuicBidiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(ref mut recv) = self.recv else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicBidiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let Some(ref mut send) = self.send else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "QUIC stream split",
+            )));
+        };
+        Pin::new(send).poll_write(cx, buf).map_err(io::Error::from)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(ref mut send) = self.send else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(send).poll_flush(cx).map_err(io::Error::from)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(ref mut send) = self.send else {
+            return Poll::Ready(Ok(()));
+        };
+        let _ = send.finish();
+        Pin::new(send).poll_shutdown(cx).map_err(io::Error::from)
+    }
+}
+
 impl QuicBidiStream {
     pub fn abort_reset(mut self) {
-        let _ = self.send.reset(1u32.into());
-        let _ = self.recv.stop(1u32.into());
+        if let Some(ref mut send) = self.send {
+            let _ = send.reset(1u32.into());
+        }
+        if let Some(ref mut recv) = self.recv {
+            let _ = recv.stop(1u32.into());
+        }
     }
 
     pub fn into_box_stream(self) -> BoxStream {
         Box::new(self)
     }
+
+    pub fn into_split(mut self) -> (QuicBidiReadHalf, QuicBidiWriteHalf) {
+        let send = self.send.take().expect("QuicBidiStream send present");
+        let recv = self.recv.take().expect("QuicBidiStream recv present");
+        let owns_conn = std::mem::replace(&mut self.owns_conn, false);
+        let owner = Arc::new(QuicConnOwner {
+            conn: self.conn.clone(),
+            endpoint: self.endpoint.take(),
+            uni_abort: self.uni_abort.take(),
+            _keep: self.keep.take(),
+            owns_conn,
+        });
+        (
+            QuicBidiReadHalf {
+                recv,
+                _owner: owner.clone(),
+            },
+            QuicBidiWriteHalf {
+                send,
+                _owner: owner,
+            },
+        )
+    }
 }
 
-fn build_quic_transport_config() -> quinn::TransportConfig {
+fn build_quic_transport_config(allow_inbound_bidi: bool, keep_alive_secs: Option<u64>) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(super::quic_cc::TunnelBbrConfig::default()));
     transport.initial_rtt(Duration::from_millis(120));
-    transport.time_threshold(1.05);
-    transport.max_concurrent_bidi_streams(1024u32.into());
+    transport.time_threshold(1.125);
+    let max_bidi: u32 = if allow_inbound_bidi { 1024 } else { 0 };
+    transport.max_concurrent_bidi_streams(max_bidi.into());
     transport.max_concurrent_uni_streams(256u32.into());
     transport.stream_receive_window(QUIC_STREAM_RWND.into());
     transport.receive_window(QUIC_CONN_RWND.into());
     transport.send_window(QUIC_SEND_WND);
     transport.datagram_receive_buffer_size(Some(QUIC_DGRAM_BUF));
     transport.datagram_send_buffer_size(QUIC_DGRAM_BUF);
-    if let Ok(idle) = Duration::from_secs(30).try_into() {
+    if let Ok(idle) = Duration::from_secs(60).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
-    transport.keep_alive_interval(Some(Duration::from_secs(8)));
+    let ka_dur = match keep_alive_secs {
+        Some(s) if s > 0 => Duration::from_secs(s.clamp(5, 45)),
+        _ => {
+            let mut b = [0u8; 2];
+            rand::rng().fill_bytes(&mut b);
+            Duration::from_millis(8500 + (u16::from_le_bytes(b) as u64 % 3500))
+        }
+    };
+    transport.keep_alive_interval(Some(ka_dur));
     transport
 }
 
@@ -191,7 +342,7 @@ pub fn build_quic_server_config(local: &LocalTLS) -> Result<quinn::ServerConfig,
 
     let quic_tls = QuicServerConfig::try_from(tls_cfg).map_err(|e| e.to_string())?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    server_cfg.transport_config(Arc::new(build_quic_transport_config()));
+    server_cfg.transport_config(Arc::new(build_quic_transport_config(true, None)));
     Ok(server_cfg)
 }
 
@@ -227,7 +378,13 @@ pub fn build_quic_client_config(local: &LocalTLS) -> Result<quinn::ClientConfig,
 
     let quic_tls = QuicClientConfig::try_from(tls_cfg).map_err(|e| e.to_string())?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client_cfg.transport_config(Arc::new(build_quic_transport_config()));
+    let allow_inbound_bidi = local.hysteria2.enabled();
+    let ka_secs = (local.xhttp.xmux.keep_alive_period > 0)
+        .then_some(local.xhttp.xmux.keep_alive_period as u64);
+    client_cfg.transport_config(Arc::new(build_quic_transport_config(
+        allow_inbound_bidi,
+        ka_secs,
+    )));
     Ok(client_cfg)
 }
 
@@ -266,8 +423,7 @@ fn create_quic_client_endpoint(
             Some(socket2::Protocol::UDP),
         )
         .map_err(|e| e.to_string())?;
-        let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+        configure_udp_socket_buffers(&sock);
         sock.bind(&bind_addr.into()).map_err(|e| e.to_string())?;
         std::net::UdpSocket::from(sock)
     };
@@ -335,8 +491,8 @@ impl PooledH3Entry {
 
     fn shutdown(&self) {
         self.uni_abort.abort();
-        self.conn.close(H3_NO_ERROR.into(), b"xmux rotate");
-        self.endpoint.close(H3_NO_ERROR.into(), b"xmux rotate");
+        self.conn.close(H3_NO_ERROR.into(), b"");
+        self.endpoint.close(H3_NO_ERROR.into(), b"");
     }
 }
 
@@ -403,6 +559,10 @@ pub async fn xhttp_h3_open_bi(
     let mut kept = Vec::with_capacity(list.len());
     let mut opened = None;
     for entry in list.drain(..) {
+        if entry.conn.close_reason().is_some() {
+            entry.shutdown();
+            continue;
+        }
         if opened.is_none() && entry.is_usable(local) {
             if let Ok(Ok((send, recv))) =
                 tokio::time::timeout(Duration::from_secs(5), entry.conn.open_bi()).await
@@ -415,13 +575,14 @@ pub async fn xhttp_h3_open_bi(
                 opened = Some((send, recv, conn, guard));
                 continue;
             }
-            entry.shutdown();
-        } else if entry.conn.close_reason().is_none() {
+            // Never murder active SSH/H3 streams if `open_bi` momentarily timed out!
             if entry.active_streams.load(Ordering::Relaxed) > 0 {
                 kept.push(entry);
             } else {
                 entry.shutdown();
             }
+        } else if entry.is_usable(local) || entry.active_streams.load(Ordering::Relaxed) > 0 {
+            kept.push(entry);
         } else {
             entry.shutdown();
         }
@@ -433,17 +594,17 @@ pub async fn xhttp_h3_open_bi(
 
     let quic_ep = create_quic_client_endpoint(remote_addr, local)?;
     let connecting = quic_ep.connect(remote_addr, sni).map_err(|e| {
-        quic_ep.close(H3_NO_ERROR.into(), b"connect err");
+        quic_ep.close(H3_NO_ERROR.into(), b"");
         e.to_string()
     })?;
     let conn = match tokio::time::timeout(Duration::from_secs(8), connecting).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            quic_ep.close(H3_NO_ERROR.into(), b"handshake err");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err(format!("xhttp h3 connect: {}", e));
         }
         Err(_) => {
-            quic_ep.close(H3_NO_ERROR.into(), b"timeout");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err("xhttp h3 connect timeout".to_string());
         }
     };
@@ -452,13 +613,13 @@ pub async fn xhttp_h3_open_bi(
     {
         Ok(Ok(ab)) => ab,
         Ok(Err(e)) => {
-            conn.close(H3_NO_ERROR.into(), b"h3 control err");
-            quic_ep.close(H3_NO_ERROR.into(), b"h3 control err");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err(format!("xhttp h3 control stream: {}", e));
         }
         Err(_) => {
-            conn.close(H3_NO_ERROR.into(), b"h3 control timeout");
-            quic_ep.close(H3_NO_ERROR.into(), b"h3 control timeout");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err("xhttp h3 control stream timeout".to_string());
         }
     };
@@ -466,14 +627,14 @@ pub async fn xhttp_h3_open_bi(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             uni_abort.abort();
-            conn.close(H3_NO_ERROR.into(), b"open_bi err");
-            quic_ep.close(H3_NO_ERROR.into(), b"open_bi err");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err(e.to_string());
         }
         Err(_) => {
             uni_abort.abort();
-            conn.close(H3_NO_ERROR.into(), b"open_bi timeout");
-            quic_ep.close(H3_NO_ERROR.into(), b"open_bi timeout");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err("xhttp h3 open_bi timeout".to_string());
         }
     };
@@ -488,9 +649,14 @@ pub async fn xhttp_h3_open_bi(
         active_streams,
     });
     while list.len() >= max_conns {
-        let evicted = list.remove(0);
-        if evicted.active_streams.load(Ordering::Relaxed) == 0 {
+        if let Some(idle_idx) = list
+            .iter()
+            .position(|e| e.active_streams.load(Ordering::Relaxed) == 0)
+        {
+            let evicted = list.remove(idle_idx);
             evicted.shutdown();
+        } else {
+            list.remove(0);
         }
     }
     list.push(entry);
@@ -509,8 +675,8 @@ pub struct Hy2ClientSession {
 impl Drop for Hy2ClientSession {
     fn drop(&mut self) {
         self.uni_abort.abort();
-        self.conn.close(H3_NO_ERROR.into(), b"closed");
-        self.endpoint.close(H3_NO_ERROR.into(), b"closed");
+        self.conn.close(H3_NO_ERROR.into(), b"");
+        self.endpoint.close(H3_NO_ERROR.into(), b"");
     }
 }
 
@@ -583,8 +749,8 @@ impl Hy2ClientSession {
 
         let keep: Arc<dyn Send + Sync> = Arc::clone(self) as Arc<dyn Send + Sync>;
         Ok(Box::new(QuicBidiStream {
-            send,
-            recv,
+            send: Some(send),
+            recv: Some(recv),
             conn: self.conn.clone(),
             endpoint: None,
             uni_abort: None,
@@ -634,17 +800,16 @@ impl Hy2ClientSession {
         let (host, port) = match hs {
             Ok(v) => v,
             Err(e) => {
-                let mut tmp = QuicBidiStream {
-                    send,
-                    recv,
+                let tmp = QuicBidiStream {
+                    send: Some(send),
+                    recv: Some(recv),
                     conn: self.conn.clone(),
                     endpoint: None,
                     uni_abort: None,
                     keep: None,
                     owns_conn: false,
                 };
-                let _ = tmp.send.reset(1u32.into());
-                let _ = tmp.recv.stop(1u32.into());
+                tmp.abort_reset();
                 return Err(e);
             }
         };
@@ -652,8 +817,8 @@ impl Hy2ClientSession {
         let keep: Arc<dyn Send + Sync> = Arc::clone(self) as Arc<dyn Send + Sync>;
         Ok((
             QuicBidiStream {
-                send,
-                recv,
+                send: Some(send),
+                recv: Some(recv),
                 conn: self.conn.clone(),
                 endpoint: None,
                 uni_abort: None,
@@ -683,17 +848,17 @@ pub async fn hy2_connect_session(
     };
 
     let connecting = quic_ep.connect(remote_addr, &sni).map_err(|e| {
-        quic_ep.close(H3_NO_ERROR.into(), b"connect err");
+        quic_ep.close(H3_NO_ERROR.into(), b"");
         e.to_string()
     })?;
     let conn = match tokio::time::timeout(Duration::from_secs(8), connecting).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            quic_ep.close(H3_NO_ERROR.into(), b"handshake err");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err(format!("hy2 connect: {}", e));
         }
         Err(_) => {
-            quic_ep.close(H3_NO_ERROR.into(), b"timeout");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             return Err("hy2 connect timeout".to_string());
         }
     };
@@ -766,13 +931,13 @@ pub async fn hy2_connect_session(
             if let Some(ab) = maybe_abort {
                 ab.abort();
             }
-            conn.close(H3_NO_ERROR.into(), b"handshake err");
-            quic_ep.close(H3_NO_ERROR.into(), b"handshake err");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             Err(err)
         }
         Err(_) => {
-            conn.close(H3_NO_ERROR.into(), b"handshake timeout");
-            quic_ep.close(H3_NO_ERROR.into(), b"handshake timeout");
+            conn.close(H3_NO_ERROR.into(), b"");
+            quic_ep.close(H3_NO_ERROR.into(), b"");
             Err("hy2 protocol handshake timeout".to_string())
         }
     }
@@ -847,8 +1012,8 @@ impl Hy2ServerSession {
         let keep: Arc<dyn Send + Sync> =
             Arc::new((Arc::clone(self), guard)) as Arc<dyn Send + Sync>;
         Ok(Box::new(QuicBidiStream {
-            send,
-            recv,
+            send: Some(send),
+            recv: Some(recv),
             conn: self.conn.clone(),
             endpoint: None,
             uni_abort: None,
@@ -900,6 +1065,18 @@ pub async fn hy2_accept_authenticated(
             .map(|(_, v)| v == "1")
             .unwrap_or(false);
         if method != "POST" || path != "/auth" || auth_val.is_empty() {
+            let len_str = H3_MASQUERADE_404_HTML.len().to_string();
+            let resp = encode_qpack_field_section(&[
+                (":status", "404"),
+                ("server", "nginx"),
+                ("content-type", "text/html; charset=utf-8"),
+                ("content-length", &len_str),
+            ]);
+            let _ = write_h3_frame(&mut auth_send, H3_FRAME_HEADERS, &resp).await;
+            if method != "HEAD" {
+                let _ = write_h3_data_frame(&mut auth_send, H3_MASQUERADE_404_HTML).await;
+            }
+            let _ = auth_send.finish();
             return Err((
                 Some(uni_abort),
                 "invalid hysteria2 auth request".to_string(),
@@ -918,8 +1095,15 @@ pub async fn hy2_accept_authenticated(
         let binding = match matched_binding {
             Some(b) => b,
             None => {
-                let resp = encode_qpack_field_section(&[(":status", "404")]);
+                let len_str = H3_MASQUERADE_404_HTML.len().to_string();
+                let resp = encode_qpack_field_section(&[
+                    (":status", "404"),
+                    ("server", "nginx"),
+                    ("content-type", "text/html; charset=utf-8"),
+                    ("content-length", &len_str),
+                ]);
                 let _ = write_h3_frame(&mut auth_send, H3_FRAME_HEADERS, &resp).await;
+                let _ = write_h3_data_frame(&mut auth_send, H3_MASQUERADE_404_HTML).await;
                 let _ = auth_send.finish();
                 return Err((Some(uni_abort), "hysteria2 auth uuid mismatch".to_string()));
             }
@@ -954,11 +1138,17 @@ pub async fn hy2_accept_authenticated(
             if let Some(ab) = maybe_abort {
                 ab.abort();
             }
-            conn.close(H3_NO_ERROR.into(), b"reject");
+            // Give masquerade HTTP/3 404 frames a brief moment to flush naturally before closing
+            // with an empty RFC 9114 H3_NO_ERROR reason phrase (indistinguishable from real H3).
+            let conn_c = conn.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                conn_c.close(H3_NO_ERROR.into(), b"");
+            });
             Err(err)
         }
         Err(_) => {
-            conn.close(H3_NO_ERROR.into(), b"timeout");
+            conn.close(H3_NO_ERROR.into(), b"");
             Err("hy2 accept timeout".to_string())
         }
     }
@@ -1015,8 +1205,8 @@ pub async fn hy2_accept_tcp_stream(
     let keep: Arc<dyn Send + Sync> = Arc::clone(sess) as Arc<dyn Send + Sync>;
     Ok((
         Box::new(QuicBidiStream {
-            send,
-            recv,
+            send: Some(send),
+            recv: Some(recv),
             conn: sess.conn.clone(),
             endpoint: None,
             uni_abort: None,
@@ -1203,10 +1393,20 @@ async fn start_h3_control_streams(
     conn: &quinn::Connection,
 ) -> Result<tokio::task::AbortHandle, (Option<tokio::task::AbortHandle>, String)> {
     let mut uni = conn.open_uni().await.map_err(|e| (None, e.to_string()))?;
-    let mut buf = Vec::with_capacity(8);
+    // Populate realistic RFC 9114 HTTP/3 SETTINGS (`QPACK_MAX_TABLE_CAPACITY=0`,
+    // `MAX_FIELD_SECTION_SIZE=65536`, `QPACK_BLOCKED_STREAMS=0`) instead of an empty 0-byte frame.
+    let mut settings = Vec::with_capacity(12);
+    append_varint(&mut settings, 0x01);
+    append_varint(&mut settings, 0);
+    append_varint(&mut settings, 0x06);
+    append_varint(&mut settings, 65536);
+    append_varint(&mut settings, 0x07);
+    append_varint(&mut settings, 0);
+    let mut buf = Vec::with_capacity(8 + settings.len());
     append_varint(&mut buf, H3_STREAM_TYPE_CONTROL);
     append_varint(&mut buf, H3_FRAME_SETTINGS);
-    append_varint(&mut buf, 0);
+    append_varint(&mut buf, settings.len() as u64);
+    buf.extend_from_slice(&settings);
     uni.write_all(&buf).await.map_err(|e| (None, e.to_string()))?;
 
     let conn_clone = conn.clone();
@@ -1243,6 +1443,13 @@ pub async fn read_h3_headers_decoded(
 pub async fn write_h3_data_frame(send: &mut quinn::SendStream, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
+    }
+    if data.len() <= 16384 {
+        let mut combined = Vec::with_capacity(10 + data.len());
+        append_varint(&mut combined, H3_FRAME_DATA);
+        append_varint(&mut combined, data.len() as u64);
+        combined.extend_from_slice(data);
+        return send.write_all(&combined).await.map_err(io::Error::from);
     }
     let mut hdr = Vec::with_capacity(16);
     append_varint(&mut hdr, H3_FRAME_DATA);
@@ -1442,38 +1649,23 @@ impl AsyncRead for H3BodyStream {
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Pending => return Poll::Pending,
                     }
-                } else if buf.remaining() <= this.rem_payload {
-                    let before = buf.filled().len();
-                    match Pin::new(&mut this.recv).poll_read(cx, buf) {
+                } else {
+                    let mut sub = buf.take(this.rem_payload);
+                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
                         Poll::Ready(Ok(())) => {
-                            let n = buf.filled().len() - before;
+                            let n = sub.filled().len();
                             if n == 0 {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "EOF inside H3 DATA frame",
                                 )));
                             }
-                            this.rem_payload -= n;
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                } else {
-                    let mut scratch = [0u8; 32768];
-                    let cap = this.rem_payload.min(scratch.len()).min(buf.remaining());
-                    let mut sub = ReadBuf::new(&mut scratch[..cap]);
-                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
-                        Poll::Ready(Ok(())) => {
-                            let filled = sub.filled();
-                            if filled.is_empty() {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "EOF inside H3 DATA frame",
-                                )));
+                            // SAFETY: `sub` is a `Take` view over `buf`'s unfilled region and just initialized `n` bytes.
+                            unsafe {
+                                buf.assume_init(n);
                             }
-                            this.rem_payload -= filled.len();
-                            buf.put_slice(filled);
+                            buf.advance(n);
+                            this.rem_payload -= n;
                             return Poll::Ready(Ok(()));
                         }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1567,6 +1759,163 @@ impl AsyncRead for H3BodyStream {
 }
 
 impl AsyncWrite for H3BodyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_pos < this.write_buf.len() {
+            match this.poll_drain_write(cx) {
+                Poll::Ready(Ok(())) => {
+                    if this.pending_write_len > 0 {
+                        let written = std::mem::replace(&mut this.pending_write_len, 0);
+                        return Poll::Ready(Ok(written));
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    this.pending_write_len = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let n = buf.len().min(65520);
+        this.write_buf.clear();
+        this.write_pos = 0;
+        this.pending_write_len = n;
+        append_varint(&mut this.write_buf, H3_FRAME_DATA);
+        append_varint(&mut this.write_buf, n as u64);
+        this.write_buf.extend_from_slice(&buf[..n]);
+        match this.poll_drain_write(cx) {
+            Poll::Ready(Ok(())) => {
+                let written = std::mem::replace(&mut this.pending_write_len, 0);
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_drain_write(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        this.pending_write_len = 0;
+        let Some(ref mut send) = this.send else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(send).poll_flush(cx).map_err(io::Error::from)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_drain_write(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        this.pending_write_len = 0;
+        if let Some(ref mut send) = this.send {
+            let _ = send.finish();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub struct H3BodyReadHalf {
+    inner: H3BodyStream,
+    _shared: Arc<(quinn::Connection, Option<Box<dyn Send + Sync>>)>,
+}
+
+pub struct H3BodyWriteHalf {
+    send: Option<quinn::SendStream>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    pending_write_len: usize,
+    _shared: Arc<(quinn::Connection, Option<Box<dyn Send + Sync>>)>,
+}
+
+impl H3BodyStream {
+    pub fn into_split(mut self) -> (H3BodyReadHalf, H3BodyWriteHalf) {
+        let send = self.send.take();
+        let write_buf = std::mem::take(&mut self.write_buf);
+        let write_pos = std::mem::replace(&mut self.write_pos, 0);
+        let pending_write_len = std::mem::replace(&mut self.pending_write_len, 0);
+        let keep = self._keep.take();
+        let shared = Arc::new((self._conn.clone(), keep));
+        (
+            H3BodyReadHalf {
+                inner: self,
+                _shared: shared.clone(),
+            },
+            H3BodyWriteHalf {
+                send,
+                write_buf,
+                write_pos,
+                pending_write_len,
+                _shared: shared,
+            },
+        )
+    }
+}
+
+impl AsyncRead for H3BodyReadHalf {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl H3BodyWriteHalf {
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(ref mut send) = self.send else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "H3 stream is read-only",
+            )));
+        };
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut *send)
+                .poll_write(cx, &self.write_buf[self.write_pos..])
+                .map_err(io::Error::from)
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "H3 send stream write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H3BodyWriteHalf {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1933,9 +2282,24 @@ fn decode_qpack_string(
 
 pub(crate) fn encode_qpack_field_section(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = vec![0x00, 0x00];
-    for (name, value) in headers {
-        let nb = name.to_ascii_lowercase();
-        let nb = nb.as_bytes();
+    for &(name, value) in headers {
+        let lower_cow = name.to_ascii_lowercase();
+        let nb_str = lower_cow.as_str();
+        if let Some(exact_idx) = QPACK_STATIC_TABLE
+            .iter()
+            .position(|&(k, v)| k == nb_str && v == value)
+        {
+            encode_prefixed_int(&mut out, 0xc0, 6, exact_idx);
+            continue;
+        }
+        if let Some(name_idx) = QPACK_STATIC_TABLE.iter().position(|&(k, _)| k == nb_str) {
+            let vb = value.as_bytes();
+            encode_prefixed_int(&mut out, 0x50, 4, name_idx);
+            encode_prefixed_int(&mut out, 0x00, 7, vb.len());
+            out.extend_from_slice(vb);
+            continue;
+        }
+        let nb = nb_str.as_bytes();
         let vb = value.as_bytes();
         encode_prefixed_int(&mut out, 0x20, 3, nb.len());
         out.extend_from_slice(nb);

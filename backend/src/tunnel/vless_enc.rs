@@ -9,6 +9,7 @@ use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768};
+use bytes::BytesMut;
 use parking_lot::Mutex;
 use ring::aead::{
     Aad as RingAad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305,
@@ -17,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::task::AbortHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::BoxStream;
+use super::{BoxRead, BoxStream, BoxWrite};
 
 pub type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
@@ -495,7 +496,7 @@ pub struct ServerInstance {
     nfs_pkeys_bytes: Vec<Vec<u8>>,
     hash32s: Vec<[u8; 32]>,
     relays_length: usize,
-    xor_mode: u32,
+    random_xor: bool,
     seconds_from: i64,
     seconds_to: i64,
     padding: Padding,
@@ -544,7 +545,7 @@ impl ServerInstance {
             nfs_pkeys_bytes,
             hash32s,
             relays_length,
-            xor_mode: spec.xor,
+            random_xor: spec.random_xor,
             seconds_from: spec.from,
             seconds_to: spec.to,
             padding: parse_padding_spec(&spec.padding)?,
@@ -574,28 +575,29 @@ impl ServerInstance {
                 ServerKey::X25519(..) => X25519_LEN,
                 ServerKey::MlKem(..) => MLKEM768_CT_LEN,
             };
-            if self.xor_mode > 0 {
-                new_ctr(&self.nfs_pkeys_bytes[j], &iv)
-                    .apply_keystream(&mut relays[pos..pos + index]);
-            }
+            new_ctr(&self.nfs_pkeys_bytes[j], &iv).apply_keystream(&mut relays[pos..pos + index]);
             match key {
                 ServerKey::X25519(sk, _) => {
                     let peer: [u8; 32] = relays[pos..pos + X25519_LEN].try_into().unwrap();
                     if peer[31] > 127 {
+                        drain_invalid_probe(&mut stream).await;
                         return Err("X25519 public key high bit set".to_string());
                     }
                     let shared = sk.diffie_hellman(&PublicKey::from(peer));
                     if shared.as_bytes().iter().all(|&b| b == 0) {
+                        drain_invalid_probe(&mut stream).await;
                         return Err("X25519 low-order point".to_string());
                     }
                     nfs_key = shared.to_bytes().to_vec();
                 }
                 ServerKey::MlKem(dk, _) => {
-                    nfs_key = dk
-                        .decapsulate_slice(&relays[pos..pos + MLKEM768_CT_LEN])
-                        .map_err(|_| "ML-KEM decapsulation failed".to_string())?
-                        .as_slice()
-                        .to_vec();
+                    nfs_key = match dk.decapsulate_slice(&relays[pos..pos + MLKEM768_CT_LEN]) {
+                        Ok(ss) => ss.as_slice().to_vec(),
+                        Err(_) => {
+                            drain_invalid_probe(&mut stream).await;
+                            return Err("ML-KEM decapsulation failed".to_string());
+                        }
+                    };
                 }
             }
             if j == n - 1 {
@@ -605,6 +607,7 @@ impl ServerInstance {
             let hash_pos = pos + index;
             lc.apply_keystream(&mut relays[hash_pos..hash_pos + 32]);
             if relays[hash_pos..hash_pos + 32] != self.hash32s[j + 1] {
+                drain_invalid_probe(&mut stream).await;
                 return Err("unexpected relay hash32".to_string());
             }
             last_ctr = Some(lc);
@@ -622,9 +625,13 @@ impl ServerInstance {
             Err(()) => {
                 use_aes = !use_aes;
                 nfs_aead = Aead::new(&iv, &nfs_key, use_aes);
-                nfs_aead
-                    .open(&enc_length)
-                    .map_err(|_| "length AEAD open failed".to_string())?
+                match nfs_aead.open(&enc_length) {
+                    Ok(d) => d,
+                    Err(()) => {
+                        drain_invalid_probe(&mut stream).await;
+                        return Err("length AEAD open failed".to_string());
+                    }
+                }
             }
         };
         let length = decode_length(&dec[..2]);
@@ -635,6 +642,7 @@ impl ServerInstance {
         }
 
         if length < MLKEM768_EK_LEN + X25519_LEN + TAG_LEN {
+            drain_invalid_probe(&mut stream).await;
             return Err("PFS key exchange too short".to_string());
         }
         let mut enc_pfs = vec![0u8; length];
@@ -642,9 +650,13 @@ impl ServerInstance {
             .read_exact(&mut enc_pfs)
             .await
             .map_err(|e| e.to_string())?;
-        let client_pfs = nfs_aead
-            .open(&enc_pfs)
-            .map_err(|_| "client PFS AEAD open failed".to_string())?;
+        let client_pfs = match nfs_aead.open(&enc_pfs) {
+            Ok(p) => p,
+            Err(()) => {
+                drain_invalid_probe(&mut stream).await;
+                return Err("client PFS AEAD open failed".to_string());
+            }
+        };
         let ek_arr: &[u8; MLKEM768_EK_LEN] = client_pfs[..MLKEM768_EK_LEN]
             .try_into()
             .map_err(|_| "bad client ML-KEM key".to_string())?;
@@ -754,7 +766,7 @@ impl ServerInstance {
             tokio::try_join!(write_fut, read_pad_fut)?;
         }
 
-        let (write_ctr, read_ctr) = if self.xor_mode == 2 {
+        let (write_ctr, read_ctr) = if self.random_xor {
             (
                 Some(new_ctr(&united_key, &ticket)),
                 Some(new_ctr(&united_key, &iv)),
@@ -774,7 +786,7 @@ impl ServerInstance {
                 peer_padding_len: 0,
                 write_ctr,
                 read_ctr,
-                xor: self.xor_mode == 2,
+                xor: self.random_xor,
                 reset_cache: None,
             },
         ))
@@ -844,7 +856,7 @@ impl ServerInstance {
         let aead = Aead::new(&pre_write, &united_key, use_aes);
         let peer_aead = Aead::new(&enc_ticket, &united_key, use_aes);
 
-        let (write_ctr, read_ctr) = if self.xor_mode == 2 {
+        let (write_ctr, read_ctr) = if self.random_xor {
             let sr: [u8; 16] = pre_write[..16].try_into().unwrap();
             (
                 Some(new_ctr(&united_key, &sr)),
@@ -865,7 +877,7 @@ impl ServerInstance {
                 peer_padding_len: 0,
                 write_ctr,
                 read_ctr,
-                xor: self.xor_mode == 2,
+                xor: self.random_xor,
                 reset_cache: None,
             },
         ))
@@ -889,7 +901,7 @@ pub struct ClientInstance {
     nfs_keys_bytes: Vec<Vec<u8>>,
     hash32s: Vec<[u8; 32]>,
     relays_length: usize,
-    xor_mode: u32,
+    random_xor: bool,
     seconds: u32,
     padding: Padding,
     use_aes: bool,
@@ -929,7 +941,7 @@ impl ClientInstance {
             nfs_keys_bytes: spec.keys,
             hash32s,
             relays_length,
-            xor_mode: spec.xor,
+            random_xor: spec.random_xor,
             seconds: spec.seconds,
             padding: parse_padding_spec(&spec.padding)?,
             use_aes: true,
@@ -1000,10 +1012,7 @@ impl ClientInstance {
                     MLKEM768_CT_LEN
                 }
             };
-            if self.xor_mode > 0 {
-                new_ctr(&self.nfs_keys_bytes[j], &iv)
-                    .apply_keystream(&mut relays[pos..pos + index]);
-            }
+            new_ctr(&self.nfs_keys_bytes[j], &iv).apply_keystream(&mut relays[pos..pos + index]);
             if let Some(lc) = last_ctr.as_mut() {
                 lc.apply_keystream(&mut relays[pos..pos + 32]);
             }
@@ -1041,7 +1050,7 @@ impl ClientInstance {
 
                 let united_key = concat(&pfs_key, &nfs_key);
                 let aead = Aead::new(&enc_ticket, &united_key, use_aes);
-                let write_ctr = (self.xor_mode == 2).then(|| new_ctr(&united_key, &iv));
+                let write_ctr = self.random_xor.then(|| new_ctr(&united_key, &iv));
 
                 return Ok(spawn_relay(
                     stream,
@@ -1054,7 +1063,7 @@ impl ClientInstance {
                         peer_padding_len: 0,
                         write_ctr,
                         read_ctr: None,
-                        xor: self.xor_mode == 2,
+                        xor: self.random_xor,
                         reset_cache: Some((Arc::clone(&self.cache), pfs_key)),
                     },
                 ));
@@ -1157,7 +1166,7 @@ impl ClientInstance {
             .map_err(|_| "padding length AEAD open failed".to_string())?;
         let peer_padding_len = decode_length(&dec_len[..2]);
 
-        let (write_ctr, read_ctr) = if self.xor_mode == 2 {
+        let (write_ctr, read_ctr) = if self.random_xor {
             let ticket_iv: [u8; 16] = ticket[..16].try_into().unwrap();
             (
                 Some(new_ctr(&united_key, &iv)),
@@ -1178,7 +1187,7 @@ impl ClientInstance {
                 peer_padding_len,
                 write_ctr,
                 read_ctr,
-                xor: self.xor_mode == 2,
+                xor: self.random_xor,
                 reset_cache: None,
             },
         ))
@@ -1259,6 +1268,24 @@ impl AsyncWrite for TaskedDuplex {
     }
 }
 
+async fn drain_invalid_probe(stream: &mut BoxStream) {
+    let rnd = random_array::<4>();
+    let target_bytes = 64 + (u16::from_be_bytes([rnd[0], rnd[1]]) as usize % 961);
+    let wait_ms = 25 + (u16::from_be_bytes([rnd[2], rnd[3]]) as u64 % 71);
+    let mut sink = [0u8; 256];
+    let mut rem = target_bytes;
+    let _ = tokio::time::timeout(Duration::from_millis(wait_ms), async {
+        while rem > 0 {
+            let cap = rem.min(sink.len());
+            match stream.read(&mut sink[..cap]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rem -= n,
+            }
+        }
+    })
+    .await;
+}
+
 fn spawn_relay(stream: BoxStream, dp: DataPhase) -> BoxStream {
     let DataPhase {
         aead,
@@ -1272,56 +1299,99 @@ fn spawn_relay(stream: BoxStream, dp: DataPhase) -> BoxStream {
         xor,
         reset_cache,
     } = dp;
+    let shared_key: Arc<[u8]> = Arc::from(united_key);
     Box::new(VlessEncStream {
         inner: stream,
-        aead,
-        peer_aead,
-        united_key,
-        use_aes,
-        pre_write,
-        peer_padding_len,
-        write_ctr,
-        read_ctr,
-        xor,
-        reset_cache,
-        first_record_ok: false,
-        pending_rec_hdr: None,
-        read_raw_buf: Vec::with_capacity(65536),
-        read_raw_pos: 0,
-        read_plain_buf: Vec::with_capacity(32768),
-        read_plain_pos: 0,
-        write_buf: Vec::with_capacity(65536 + 128),
-        write_pos: 0,
-        pending_write_len: 0,
-        eof: false,
+        rd: VlessEncReadState {
+            peer_aead,
+            united_key: shared_key.clone(),
+            use_aes,
+            peer_padding_len,
+            read_ctr,
+            xor,
+            reset_cache,
+            first_record_ok: false,
+            pending_rec_hdr: None,
+            read_raw_buf: BytesMut::with_capacity(65664),
+            read_raw_pos: 0,
+            read_plain_buf: Vec::with_capacity(32768),
+            read_plain_pos: 0,
+            eof: false,
+        },
+        wr: VlessEncWriteState {
+            aead,
+            united_key: shared_key,
+            use_aes,
+            pre_write,
+            write_ctr,
+            write_buf: Vec::with_capacity(65536 + 128),
+            write_pos: 0,
+            pending_write_len: 0,
+        },
     })
 }
 
-struct VlessEncStream {
+pub(crate) struct VlessEncStream {
     inner: BoxStream,
-    aead: Aead,
+    rd: VlessEncReadState,
+    wr: VlessEncWriteState,
+}
+
+pub(crate) struct VlessEncReadHalf {
+    inner: BoxRead,
+    rd: VlessEncReadState,
+}
+
+pub(crate) struct VlessEncWriteHalf {
+    inner: BoxWrite,
+    wr: VlessEncWriteState,
+}
+
+impl VlessEncStream {
+    pub(crate) fn into_split(self) -> (VlessEncReadHalf, VlessEncWriteHalf) {
+        let (r, w) = super::split_box_stream(self.inner);
+        (
+            VlessEncReadHalf {
+                inner: r,
+                rd: self.rd,
+            },
+            VlessEncWriteHalf {
+                inner: w,
+                wr: self.wr,
+            },
+        )
+    }
+}
+
+struct VlessEncReadState {
     peer_aead: Option<Aead>,
-    united_key: Vec<u8>,
+    united_key: Arc<[u8]>,
     use_aes: bool,
-    pre_write: Vec<u8>,
     peer_padding_len: usize,
-    write_ctr: Option<Aes256Ctr>,
     read_ctr: Option<Aes256Ctr>,
     xor: bool,
     reset_cache: Option<(Arc<Mutex<TicketCache>>, Vec<u8>)>,
     first_record_ok: bool,
     pending_rec_hdr: Option<([u8; 5], usize)>,
-    read_raw_buf: Vec<u8>,
+    read_raw_buf: BytesMut,
     read_raw_pos: usize,
     read_plain_buf: Vec<u8>,
     read_plain_pos: usize,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    pending_write_len: usize,
     eof: bool,
 }
 
-impl VlessEncStream {
+struct VlessEncWriteState {
+    aead: Aead,
+    united_key: Arc<[u8]>,
+    use_aes: bool,
+    pre_write: Vec<u8>,
+    write_ctr: Option<Aes256Ctr>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    pending_write_len: usize,
+}
+
+impl VlessEncReadState {
     fn invalidate_cache(&mut self) {
         if let Some((ref cache, ref expected_pfs)) = self.reset_cache {
             let mut guard = cache.lock();
@@ -1331,9 +1401,212 @@ impl VlessEncStream {
         }
     }
 
-    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_read_with<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut R,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut produced = false;
+        loop {
+            if self.read_plain_pos < self.read_plain_buf.len() {
+                let avail = &self.read_plain_buf[self.read_plain_pos..];
+                let to_copy = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..to_copy]);
+                self.read_plain_pos += to_copy;
+                if self.read_plain_pos >= self.read_plain_buf.len() {
+                    self.read_plain_buf.clear();
+                    self.read_plain_pos = 0;
+                }
+                produced = true;
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.peer_aead.is_none() {
+                let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
+                if raw_avail >= 16 {
+                    let mut sr = [0u8; 16];
+                    sr.copy_from_slice(
+                        &self.read_raw_buf[self.read_raw_pos..self.read_raw_pos + 16],
+                    );
+                    self.read_raw_pos += 16;
+                    if self.xor {
+                        self.read_ctr = Some(new_ctr(&self.united_key, &sr));
+                    }
+                    self.peer_aead = Some(Aead::new(&sr, &self.united_key, self.use_aes));
+                    if self.read_raw_pos == self.read_raw_buf.len() {
+                        self.read_raw_buf.clear();
+                        self.read_raw_pos = 0;
+                    }
+                }
+            }
+
+            if self.peer_aead.is_some() && self.peer_padding_len > 0 {
+                let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
+                if raw_avail >= self.peer_padding_len {
+                    let plen = self.peer_padding_len;
+                    let start = self.read_raw_pos;
+                    self.read_raw_pos += plen;
+                    self.peer_padding_len = 0;
+                    if self
+                        .peer_aead
+                        .as_mut()
+                        .unwrap()
+                        .open_ad_slice(&mut self.read_raw_buf[start..start + plen], &[])
+                        .is_err()
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vless-encryption: server padding open failed",
+                        )));
+                    }
+                    if self.read_raw_pos == self.read_raw_buf.len() {
+                        self.read_raw_buf.clear();
+                        self.read_raw_pos = 0;
+                    }
+                }
+            }
+
+            if self.peer_aead.is_some() && self.peer_padding_len == 0 {
+                if self.pending_rec_hdr.is_none() {
+                    let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
+                    if raw_avail >= 5 {
+                        let mut hdr = [0u8; 5];
+                        hdr.copy_from_slice(
+                            &self.read_raw_buf[self.read_raw_pos..self.read_raw_pos + 5],
+                        );
+                        self.read_raw_pos += 5;
+                        if let Some(ctr) = self.read_ctr.as_mut() {
+                            ctr.apply_keystream(&mut hdr);
+                        }
+                        match decode_header(&hdr) {
+                            Ok(l) => {
+                                self.pending_rec_hdr = Some((hdr, l));
+                            }
+                            Err(e) => {
+                                if !self.first_record_ok {
+                                    self.invalidate_cache();
+                                }
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((hdr, body_len)) = self.pending_rec_hdr {
+                    let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
+                    if raw_avail >= body_len {
+                        self.pending_rec_hdr = None;
+                        let rec_start = self.read_raw_pos;
+                        let rec_end = rec_start + body_len;
+                        self.read_raw_pos = rec_end;
+                        let rekey = self.peer_aead.as_ref().unwrap().is_exhausted().then(|| {
+                            let mut ctx = Vec::with_capacity(5 + body_len);
+                            ctx.extend_from_slice(&hdr);
+                            ctx.extend_from_slice(&self.read_raw_buf[rec_start..rec_end]);
+                            Aead::new(&ctx, &self.united_key, self.use_aes)
+                        });
+                        let Ok(plain_len) = self
+                            .peer_aead
+                            .as_mut()
+                            .unwrap()
+                            .open_ad_slice(&mut self.read_raw_buf[rec_start..rec_end], &hdr)
+                        else {
+                            if !self.first_record_ok {
+                                self.invalidate_cache();
+                            }
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "vless-encryption: record AEAD open failed",
+                            )));
+                        };
+                        self.first_record_ok = true;
+                        if let Some(next) = rekey {
+                            self.peer_aead = Some(next);
+                        }
+                        if plain_len > 0 {
+                            let plain_slice = &self.read_raw_buf[rec_start..rec_start + plain_len];
+                            let direct = plain_slice.len().min(buf.remaining());
+                            if direct > 0 {
+                                buf.put_slice(&plain_slice[..direct]);
+                                produced = true;
+                            }
+                            if direct < plain_slice.len() {
+                                self.read_plain_buf.clear();
+                                self.read_plain_buf
+                                    .extend_from_slice(&plain_slice[direct..]);
+                                self.read_plain_pos = 0;
+                            }
+                        }
+                        if self.read_raw_pos == self.read_raw_buf.len() {
+                            self.read_raw_buf.clear();
+                            self.read_raw_pos = 0;
+                        }
+                        if buf.remaining() == 0 || self.read_plain_pos < self.read_plain_buf.len()
+                        {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if produced {
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.read_raw_pos > 0 {
+                let _ = self.read_raw_buf.split_to(self.read_raw_pos);
+                self.read_raw_pos = 0;
+            }
+            if self.read_raw_buf.capacity() - self.read_raw_buf.len() < 16384 {
+                self.read_raw_buf.reserve(65664);
+            }
+
+            match tokio_util::io::poll_read_buf(Pin::new(inner), cx, &mut self.read_raw_buf) {
+                Poll::Ready(Ok(0)) => {
+                    self.eof = true;
+                    if !self.first_record_ok {
+                        self.invalidate_cache();
+                    }
+                    if self.peer_aead.is_none()
+                        || self.peer_padding_len > 0
+                        || self.pending_rec_hdr.is_some()
+                        || self.read_raw_pos < self.read_raw_buf.len()
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "vless-encryption: record truncated on EOF",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => {
+                    if !self.first_record_ok {
+                        self.invalidate_cache();
+                    }
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl VlessEncWriteState {
+    fn poll_drain_write<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         while self.write_pos < self.write_buf.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+            match Pin::new(&mut *inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -1354,234 +1627,23 @@ impl VlessEncStream {
         }
         Poll::Ready(Ok(()))
     }
-}
 
-impl AsyncRead for VlessEncStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let mut produced = false;
-        loop {
-            if this.read_plain_pos < this.read_plain_buf.len() {
-                let avail = &this.read_plain_buf[this.read_plain_pos..];
-                let to_copy = avail.len().min(buf.remaining());
-                buf.put_slice(&avail[..to_copy]);
-                this.read_plain_pos += to_copy;
-                if this.read_plain_pos >= this.read_plain_buf.len() {
-                    this.read_plain_buf.clear();
-                    this.read_plain_pos = 0;
-                }
-                produced = true;
-                if buf.remaining() == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-
-            if this.peer_aead.is_none() {
-                let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
-                if raw_avail >= 16 {
-                    let mut sr = [0u8; 16];
-                    sr.copy_from_slice(
-                        &this.read_raw_buf[this.read_raw_pos..this.read_raw_pos + 16],
-                    );
-                    this.read_raw_pos += 16;
-                    if this.xor {
-                        this.read_ctr = Some(new_ctr(&this.united_key, &sr));
-                    }
-                    this.peer_aead = Some(Aead::new(&sr, &this.united_key, this.use_aes));
-                    if this.read_raw_pos == this.read_raw_buf.len() {
-                        this.read_raw_buf.clear();
-                        this.read_raw_pos = 0;
-                    }
-                }
-            }
-
-            if this.peer_aead.is_some() && this.peer_padding_len > 0 {
-                let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
-                if raw_avail >= this.peer_padding_len {
-                    let plen = this.peer_padding_len;
-                    let start = this.read_raw_pos;
-                    this.read_raw_pos += plen;
-                    this.peer_padding_len = 0;
-                    if this
-                        .peer_aead
-                        .as_mut()
-                        .unwrap()
-                        .open_ad_slice(&mut this.read_raw_buf[start..start + plen], &[])
-                        .is_err()
-                    {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "vless-encryption: server padding open failed",
-                        )));
-                    }
-                    if this.read_raw_pos == this.read_raw_buf.len() {
-                        this.read_raw_buf.clear();
-                        this.read_raw_pos = 0;
-                    }
-                }
-            }
-
-            if this.peer_aead.is_some() && this.peer_padding_len == 0 {
-                if this.pending_rec_hdr.is_none() {
-                    let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
-                    if raw_avail >= 5 {
-                        let mut hdr = [0u8; 5];
-                        hdr.copy_from_slice(
-                            &this.read_raw_buf[this.read_raw_pos..this.read_raw_pos + 5],
-                        );
-                        this.read_raw_pos += 5;
-                        if let Some(ctr) = this.read_ctr.as_mut() {
-                            ctr.apply_keystream(&mut hdr);
-                        }
-                        match decode_header(&hdr) {
-                            Ok(l) => {
-                                this.pending_rec_hdr = Some((hdr, l));
-                            }
-                            Err(e) => {
-                                if !this.first_record_ok {
-                                    this.invalidate_cache();
-                                }
-                                return Poll::Ready(Err(e));
-                            }
-                        }
-                    }
-                }
-
-                if let Some((hdr, body_len)) = this.pending_rec_hdr {
-                    let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
-                    if raw_avail >= body_len {
-                        this.pending_rec_hdr = None;
-                        let rec_start = this.read_raw_pos;
-                        let rec_end = rec_start + body_len;
-                        this.read_raw_pos = rec_end;
-                        let rekey = this.peer_aead.as_ref().unwrap().is_exhausted().then(|| {
-                            let mut ctx = Vec::with_capacity(5 + body_len);
-                            ctx.extend_from_slice(&hdr);
-                            ctx.extend_from_slice(&this.read_raw_buf[rec_start..rec_end]);
-                            Aead::new(&ctx, &this.united_key, this.use_aes)
-                        });
-                        let Ok(plain_len) = this
-                            .peer_aead
-                            .as_mut()
-                            .unwrap()
-                            .open_ad_slice(&mut this.read_raw_buf[rec_start..rec_end], &hdr)
-                        else {
-                            if !this.first_record_ok {
-                                this.invalidate_cache();
-                            }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "vless-encryption: record AEAD open failed",
-                            )));
-                        };
-                        this.first_record_ok = true;
-                        if let Some(next) = rekey {
-                            this.peer_aead = Some(next);
-                        }
-                        if plain_len > 0 {
-                            let plain_slice = &this.read_raw_buf[rec_start..rec_start + plain_len];
-                            let direct = plain_slice.len().min(buf.remaining());
-                            if direct > 0 {
-                                buf.put_slice(&plain_slice[..direct]);
-                                produced = true;
-                            }
-                            if direct < plain_slice.len() {
-                                this.read_plain_buf.clear();
-                                this.read_plain_buf
-                                    .extend_from_slice(&plain_slice[direct..]);
-                                this.read_plain_pos = 0;
-                            }
-                        }
-                        if this.read_raw_pos == this.read_raw_buf.len() {
-                            this.read_raw_buf.clear();
-                            this.read_raw_pos = 0;
-                            if this.read_raw_buf.capacity() > 256 * 1024 {
-                                this.read_raw_buf.shrink_to(65536);
-                            }
-                        }
-                        if buf.remaining() == 0 || this.read_plain_pos < this.read_plain_buf.len()
-                        {
-                            return Poll::Ready(Ok(()));
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            if produced {
-                return Poll::Ready(Ok(()));
-            }
-
-            if this.read_raw_pos > 0 {
-                this.read_raw_buf.copy_within(this.read_raw_pos.., 0);
-                let rem = this.read_raw_buf.len() - this.read_raw_pos;
-                this.read_raw_buf.truncate(rem);
-                this.read_raw_pos = 0;
-                if this.read_raw_buf.capacity() > 256 * 1024 && rem < 16384 {
-                    this.read_raw_buf.shrink_to(65536);
-                }
-            }
-
-            let mut tmp = [0u8; 32768];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
-                Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        this.eof = true;
-                        if !this.first_record_ok {
-                            this.invalidate_cache();
-                        }
-                        if this.peer_aead.is_none()
-                            || this.peer_padding_len > 0
-                            || this.pending_rec_hdr.is_some()
-                            || this.read_raw_pos < this.read_raw_buf.len()
-                        {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "vless-encryption: record truncated on EOF",
-                            )));
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.read_raw_buf.extend_from_slice(filled);
-                }
-                Poll::Ready(Err(e)) => {
-                    if !this.first_record_ok {
-                        this.invalidate_cache();
-                    }
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-impl AsyncWrite for VlessEncStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
+    fn poll_write_with<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.write_pos < this.write_buf.len() {
-            match this.poll_drain_write(cx) {
+        if self.write_pos < self.write_buf.len() {
+            match self.poll_drain_write(inner, cx) {
                 Poll::Ready(Ok(())) => {
-                    if this.pending_write_len > 0 {
-                        let written = std::mem::replace(&mut this.pending_write_len, 0);
+                    if self.pending_write_len > 0 {
+                        let written = std::mem::replace(&mut self.pending_write_len, 0);
                         return Poll::Ready(Ok(written));
                     }
                 }
                 Poll::Ready(Err(e)) => {
-                    this.pending_write_len = 0;
+                    self.pending_write_len = 0;
                     return Poll::Ready(Err(e));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -1592,68 +1654,138 @@ impl AsyncWrite for VlessEncStream {
         }
 
         let batch_len = buf.len().min(MAX_WRITE_BATCH);
-        this.write_buf.clear();
-        this.write_pos = 0;
-        this.pending_write_len = batch_len;
-        if !this.pre_write.is_empty() {
-            this.write_buf.extend_from_slice(&this.pre_write);
-            this.pre_write.clear();
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.pending_write_len = batch_len;
+        if !self.pre_write.is_empty() {
+            self.write_buf.extend_from_slice(&self.pre_write);
+            self.pre_write.clear();
         }
         for body in buf[..batch_len].chunks(WRITE_CHUNK) {
             let header = encode_header(body.len() + TAG_LEN);
-            let exhausted = this.aead.is_exhausted();
-            let header_start = this.write_buf.len();
-            this.write_buf.extend_from_slice(&header);
-            this.aead.seal_ad_append(body, &header, &mut this.write_buf);
+            let exhausted = self.aead.is_exhausted();
+            let header_start = self.write_buf.len();
+            self.write_buf.extend_from_slice(&header);
+            self.aead.seal_ad_append(body, &header, &mut self.write_buf);
             if exhausted {
-                let mut ctx = Vec::with_capacity(this.write_buf.len() - header_start);
-                ctx.extend_from_slice(&this.write_buf[header_start..]);
-                this.aead = Aead::new(&ctx, &this.united_key, this.use_aes);
+                let mut ctx = Vec::with_capacity(self.write_buf.len() - header_start);
+                ctx.extend_from_slice(&self.write_buf[header_start..]);
+                self.aead = Aead::new(&ctx, &self.united_key, self.use_aes);
             }
-            if let Some(ctr) = this.write_ctr.as_mut() {
-                ctr.apply_keystream(&mut this.write_buf[header_start..header_start + 5]);
+            if let Some(ctr) = self.write_ctr.as_mut() {
+                ctr.apply_keystream(&mut self.write_buf[header_start..header_start + 5]);
             }
         }
 
-        match this.poll_drain_write(cx) {
+        match self.poll_drain_write(inner, cx) {
             Poll::Ready(Ok(())) => {
-                let written = std::mem::replace(&mut this.pending_write_len, 0);
+                let written = std::mem::replace(&mut self.pending_write_len, 0);
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(e)) => {
-                this.pending_write_len = 0;
+                self.pending_write_len = 0;
                 Poll::Ready(Err(e))
             }
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        match this.poll_drain_write(cx) {
+    fn poll_flush_with<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain_write(inner, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => {
-                this.pending_write_len = 0;
+                self.pending_write_len = 0;
                 return Poll::Ready(Err(e));
             }
             Poll::Pending => return Poll::Pending,
         }
-        this.pending_write_len = 0;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        self.pending_write_len = 0;
+        Pin::new(inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown_with<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain_write(inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                self.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        self.pending_write_len = 0;
+        Pin::new(inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncRead for VlessEncStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.rd.poll_read_with(&mut this.inner, cx, buf)
+    }
+}
+
+impl AsyncWrite for VlessEncStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.wr.poll_write_with(&mut this.inner, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.wr.poll_flush_with(&mut this.inner, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        match this.poll_drain_write(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => {
-                this.pending_write_len = 0;
-                return Poll::Ready(Err(e));
-            }
-            Poll::Pending => return Poll::Pending,
-        }
-        this.pending_write_len = 0;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        this.wr.poll_shutdown_with(&mut this.inner, cx)
+    }
+}
+
+impl AsyncRead for VlessEncReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.rd.poll_read_with(&mut this.inner, cx, buf)
+    }
+}
+
+impl AsyncWrite for VlessEncWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.wr.poll_write_with(&mut this.inner, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.wr.poll_flush_with(&mut this.inner, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.wr.poll_shutdown_with(&mut this.inner, cx)
     }
 }
 
@@ -1709,11 +1841,13 @@ mod tests {
     #[tokio::test]
     async fn vless_enc_stream_fragmented_duplex_flush_and_half_dead_write_error() {
         let (x_dec, x_enc, pq_dec, pq_enc) = crate::tunnel::generate_vless_enc().unwrap();
+        assert!(ServerInstance::from_raw(&pq_dec.replacen(".random.", ".native.", 1)).is_err());
+        assert!(ClientInstance::from_raw(&pq_enc.replacen(".random.", ".native.", 1)).is_err());
         let pairs = [
             (x_dec, x_enc),
             (
-                pq_dec.replacen(".native.", ".random.", 1),
-                pq_enc.replacen(".native.", ".random.", 1),
+                pq_dec.replacen(".random.", ".xorpub.", 1),
+                pq_enc.replacen(".random.", ".xorpub.", 1),
             ),
         ];
         for (dec_raw, enc_raw) in pairs {
@@ -1788,8 +1922,8 @@ mod tests {
     #[tokio::test]
     async fn vless_enc_0rtt_server_restart_invalidates_client_ticket_and_recovers() {
         let (_, _, pq_dec, pq_enc) = crate::tunnel::generate_vless_enc().unwrap();
-        let dec_raw = pq_dec.replacen(".native.", ".xorpub.", 1);
-        let enc_raw = pq_enc.replacen(".native.", ".xorpub.", 1);
+        let dec_raw = pq_dec.replacen(".random.", ".xorpub.", 1);
+        let enc_raw = pq_enc.replacen(".random.", ".xorpub.", 1);
 
         let srv1 = ServerInstance::from_raw(&dec_raw).unwrap().unwrap();
         let cli = ClientInstance::from_raw(&enc_raw).unwrap().unwrap();

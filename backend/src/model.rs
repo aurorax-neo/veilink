@@ -878,7 +878,7 @@ pub fn derive_vless_encryption(raw: &str) -> String {
         return String::new();
     }
     match parts[1].as_str() {
-        "native" | "xorpub" | "random" => {}
+        "xorpub" | "random" => {}
         _ => return String::new(),
     }
     let span: Vec<&str> = parts[2].trim_end_matches('s').splitn(2, '-').collect();

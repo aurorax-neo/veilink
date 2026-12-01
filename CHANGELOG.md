@@ -8,6 +8,32 @@ Release。
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-01
+
+### Stability & Long-Lived Tunnel Resilience
+
+- **根治全协议 SSH 静默断流与单向半关误杀**（`tunnel/mod.rs`）：
+  - 将已建立双向 TCP 应用流的空闲超时由 `5` 分钟（`300s`）提升至 `24` 小时（`86,400,000 ms`），写阻塞超时提升至 `120s`，控制信道读取超时提升至 `45s`，待命流最大存活收敛至 `60s`；拆分双向独立半关跟踪，修复客户端关闭 `stdin`（如管道或 `< /dev/null`）后 `60s` 误杀服务端仍在运行下行流的问题。
+- **修复 `yamux` 连坐断流与空闲载体 SSH 握手卡顿、`smux` 队头死锁及 `h2mux` 保活**（`tunnel/mux_proto.rs`）：
+  - 修复 `SingMuxOpener` 从连接池淘汰或关闭时直接退出驱动协程并杀死整条 `yamux::Connection` 上全部活跃子流的缺陷，改为保持底层连接直至活跃子流归零后优雅关闭；调整 `poll_new_outbound` 优先轮询并立即冲刷开流帧，消除静默载体上 SSH 等服务端先发问候协议的握手挂起。
+  - 将 `smux` 子流接收缓冲由固定 `512` 帧通道重构为严格对齐 `16 MiB` 字节窗口的 `SmuxRecvState` 无阻塞字节队列，慢读子流不再阻塞整条载体读协程；底层读取改为按任意字节推进刷新的 `75s` 惰性超时；为 `h2mux` 与 `XHTTP H2` 补齐随机抖动 `PING` 保活。
+- **加固 `XHTTP` / `QUIC` 弱网韧性与配置热重载平滑排空**（`tunnel/xhttp.rs` / `tunnel/hysteria2.rs` / `tunnel/mod.rs`）：
+  - 已配对 `XHTTP` 会话空闲寿命提升至 `24` 小时；`packet-up` 上行改为 `6` 次指数退避重试（总跨度约 `3.3s`），新增 `PacketSeqWindow` 滑动窗口背压与 `JoinSet` 即时任务回收，彻底杜绝多连接重传滞后引发的乱序窗口溢出及长连接内存增长；修复 `xhttp_h3_open_bi` 误关活跃与健康 QUIC 连接；QUIC 空闲超时放宽至 `60s`、`time_threshold` 调至标准 `1.125`；节点入口改名或缩减 `pool` 改为平滑排空（Graceful Drain），不再切断存量活跃流。
+
+### Protocol Camouflage & Anti-Probing
+
+- **修复 `XTLS Vision` 大记录半包切裸流帧损坏**（`tunnel/vision.rs`）：
+  - 新增 `VisionTlsWriteTracker` 精确追踪内层 TLS `0x17` 记录剩余字节，仅在完整内层记录末尾边界才发出 `VISION_CMD_DIRECT`（`0x02`）切换裸 TCP，杜绝 `> 8,171B` 内层记录分片裸写导致外层 TLS 帧结构损坏。
+- **移除 `VLESS Encryption` 的 `native` 模式，全线去品牌化与统一伪装回包**（`tunnel/mod.rs` / `tunnel/vless_enc.rs` / `model.rs` / `httpapi.rs` / `tunnel/xhttp.rs` / `tunnel/hysteria2.rs` / `NodeEditorDrawer.tsx` / `nodePayload.ts`）：
+  - 彻底移除存在裸公钥/熵特征风险的 `VLESS Encryption` `native` 模式代码与配置支持，仅保留 `random`（默认）与 `xorpub`，并在握手失败时引入随机字节耗尽与时延抖动。
+  - 移除内置证书签发者 `Veilink` 字样、`XHTTP` `X-Veilink-*` 默认头及客户端 `X-Veilink-EOF` 发送、默认 UA 中的异常 `Electron` 标识；清空全部 QUIC `CONNECTION_CLOSE` 明文原因短语；未认证 HTTP/3、明文探测 `VLESS+TLS` 及 `XHTTP` 路由/Padding 异常统一返回标准静态 `404` 响应；全线传输层强制仅启用 `TLS 1.3`；控制流 `PING/PONG` 与 `SMUX_CMD_NOP` 增加 `16..96B` 随机填充与周期抖动；`REALITY` 补齐 `P-256` 协商、Chrome 扩展洗牌、真实长度 GREASE ECH、`<5B`/非 TLS 立即回源 `dest`、`60ms` 证书镜像窗口及 `ML-DSA-65` 大证书槽位自适应。
+
+### Data-Plane Performance
+
+- **重写 `TunnelBbr` 累计交付率采样并实现全链路无锁零拷贝转发**（`tunnel/quic_cc.rs` / `tunnel/mod.rs` / `tunnel/mux_proto.rs` / `tunnel/hysteria2.rs`）：
+  - 修复 `TunnelBbr` 将单次微包 ACK 除以完整 RTT 导致跨洋 BDP 低估 `10–200` 倍及持续大流量卡死 `BbrMode::Drain` 的缺陷，改为基于发送快照的累计交付率采样与 `Drain -> ProbeBw` 保护迁移。
+  - `Traffic` 升级为每映射独立缓存行对齐原子计数、`BandwidthLimiter` 无限速快路径零锁跳过；实现 `10` 类核心热流原生无锁 `into_split`、惰性固定定时器、`64 KiB` 批量合并 `flush`、零管道 `H2DirectStream`（放开 `4 MiB` 发送窗口与 `64 KiB` 帧上限，单流吞吐提升 `20–27%`）、`H3BodyStream` 零拷贝直读及全平台 UDP 缓冲区 `4 MiB -> 512 KiB` 阶梯自适应。
+
 ## [0.7.2] - 2026-12-01
 
 ### Performance & VLESS Protocol Fixes

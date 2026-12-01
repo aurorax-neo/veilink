@@ -730,6 +730,19 @@ where
             }
             x_ss.as_bytes().to_vec()
         }
+        0x0017 => {
+            let Some(ref p256_sk) = hello.p256_sk else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Server selected secp256r1 without client P-256 share",
+                ));
+            };
+            let peer_pk = p256::PublicKey::from_sec1_bytes(&sh.key_share_bytes).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid secp256r1 key share")
+            })?;
+            let shared = p256::ecdh::diffie_hellman(p256_sk.to_nonzero_scalar(), peer_pk.as_affine());
+            shared.raw_secret_bytes().to_vec()
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -749,6 +762,7 @@ where
     let mut verified_ed25519_pub: Option<[u8; 32]> = None;
     let mut fallback_cert_chain: Vec<Vec<u8>> = Vec::new();
     let mut reality_auth_err: Option<io::Error> = None;
+    let mut negotiated_alpn: Option<String> = None;
     let mut cert_signature_verified = false;
     let mut server_finished_ok = false;
 
@@ -798,6 +812,7 @@ where
 
             match msg_type {
                 0x08 => {
+                    negotiated_alpn = parse_encrypted_extensions_alpn(msg_body);
                     transcript.update(&full_msg);
                 }
                 0x0b => {
@@ -900,7 +915,12 @@ where
         // HTTP camouflage crawl before closing cleanly, matching Xray REALITY client behavior.
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            run_spider_camouflage(&mut tls_stream, cfg, &fallback_cert_chain),
+            run_spider_camouflage(
+                &mut tls_stream,
+                cfg,
+                &fallback_cert_chain,
+                negotiated_alpn.as_deref(),
+            ),
         )
         .await;
         let _ = tls_stream.shutdown().await;
@@ -910,10 +930,38 @@ where
     Ok(tls_stream)
 }
 
+fn parse_encrypted_extensions_alpn(body: &[u8]) -> Option<String> {
+    if body.len() < 2 {
+        return None;
+    }
+    let exts_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2usize;
+    let end = (2 + exts_len).min(body.len());
+    while pos + 4 <= end {
+        let et = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let el = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + el > end {
+            break;
+        }
+        if et == 0x0010 && el >= 3 {
+            let proto_len = body[pos + 2] as usize;
+            if 3 + proto_len <= el {
+                return std::str::from_utf8(&body[pos + 3..pos + 3 + proto_len])
+                    .ok()
+                    .map(|s| s.to_string());
+            }
+        }
+        pos += el;
+    }
+    None
+}
+
 async fn run_spider_camouflage<S: AsyncRead + AsyncWrite + Unpin>(
     tls_stream: &mut RealityTlsStream<S>,
     cfg: &RealityClientConfig,
     cert_chain: &[Vec<u8>],
+    negotiated_alpn: Option<&str>,
 ) -> io::Result<()> {
     if cert_chain.is_empty() {
         return Ok(());
@@ -933,22 +981,61 @@ async fn run_spider_camouflage<S: AsyncRead + AsyncWrite + Unpin>(
             tokio::time::sleep(Duration::from_millis(initial_ms.min(1000))).await;
         }
     }
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nConnection: close\r\n\r\n",
-        path,
-        host,
-        super::xhttp::DEFAULT_USER_AGENT
-    );
-    tls_stream.write_all(req.as_bytes()).await?;
-    tls_stream.flush().await?;
-    let mut buf = [0u8; 4096];
-    let mut total = 0usize;
-    while total < 32768 {
-        let n = tls_stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    if negotiated_alpn == Some("h2") {
+        let uri = format!("https://{}{}", host, path);
+        if let Ok((mut sender, h2_conn)) = h2::client::handshake(&mut *tls_stream).await {
+            let req_opt = http::Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("user-agent", super::xhttp::DEFAULT_USER_AGENT)
+                .header(
+                    "accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .body(())
+                .ok();
+            let crawl = async {
+                if let Some(req) = req_opt {
+                    if let Ok((resp_fut, _)) = sender.send_request(req, true) {
+                        if let Ok(resp) = resp_fut.await {
+                            let mut body = resp.into_body();
+                            let mut total = 0usize;
+                            while total < 32768 {
+                                match body.data().await {
+                                    Some(Ok(chunk)) if !chunk.is_empty() => {
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                        total += chunk.len();
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = h2_conn => {}
+                _ = crawl => {}
+            }
         }
-        total += n;
+    } else {
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nConnection: close\r\n\r\n",
+            path,
+            host,
+            super::xhttp::DEFAULT_USER_AGENT
+        );
+        tls_stream.write_all(req.as_bytes()).await?;
+        tls_stream.flush().await?;
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < 32768 {
+            let n = tls_stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
     }
     if let Some(&after_ms) = cfg.spider_y.get(1) {
         if after_ms > 0 {
@@ -972,25 +1059,35 @@ pub async fn reality_accept_stream(
     cfg: &RealityServerConfig,
 ) -> io::Result<Option<RealityTlsStream<TcpStream>>> {
     let dest_trimmed = cfg.dest.trim().to_string();
-    let initial_res = {
-        let mut hdr = [0u8; 5];
-        inner.read_exact(&mut hdr).await?;
-        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-        if hdr[0] != 0x16 || rec_len > MAX_TLS_CIPHERTEXT_LEN || rec_len < 44 {
-            let mut raw = hdr.to_vec();
-            let mut rest = vec![0u8; rec_len.min(4096)];
-            if let Ok(n) = inner.read(&mut rest).await {
-                raw.extend_from_slice(&rest[..n]);
+    let initial_res: Result<Vec<u8>, Vec<u8>> = 'read_ch: {
+        let mut raw = Vec::with_capacity(512);
+        let mut tmp = [0u8; 2048];
+        while raw.len() < 5 {
+            match inner.read(&mut tmp).await {
+                Ok(0) => break 'read_ch Err(raw),
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw[0] != 0x16 {
+                        break 'read_ch Err(raw);
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(raw)
-        } else {
-            let mut hs_msg = vec![0u8; rec_len];
-            inner.read_exact(&mut hs_msg).await?;
-            let mut raw_record = Vec::with_capacity(5 + rec_len);
-            raw_record.extend_from_slice(&hdr);
-            raw_record.extend_from_slice(&hs_msg);
-            Ok(raw_record)
         }
+        let rec_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
+        if raw[0] != 0x16 || rec_len > MAX_TLS_CIPHERTEXT_LEN || rec_len < 44 {
+            break 'read_ch Err(raw);
+        }
+        let need_total = 5 + rec_len;
+        while raw.len() < need_total {
+            let rem = (need_total - raw.len()).min(tmp.len());
+            match inner.read(&mut tmp[..rem]).await {
+                Ok(0) => break 'read_ch Err(raw),
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(raw)
     };
 
     let raw_record = match initial_res {
@@ -1301,9 +1398,15 @@ pub async fn reality_accept_stream(
     let read_cipher = TrafficCipher::from_traffic_secret(cipher, &c_ap_secret)?;
 
     if ch.psk_dhe_ke {
-        let nst_msg = build_new_session_ticket_msg();
-        if let Ok(nst_rec) = write_cipher.seal_record(0x16, &nst_msg) {
-            let _ = inner.write_all(&nst_rec).await;
+        let mut nst_flight = Vec::with_capacity(512);
+        for _ in 0..2 {
+            let nst_msg = build_new_session_ticket_msg();
+            if let Ok(nst_rec) = write_cipher.seal_record(0x16, &nst_msg) {
+                nst_flight.extend_from_slice(&nst_rec);
+            }
+        }
+        if !nst_flight.is_empty() {
+            let _ = inner.write_all(&nst_flight).await;
             let _ = inner.flush().await;
         }
     }
@@ -1316,21 +1419,21 @@ pub async fn reality_accept_stream(
 }
 
 fn build_new_session_ticket_msg() -> Vec<u8> {
-    let mut rand_buf = [0u8; 64];
+    let mut rand_buf = [0u8; 256];
     rand::rng().fill_bytes(&mut rand_buf);
-    let ticket_len = 32 + (rand_buf[0] as usize % 24);
+    let ticket_len = 168 + (rand_buf[0] as usize % 64);
     let body_len = 4 + 4 + 1 + 8 + 2 + ticket_len + 2;
     let mut msg = Vec::with_capacity(4 + body_len);
     msg.push(0x04); // NewSessionTicket
     msg.push(((body_len >> 16) & 0xff) as u8);
     msg.push(((body_len >> 8) & 0xff) as u8);
     msg.push((body_len & 0xff) as u8);
-    msg.extend_from_slice(&7200u32.to_be_bytes()); // ticket_lifetime
+    msg.extend_from_slice(&86400u32.to_be_bytes()); // ticket_lifetime (24h)
     msg.extend_from_slice(&rand_buf[1..5]); // ticket_age_add
     msg.push(8); // ticket_nonce len
     msg.extend_from_slice(&rand_buf[5..13]);
     msg.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-    msg.extend_from_slice(&rand_buf[8..8 + ticket_len]);
+    msg.extend_from_slice(&rand_buf[13..13 + ticket_len]);
     msg.extend_from_slice(&[0x00, 0x00]); // extensions len = 0
     msg
 }
@@ -1403,11 +1506,12 @@ async fn fallback_with_conn(
         if let Some(mut remote) = remote_opt {
             if remote.write_all(&initial_bytes).await.is_ok() {
                 let _ = tokio::time::timeout(
-                    Duration::from_secs(60),
+                    Duration::from_secs(300),
                     tokio::io::copy_bidirectional(&mut client, &mut remote),
                 )
                 .await;
             }
+            let _ = remote.shutdown().await;
         }
         let _ = client.shutdown().await;
     });
@@ -1461,7 +1565,7 @@ async fn mirror_dest_server_flight(
         let wait = if enc_record_lens.is_empty() {
             Duration::from_millis(1500)
         } else {
-            Duration::from_millis(5)
+            Duration::from_millis(60)
         };
         let Ok(Ok((hdr, body))) = tokio::time::timeout(wait, read_tls_record(&mut remote)).await
         else {
@@ -1560,10 +1664,20 @@ fn seal_mirrored_server_handshake(
             && lens.len() <= hs_plain.len()
             && lens.iter().all(|&l| (18..=MAX_TLS_CIPHERTEXT_LEN).contains(&l))
         {
-            let caps: Vec<usize> = lens.iter().map(|&l| l - 17).collect();
+            let mut caps: Vec<usize> = lens.iter().map(|&l| l - 17).collect();
             let cap_sum: usize = caps.iter().sum();
-            if cap_sum >= hs_plain.len() {
-                let mut out = Vec::with_capacity(lens.iter().map(|&l| 5 + l).sum());
+            if cap_sum < hs_plain.len() && caps.len() >= 2 {
+                // If an ML-DSA-65 signature expanded our Certificate past a Brotli-compressed
+                // `dest`'s Certificate record, expand the largest record slot (Certificate) so
+                // `dest`'s multi-record flight shape (`[EE, Cert, CV, Fin]`) stays intact.
+                if let Some((max_idx, _)) = caps.iter().enumerate().max_by_key(|(_, &c)| c) {
+                    let deficit = hs_plain.len() - cap_sum;
+                    caps[max_idx] = (caps[max_idx] + deficit).min(16384);
+                }
+            }
+            let new_sum: usize = caps.iter().sum();
+            if new_sum >= hs_plain.len() {
+                let mut out = Vec::with_capacity(caps.iter().map(|&c| 5 + 17 + c).sum());
                 let mut offset = 0usize;
                 for (i, &cap) in caps.iter().enumerate() {
                     let rem = hs_plain.len() - offset;
@@ -2322,6 +2436,7 @@ pub struct RealityTlsStream<S> {
     pending_write_len: usize,
     write_raw_passthrough: bool,
     read_raw_passthrough: bool,
+    yield_per_record: bool,
     sent_close_notify: bool,
     eof: bool,
 }
@@ -2332,7 +2447,7 @@ impl<S> RealityTlsStream<S> {
             inner,
             read_cipher,
             write_cipher,
-            read_raw_buf: Vec::with_capacity(65536),
+            read_raw_buf: Vec::with_capacity(65664),
             read_raw_pos: 0,
             read_plain_buf: Vec::with_capacity(32768),
             read_plain_pos: 0,
@@ -2341,6 +2456,7 @@ impl<S> RealityTlsStream<S> {
             pending_write_len: 0,
             write_raw_passthrough: false,
             read_raw_passthrough: false,
+            yield_per_record: false,
             sent_close_notify: false,
             eof: false,
         }
@@ -2352,6 +2468,10 @@ impl<S> RealityTlsStream<S> {
 
     pub fn enable_raw_read(&mut self) {
         self.read_raw_passthrough = true;
+    }
+
+    pub fn set_yield_per_record(&mut self, enable: bool) {
+        self.yield_per_record = enable;
     }
 
     fn poll_flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
@@ -2473,10 +2593,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
                                             this.read_raw_buf.shrink_to(65536);
                                         }
                                     }
-                                    // Yield after each decrypted ApplicationData record so upper
-                                    // layers (e.g. XTLS Vision 0x02) can switch to raw TCP before
-                                    // subsequent unencrypted records in `read_raw_buf` are read.
-                                    if produced {
+                                    // When XTLS Vision is actively filtering (`yield_per_record`),
+                                    // yield after each record so Vision 0x02 can switch to raw TCP.
+                                    // Otherwise keep filling `buf` up to 64 KiB in a single poll.
+                                    if produced && (this.yield_per_record || buf.remaining() == 0) {
                                         return Poll::Ready(Ok(()));
                                     }
                                     continue;
@@ -2532,27 +2652,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
                 this.read_raw_buf.truncate(rem);
                 this.read_raw_pos = 0;
                 if this.read_raw_buf.capacity() > 256 * 1024 && rem < 16384 {
-                    this.read_raw_buf.shrink_to(65536);
+                    this.read_raw_buf.shrink_to(65664);
                 }
             }
 
-            let mut tmp = [0u8; 32768];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
-                Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        this.eof = true;
-                        if this.read_raw_pos == this.read_raw_buf.len() {
-                            return Poll::Ready(Ok(()));
-                        }
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "TLS record truncated on EOF",
-                        )));
+            if this.read_raw_buf.capacity() - this.read_raw_buf.len() < 32832 {
+                this.read_raw_buf.reserve(65664);
+            }
+            match tokio_util::io::poll_read_buf(
+                Pin::new(&mut this.inner),
+                cx,
+                &mut this.read_raw_buf,
+            ) {
+                Poll::Ready(Ok(0)) => {
+                    this.eof = true;
+                    if this.read_raw_pos == this.read_raw_buf.len() {
+                        return Poll::Ready(Ok(()));
                     }
-                    this.read_raw_buf.extend_from_slice(filled);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS record truncated on EOF",
+                    )));
                 }
+                Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
@@ -2609,6 +2731,365 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             Poll::Ready(Err(e)) => {
                 this.pending_write_len = 0;
                 Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.poll_flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        this.pending_write_len = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.write_raw_passthrough && !this.sent_close_notify {
+            match this.poll_flush_write_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => {
+                    this.pending_write_len = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+            this.pending_write_len = 0;
+            this.sent_close_notify = true;
+            if let Ok(alert_rec) = this.write_cipher.seal_record(0x15, &[0x01, 0x00]) {
+                this.write_cipher_buf = alert_rec;
+                this.write_cipher_pos = 0;
+            }
+        }
+        match this.poll_flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        this.pending_write_len = 0;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+pub struct RealityReadHalf<R> {
+    inner: R,
+    read_cipher: TrafficCipher,
+    read_raw_buf: Vec<u8>,
+    read_raw_pos: usize,
+    read_plain_buf: Vec<u8>,
+    read_plain_pos: usize,
+    read_raw_passthrough: bool,
+    yield_per_record: bool,
+    eof: bool,
+}
+
+pub struct RealityWriteHalf<W> {
+    inner: W,
+    write_cipher: TrafficCipher,
+    write_cipher_buf: Vec<u8>,
+    write_cipher_pos: usize,
+    pending_write_len: usize,
+    write_raw_passthrough: bool,
+    sent_close_notify: bool,
+}
+
+impl RealityTlsStream<TcpStream> {
+    pub fn into_split_tcp(
+        self,
+    ) -> (
+        RealityReadHalf<tokio::net::tcp::OwnedReadHalf>,
+        RealityWriteHalf<tokio::net::tcp::OwnedWriteHalf>,
+    ) {
+        let (r, w) = self.inner.into_split();
+        (
+            RealityReadHalf {
+                inner: r,
+                read_cipher: self.read_cipher,
+                read_raw_buf: self.read_raw_buf,
+                read_raw_pos: self.read_raw_pos,
+                read_plain_buf: self.read_plain_buf,
+                read_plain_pos: self.read_plain_pos,
+                read_raw_passthrough: self.read_raw_passthrough,
+                yield_per_record: self.yield_per_record,
+                eof: self.eof,
+            },
+            RealityWriteHalf {
+                inner: w,
+                write_cipher: self.write_cipher,
+                write_cipher_buf: self.write_cipher_buf,
+                write_cipher_pos: self.write_cipher_pos,
+                pending_write_len: self.pending_write_len,
+                write_raw_passthrough: self.write_raw_passthrough,
+                sent_close_notify: self.sent_close_notify,
+            },
+        )
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for RealityReadHalf<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        let mut produced = false;
+        loop {
+            if this.read_plain_pos < this.read_plain_buf.len() {
+                let avail = &this.read_plain_buf[this.read_plain_pos..];
+                let to_copy = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..to_copy]);
+                this.read_plain_pos += to_copy;
+                if this.read_plain_pos >= this.read_plain_buf.len() {
+                    this.read_plain_buf.clear();
+                    this.read_plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_raw_passthrough {
+                if this.read_raw_pos < this.read_raw_buf.len() {
+                    let avail = &this.read_raw_buf[this.read_raw_pos..];
+                    let to_copy = avail.len().min(buf.remaining());
+                    buf.put_slice(&avail[..to_copy]);
+                    this.read_raw_pos += to_copy;
+                    if this.read_raw_pos >= this.read_raw_buf.len() {
+                        this.read_raw_buf.clear();
+                        this.read_raw_pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if produced {
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+            let raw_avail = this.read_raw_buf.len() - this.read_raw_pos;
+            if raw_avail >= 5 {
+                let base = this.read_raw_pos;
+                let rlen =
+                    u16::from_be_bytes([this.read_raw_buf[base + 3], this.read_raw_buf[base + 4]])
+                        as usize;
+                if rlen > MAX_TLS_CIPHERTEXT_LEN {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS record length overflow",
+                    )));
+                }
+                if raw_avail >= 5 + rlen {
+                    let mut header = [0u8; 5];
+                    header.copy_from_slice(&this.read_raw_buf[base..base + 5]);
+                    let rec_start = base + 5;
+                    let rec_end = rec_start + rlen;
+                    this.read_raw_pos = rec_end;
+                    match header[0] {
+                        0x14 => {
+                            if this.read_raw_pos == this.read_raw_buf.len() {
+                                this.read_raw_buf.clear();
+                                this.read_raw_pos = 0;
+                            }
+                            continue;
+                        }
+                        0x17 => {
+                            let (inner_ct, plain_len) = this.read_cipher.open_record_in_place(
+                                &header,
+                                &mut this.read_raw_buf[rec_start..rec_end],
+                            )?;
+                            match inner_ct {
+                                0x17 => {
+                                    if plain_len > 0 {
+                                        let plain_slice =
+                                            &this.read_raw_buf[rec_start..rec_start + plain_len];
+                                        let direct = plain_slice.len().min(buf.remaining());
+                                        if direct > 0 {
+                                            buf.put_slice(&plain_slice[..direct]);
+                                            produced = true;
+                                        }
+                                        if direct < plain_slice.len() {
+                                            this.read_plain_buf.clear();
+                                            this.read_plain_buf
+                                                .extend_from_slice(&plain_slice[direct..]);
+                                            this.read_plain_pos = 0;
+                                        }
+                                    }
+                                    if this.read_raw_pos == this.read_raw_buf.len() {
+                                        this.read_raw_buf.clear();
+                                        this.read_raw_pos = 0;
+                                        if this.read_raw_buf.capacity() > 256 * 1024 {
+                                            this.read_raw_buf.shrink_to(65664);
+                                        }
+                                    }
+                                    if produced && (this.yield_per_record || buf.remaining() == 0) {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    continue;
+                                }
+                                0x15 => {
+                                    let plain =
+                                        &this.read_raw_buf[rec_start..rec_start + plain_len];
+                                    if plain.len() >= 2 && plain[1] == 0 {
+                                        this.eof = true;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::ConnectionReset,
+                                        "TLS fatal alert",
+                                    )));
+                                }
+                                0x16 => {
+                                    if this.read_raw_pos == this.read_raw_buf.len() {
+                                        this.read_raw_buf.clear();
+                                        this.read_raw_pos = 0;
+                                    }
+                                    continue;
+                                }
+                                _ => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "Unexpected TLS inner content type",
+                                    )));
+                                }
+                            }
+                        }
+                        0x15 => {
+                            this.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        _ => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Unexpected outer TLS record",
+                            )));
+                        }
+                    }
+                }
+            }
+            if produced {
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_raw_pos > 0 {
+                this.read_raw_buf.copy_within(this.read_raw_pos.., 0);
+                let rem = this.read_raw_buf.len() - this.read_raw_pos;
+                this.read_raw_buf.truncate(rem);
+                this.read_raw_pos = 0;
+                if this.read_raw_buf.capacity() > 256 * 1024 && rem < 16384 {
+                    this.read_raw_buf.shrink_to(65664);
+                }
+            }
+            if this.read_raw_buf.capacity() - this.read_raw_buf.len() < 32832 {
+                this.read_raw_buf.reserve(65664);
+            }
+            match tokio_util::io::poll_read_buf(
+                Pin::new(&mut this.inner),
+                cx,
+                &mut this.read_raw_buf,
+            ) {
+                Poll::Ready(Ok(0)) => {
+                    this.eof = true;
+                    if this.read_raw_pos == this.read_raw_buf.len() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS record truncated on EOF",
+                    )));
+                }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> RealityWriteHalf<W> {
+    fn poll_flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_cipher_pos < self.write_cipher_buf.len() {
+            let remaining = &self.write_cipher_buf[self.write_cipher_pos..];
+            match Pin::new(&mut self.inner).poll_write(cx, remaining) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_cipher_pos += n;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_cipher_buf.clear();
+        self.write_cipher_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for RealityWriteHalf<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_cipher_pos < this.write_cipher_buf.len() {
+            match this.poll_flush_write_buf(cx) {
+                Poll::Ready(Ok(())) => {
+                    if this.pending_write_len > 0 {
+                        let written = std::mem::replace(&mut this.pending_write_len, 0);
+                        return Poll::Ready(Ok(written));
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    this.pending_write_len = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.write_raw_passthrough {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        let batch_len = buf.len().min(65536);
+        this.write_cipher_buf.clear();
+        this.write_cipher_pos = 0;
+        this.pending_write_len = batch_len;
+        for chunk in buf[..batch_len].chunks(16384) {
+            if let Err(e) = this
+                .write_cipher
+                .seal_record_into(&mut this.write_cipher_buf, 0x17, chunk)
+            {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e));
+            }
+        }
+        match this.poll_flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {
+                let written = std::mem::replace(&mut this.pending_write_len, 0);
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(e)) => {
+                this.pending_write_len = 0;
+                return Poll::Ready(Err(e))
             }
             Poll::Pending => Poll::Pending,
         }

@@ -11,7 +11,6 @@ const MIN_CWND_PKTS: u64 = 32;
 
 const STARTUP_GAIN: f64 = 2.885;
 const DRAIN_GAIN: f64 = 1.0 / STARTUP_GAIN;
-const CRUISE_CWND_GAIN: f64 = 2.25;
 const PROBE_UP_CWND_GAIN: f64 = 2.65;
 const PROBE_GAIN_CYCLE: [f64; 8] = [1.35, 0.85, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
@@ -106,6 +105,15 @@ impl WindowedMax {
 ///    `Startup` & `ProbeBw` `1.35x` probing active across 20% random packet loss.
 /// 3. Reflects probing gains directly in `window()` because `quinn-proto`'s `Pacer`
 ///    paces from `Controller::window()` rather than `ControllerMetrics::pacing_rate`.
+#[derive(Debug, Clone, Copy)]
+struct SentSnap {
+    pkt: u64,
+    sent_at: Instant,
+    delivered_at_send: u64,
+    delivered_time_at_send: Instant,
+    first_sent_at_send: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct TunnelBbr {
     config: Arc<TunnelBbrConfig>,
@@ -116,6 +124,7 @@ pub struct TunnelBbr {
 
     mode: BbrMode,
     is_at_full_bw: bool,
+    drain_started_at: Option<Instant>,
     cycle_idx: usize,
     cycle_started_at: Instant,
 
@@ -136,6 +145,13 @@ pub struct TunnelBbr {
 
     bw_at_last_round: u64,
     rounds_without_gain: u8,
+
+    // Cumulative BBR delivery-rate sampling (`ConnectionRateSample`)
+    delivered_bytes: u64,
+    delivered_time: Option<Instant>,
+    first_sent_time: Option<Instant>,
+    sent_snaps: VecDeque<SentSnap>,
+    on_ack_bytes_this_batch: u64,
 
     // Per-ACK-batch & per-round delivery tracking
     last_sent_time: Option<Instant>,
@@ -160,6 +176,7 @@ impl TunnelBbr {
             cwnd: init_cwnd,
             mode: BbrMode::Startup,
             is_at_full_bw: false,
+            drain_started_at: None,
             cycle_idx: 0,
             cycle_started_at: now,
             max_bw: WindowedMax::default(),
@@ -176,6 +193,11 @@ impl TunnelBbr {
             max_acked_pkt: 0,
             bw_at_last_round: 0,
             rounds_without_gain: 0,
+            delivered_bytes: 0,
+            delivered_time: None,
+            first_sent_time: None,
+            sent_snaps: VecDeque::with_capacity(256),
+            on_ack_bytes_this_batch: 0,
             last_sent_time: None,
             batch_acked_bytes: 0,
             batch_earliest_sent: None,
@@ -204,6 +226,32 @@ impl TunnelBbr {
         }
         let raw = ((self.bdp_bytes() as f64) * gain) as u64;
         raw.max(self.min_cwnd)
+    }
+
+    fn record_ack_sample(&mut self, now: Instant, sent: Instant, bytes: u64) {
+        self.delivered_bytes = self.delivered_bytes.saturating_add(bytes);
+        self.delivered_time = Some(now);
+        if self.first_sent_time.is_none() {
+            self.first_sent_time = Some(sent);
+        }
+        self.on_ack_bytes_this_batch = self.on_ack_bytes_this_batch.saturating_add(bytes);
+        self.batch_acked_bytes = self.batch_acked_bytes.saturating_add(bytes);
+        self.batch_earliest_sent = Some(match self.batch_earliest_sent {
+            Some(prev) if prev <= sent => prev,
+            _ => sent,
+        });
+        self.batch_latest_ack = Some(now);
+
+        // Measure true wire RTT directly from `now - sent` instead of `rtt.min()`, which
+        // in `quinn-proto` latches `initial_rtt = 120ms` before the first ACK updates `rtt`.
+        let sample_rtt = now.saturating_duration_since(sent);
+        if !sample_rtt.is_zero() {
+            let expired = now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_WINDOW;
+            if self.min_rtt.is_zero() || sample_rtt <= self.min_rtt || expired {
+                self.min_rtt = sample_rtt;
+                self.min_rtt_stamp = now;
+            }
+        }
     }
 
     #[inline]
@@ -336,7 +384,9 @@ impl TunnelBbr {
                 self.pacing_bps = ((bw as f64) * STARTUP_GAIN * 8.0) as u64;
             }
             BbrMode::Drain => {
-                let target = self.target_cwnd(CRUISE_CWND_GAIN).max(self.init_cwnd);
+                // Drain at 0.9x BDP so `quinn-proto`'s window-driven pacer actually drains the
+                // Startup queue down to 1.0x BDP and transitions into `ProbeBw`.
+                let target = self.target_cwnd(0.9).max(self.min_cwnd);
                 self.cwnd = self.cwnd.min(target);
                 self.pacing_bps = ((bw as f64) * DRAIN_GAIN * 8.0) as u64;
             }
@@ -345,11 +395,16 @@ impl TunnelBbr {
                 let cwnd_gain = if gain > 1.0 {
                     PROBE_UP_CWND_GAIN
                 } else {
-                    CRUISE_CWND_GAIN
+                    1.85
+                };
+                let agg_bonus = if gain < 1.0 {
+                    0
+                } else {
+                    self.max_ack_height.get().min(self.bdp_bytes() / 2)
                 };
                 let target = self
                     .target_cwnd(cwnd_gain)
-                    .saturating_add(self.max_ack_height.get())
+                    .saturating_add(agg_bonus)
                     .max(self.init_cwnd);
                 if self.cwnd < target {
                     // Grow briskly during probe-up even when 20% of packets are lost
@@ -377,6 +432,22 @@ impl TunnelBbr {
 
 impl Controller for TunnelBbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        if self.delivered_time.is_none() || self.was_quiescent {
+            self.first_sent_time = Some(now);
+            self.delivered_time = Some(now);
+        }
+        let first_sent = self.first_sent_time.unwrap_or(now);
+        let deliv_time = self.delivered_time.unwrap_or(now);
+        if self.sent_snaps.len() >= 4096 {
+            self.sent_snaps.pop_front();
+        }
+        self.sent_snaps.push_back(SentSnap {
+            pkt: last_packet_number,
+            sent_at: now,
+            delivered_at_send: self.delivered_bytes,
+            delivered_time_at_send: deliv_time,
+            first_sent_at_send: first_sent,
+        });
         self.max_sent_pkt = last_packet_number;
         self.last_sent_time = Some(now);
         self.round_sent_bytes = self.round_sent_bytes.saturating_add(bytes);
@@ -387,34 +458,10 @@ impl Controller for TunnelBbr {
         now: Instant,
         sent: Instant,
         bytes: u64,
-        app_limited: bool,
-        rtt: &quinn_proto::RttEstimator,
+        _app_limited: bool,
+        _rtt: &quinn_proto::RttEstimator,
     ) {
-        self.batch_acked_bytes = self.batch_acked_bytes.saturating_add(bytes);
-        self.batch_earliest_sent = Some(match self.batch_earliest_sent {
-            Some(prev) if prev <= sent => prev,
-            _ => sent,
-        });
-        self.batch_latest_ack = Some(now);
-
-        let sample_rtt = rtt.min();
-        if !sample_rtt.is_zero() {
-            let expired = now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_WINDOW;
-            if self.min_rtt.is_zero() || sample_rtt <= self.min_rtt || expired {
-                self.min_rtt = sample_rtt;
-                self.min_rtt_stamp = now;
-            }
-        }
-
-        // Compute delivery rate sample over [sent .. now], floored at min_rtt/2 to prevent
-        // compressed ACK bursts from fabricating absurd spikes.
-        let rtt_floor = (self.min_rtt / 2).max(Duration::from_micros(500));
-        let interval = now.saturating_duration_since(sent).max(rtt_floor);
-        let sample_bw = ((bytes as u128 * 1_000_000u128) / interval.as_micros().max(1)) as u64;
-        if !app_limited || sample_bw > self.max_bw.get() {
-            self.max_bw
-                .update(self.round_count, sample_bw, BW_WINDOW_ROUNDS);
-        }
+        self.record_ack_sample(now, sent, bytes);
     }
 
     fn on_end_acks(
@@ -425,12 +472,48 @@ impl Controller for TunnelBbr {
         largest_packet_num_acked: Option<u64>,
     ) {
         let bytes_acked = std::mem::take(&mut self.batch_acked_bytes);
-        if let (Some(earliest_sent), Some(ack_now)) = (
-            self.batch_earliest_sent.take(),
-            self.batch_latest_ack.take(),
-        ) {
+        let via_on_ack = std::mem::take(&mut self.on_ack_bytes_this_batch);
+        if bytes_acked > via_on_ack {
+            // Support synthetic unit-test batches that populate `batch_acked_bytes` directly.
+            self.delivered_bytes = self
+                .delivered_bytes
+                .saturating_add(bytes_acked - via_on_ack);
+            self.delivered_time = Some(now);
+        }
+        let earliest_opt = self.batch_earliest_sent.take();
+        let latest_opt = self.batch_latest_ack.take();
+
+        if let Some(largest) = largest_packet_num_acked {
+            self.max_acked_pkt = self.max_acked_pkt.max(largest);
+        }
+
+        let rtt_floor = (self.min_rtt / 4).max(Duration::from_micros(500));
+        let mut matched_snap: Option<SentSnap> = None;
+        if let Some(largest) = largest_packet_num_acked {
+            while let Some(&front) = self.sent_snaps.front() {
+                if front.pkt <= largest {
+                    matched_snap = self.sent_snaps.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if let Some(snap) = matched_snap {
+            let delivered_delta = self.delivered_bytes.saturating_sub(snap.delivered_at_send);
+            if delivered_delta > 0 {
+                let ack_elapsed = now.saturating_duration_since(snap.delivered_time_at_send);
+                let send_elapsed = snap.sent_at.saturating_duration_since(snap.first_sent_at_send);
+                let interval = ack_elapsed.max(send_elapsed).max(rtt_floor);
+                let delivery_bw =
+                    ((delivered_delta as u128 * 1_000_000u128) / interval.as_micros().max(1)) as u64;
+                if !app_limited || delivery_bw > self.max_bw.get() {
+                    self.max_bw
+                        .update(self.round_count, delivery_bw, BW_WINDOW_ROUNDS);
+                }
+            }
+        } else if let (Some(earliest_sent), Some(ack_now)) = (earliest_opt, latest_opt) {
             if bytes_acked > 0 {
-                let rtt_floor = (self.min_rtt / 2).max(Duration::from_micros(500));
                 let span = ack_now
                     .saturating_duration_since(earliest_sent)
                     .max(rtt_floor);
@@ -441,10 +524,6 @@ impl Controller for TunnelBbr {
                         .update(self.round_count, batch_bw, BW_WINDOW_ROUNDS);
                 }
             }
-        }
-
-        if let Some(largest) = largest_packet_num_acked {
-            self.max_acked_pkt = self.max_acked_pkt.max(largest);
         }
 
         let extra_acked = self.update_ack_aggregation(bytes_acked, now);
@@ -482,9 +561,21 @@ impl Controller for TunnelBbr {
 
         if self.mode == BbrMode::Startup && self.is_at_full_bw {
             self.mode = BbrMode::Drain;
+            self.drain_started_at = Some(now);
         }
-        if self.mode == BbrMode::Drain && in_flight <= self.bdp_bytes() {
-            self.enter_probe_bw(now);
+        if self.mode == BbrMode::Drain {
+            let max_drain = if self.min_rtt.is_zero() {
+                Duration::from_millis(200)
+            } else {
+                (self.min_rtt * 3) / 2
+            };
+            let drain_timed_out = self
+                .drain_started_at
+                .is_some_and(|st| now.saturating_duration_since(st) >= max_drain);
+            if in_flight <= self.bdp_bytes() || drain_timed_out {
+                self.drain_started_at = None;
+                self.enter_probe_bw(now);
+            }
         }
         if self.mode == BbrMode::ProbeBw {
             self.advance_probe_bw(now, in_flight);
@@ -495,6 +586,7 @@ impl Controller for TunnelBbr {
 
         if in_flight == 0 {
             self.was_quiescent = true;
+            self.first_sent_time = None;
         }
     }
 
@@ -636,6 +728,69 @@ mod tests {
         assert_eq!(
             bbr.cycle_idx, 0,
             "20% random loss before 1 RTT / target inflight must NOT abort 1.35x ProbeBw cycle"
+        );
+    }
+
+    #[test]
+    fn fragmented_micro_acks_sample_true_delivery_rate_and_exit_drain() {
+        let cfg = Arc::new(TunnelBbrConfig::default());
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(170);
+        let mut bbr = TunnelBbr::new(cfg, t0, 1200);
+
+        // Simulate a continuous 12.5 MB/s (100 Mbps) stream (25 KB sent every 2ms across ~1.36s = 8 RTTs)
+        // where every single packet is ACKed individually in tiny 25 KB micro-batches 2ms apart!
+        #[derive(Clone, Copy)]
+        enum Ev {
+            Send(Instant, u64, u64),
+            Ack(Instant, Instant, u64, u64),
+        }
+        let mut events = Vec::with_capacity(1360);
+        for pkt in 1..=680u64 {
+            let t_send = t0 + Duration::from_millis((pkt - 1) * 2);
+            let t_ack = t_send + rtt;
+            events.push(Ev::Send(t_send, pkt, 25_000));
+            events.push(Ev::Ack(t_ack, t_send, pkt, 25_000));
+        }
+        events.sort_by_key(|ev| match *ev {
+            Ev::Send(t, _, _) => (t, 0u8),
+            Ev::Ack(t, _, _, _) => (t, 1u8),
+        });
+
+        let mut in_flight = 0u64;
+        for ev in events {
+            match ev {
+                Ev::Send(t_send, pkt, chunk) => {
+                    bbr.on_sent(t_send, chunk, pkt);
+                    in_flight += chunk;
+                }
+                Ev::Ack(t_ack, t_send, pkt, chunk) => {
+                    in_flight = in_flight.saturating_sub(chunk);
+                    bbr.record_ack_sample(t_ack, t_send, chunk);
+                    bbr.on_end_acks(t_ack, in_flight, false, Some(pkt));
+                }
+            }
+        }
+
+        assert_eq!(bbr.min_rtt, rtt, "min_rtt must track true 170ms sample");
+        assert!(
+            bbr.max_bw.get() >= 11_000_000,
+            "fragmented micro-ACKs must still measure ~12.5 MB/s true delivery rate, got {} B/s",
+            bbr.max_bw.get()
+        );
+        assert!(
+            bbr.is_at_full_bw,
+            "plateau at bottleneck rate must exit Startup"
+        );
+        assert_eq!(
+            bbr.mode,
+            BbrMode::ProbeBw,
+            "TunnelBbr must exit Drain into ProbeBw instead of getting stuck in Drain"
+        );
+        assert!(
+            bbr.window() >= 2 * 1024 * 1024,
+            "ProbeBw cwnd at 12.5 MB/s * 170ms must be >= 2 MiB, got {}",
+            bbr.window()
         );
     }
 }

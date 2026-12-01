@@ -41,6 +41,7 @@ pub struct BuiltClientHello {
     pub record: Vec<u8>,
     pub session_id_record_offset: usize,
     pub mlkem_dk: Option<Box<DecapsulationKey<MlKem768>>>,
+    pub p256_sk: Option<p256::SecretKey>,
 }
 
 pub fn build_client_hello(
@@ -124,6 +125,7 @@ pub fn build_client_hello_with_options(
     body.extend_from_slice(&[0x01, 0x00]);
 
     let pq_share_ref = pq_pair.as_ref().map(|(_, sh)| sh.as_slice());
+    let mut p256_sk_out: Option<p256::SecretKey> = None;
     let exts = match profile {
         FingerprintProfile::Chrome => build_chrome_extensions(
             sni,
@@ -145,7 +147,12 @@ pub fn build_client_hello_with_options(
             g_group,
             g_vers,
         ),
-        FingerprintProfile::Firefox => build_firefox_extensions(sni, x25519_pub, pq_share_ref, alpn),
+        FingerprintProfile::Firefox => {
+            let (ext_bytes, sk_opt) =
+                build_firefox_extensions(sni, x25519_pub, pq_share_ref, alpn);
+            p256_sk_out = sk_opt;
+            ext_bytes
+        }
         FingerprintProfile::Safari => {
             build_safari_extensions(sni, x25519_pub, alpn, g_ext1, g_ext2, g_group, g_vers)
         }
@@ -192,12 +199,25 @@ pub fn build_client_hello_with_options(
         record,
         session_id_record_offset,
         mlkem_dk: pq_pair.map(|(dk, _)| dk),
+        p256_sk: p256_sk_out,
     }
 }
 
 pub fn patch_session_id(hello: &mut BuiltClientHello, encrypted_sid: &[u8; 32]) {
     let off = hello.session_id_record_offset;
     hello.record[off..off + 32].copy_from_slice(encrypted_sid);
+}
+
+fn shuffle_ext_items(items: &mut [Vec<u8>]) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut rnd = [0u8; 32];
+    rand::rng().fill_bytes(&mut rnd);
+    for i in (1..items.len()).rev() {
+        let j = (rnd[i % rnd.len()] as usize) % (i + 1);
+        items.swap(i, j);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,35 +231,61 @@ fn build_chrome_extensions(
     g_group: u16,
     g_vers: u16,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(if pq_share.is_some() { 1600 } else { 360 });
-    write_ext(&mut out, g_ext1, &[]);
-    write_ext_sni(&mut out, sni);
-    write_ext(&mut out, 0x0017, &[]);
-    write_ext(&mut out, 0xff01, &[0x00]);
-    if pq_share.is_some() {
-        write_ext_supported_groups(&mut out, &[g_group, 0x11ec, 0x001d, 0x0017, 0x0018]);
-    } else {
-        write_ext_supported_groups(&mut out, &[g_group, 0x001d, 0x0017, 0x0018]);
-    }
-    write_ext(&mut out, 0x000b, &[0x01, 0x00]);
-    write_ext(&mut out, 0x0023, &[]);
-    write_ext_alpn(&mut out, alpn);
-    write_ext(&mut out, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00]);
-    write_ext_sig_algs(
-        &mut out,
-        &[
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
-        ],
-    );
-    write_ext(&mut out, 0x0012, &[]);
-    write_ext_key_share(&mut out, Some(g_group), pq_share, x25519_pub, None);
-    write_ext(&mut out, 0x002d, &[0x01, 0x01]);
-    write_ext_supported_versions(&mut out, &[g_vers, 0x0304, 0x0303]);
-    write_ext(&mut out, 0x001b, &[0x02, 0x00, 0x02]); // compress_certificate: brotli
+    let mut items: Vec<Vec<u8>> = Vec::with_capacity(16);
+    let push_item = |items: &mut Vec<Vec<u8>>, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = Vec::new();
+        f(&mut b);
+        if !b.is_empty() {
+            items.push(b);
+        }
+    };
+    push_item(&mut items, &|b| write_ext_sni(b, sni));
+    push_item(&mut items, &|b| write_ext(b, 0x0017, &[]));
+    push_item(&mut items, &|b| write_ext(b, 0xff01, &[0x00]));
+    push_item(&mut items, &|b| {
+        if pq_share.is_some() {
+            write_ext_supported_groups(b, &[g_group, 0x11ec, 0x001d, 0x0017, 0x0018]);
+        } else {
+            write_ext_supported_groups(b, &[g_group, 0x001d, 0x0017, 0x0018]);
+        }
+    });
+    push_item(&mut items, &|b| write_ext(b, 0x000b, &[0x01, 0x00]));
+    push_item(&mut items, &|b| write_ext(b, 0x0023, &[]));
+    push_item(&mut items, &|b| write_ext_alpn(b, alpn));
+    push_item(&mut items, &|b| {
+        write_ext(b, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00])
+    });
+    push_item(&mut items, &|b| {
+        write_ext_sig_algs(
+            b,
+            &[
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
+            ],
+        )
+    });
+    push_item(&mut items, &|b| write_ext(b, 0x0012, &[]));
+    push_item(&mut items, &|b| {
+        write_ext_key_share(b, Some(g_group), pq_share, x25519_pub, None)
+    });
+    push_item(&mut items, &|b| write_ext(b, 0x002d, &[0x01, 0x01]));
+    push_item(&mut items, &|b| {
+        write_ext_supported_versions(b, &[g_vers, 0x0304, 0x0303])
+    });
+    push_item(&mut items, &|b| write_ext(b, 0x001b, &[0x02, 0x00, 0x02]));
     if alpn.contains(&"h2") {
-        write_ext(&mut out, 0x4469, &[0x00, 0x03, 0x02, b'h', b'2']); // application_settings (ALPS)
+        push_item(&mut items, &|b| {
+            write_ext(b, 0x4469, &[0x00, 0x03, 0x02, b'h', b'2'])
+        });
     }
-    write_ext_grease_ech(&mut out);
+    let has_pq = pq_share.is_some();
+    push_item(&mut items, &|b| write_ext_grease_ech(b, has_pq));
+    shuffle_ext_items(&mut items);
+
+    let mut out = Vec::with_capacity(if pq_share.is_some() { 1800 } else { 560 });
+    write_ext(&mut out, g_ext1, &[]);
+    for item in items {
+        out.extend_from_slice(&item);
+    }
     write_ext(&mut out, g_ext2, &[0x00]);
     out
 }
@@ -255,36 +301,16 @@ fn build_edge_extensions(
     g_group: u16,
     g_vers: u16,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(if pq_share.is_some() { 1550 } else { 340 });
-    write_ext(&mut out, g_ext1, &[]);
-    write_ext_sni(&mut out, sni);
-    write_ext(&mut out, 0x0017, &[]);
-    write_ext(&mut out, 0xff01, &[0x00]);
-    if pq_share.is_some() {
-        write_ext_supported_groups(&mut out, &[g_group, 0x11ec, 0x001d, 0x0017, 0x0018]);
-    } else {
-        write_ext_supported_groups(&mut out, &[g_group, 0x001d, 0x0017, 0x0018]);
-    }
-    write_ext(&mut out, 0x000b, &[0x01, 0x00]);
-    write_ext(&mut out, 0x0023, &[]);
-    write_ext_alpn(&mut out, alpn);
-    write_ext(&mut out, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00]);
-    write_ext_sig_algs(
-        &mut out,
-        &[
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
-        ],
-    );
-    write_ext(&mut out, 0x0012, &[]);
-    write_ext(&mut out, 0x001b, &[0x02, 0x00, 0x02]);
-    write_ext(&mut out, 0x002d, &[0x01, 0x01]);
-    write_ext_supported_versions(&mut out, &[g_vers, 0x0304, 0x0303]);
-    write_ext_key_share(&mut out, Some(g_group), pq_share, x25519_pub, None);
-    if alpn.contains(&"h2") {
-        write_ext(&mut out, 0x4469, &[0x00, 0x03, 0x02, b'h', b'2']);
-    }
-    write_ext(&mut out, g_ext2, &[0x00]);
-    out
+    build_chrome_extensions(
+        sni,
+        x25519_pub,
+        pq_share,
+        alpn,
+        g_ext1,
+        g_ext2,
+        g_group,
+        g_vers,
+    )
 }
 
 fn build_firefox_extensions(
@@ -292,14 +318,19 @@ fn build_firefox_extensions(
     x25519_pub: &[u8; 32],
     pq_share: Option<&[u8]>,
     alpn: &[&str],
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<p256::SecretKey>) {
     let mut p256_seed = [0u8; 32];
-    rand::rng().fill_bytes(&mut p256_seed);
-    let p256_pub = p256::SecretKey::from_slice(&p256_seed)
-        .ok()
+    let p256_sk = loop {
+        rand::rng().fill_bytes(&mut p256_seed);
+        if let Ok(sk) = p256::SecretKey::from_slice(&p256_seed) {
+            break Some(sk);
+        }
+    };
+    let p256_pub = p256_sk
+        .as_ref()
         .map(|sk| sk.public_key().to_encoded_point(false).as_bytes().to_vec());
 
-    let mut out = Vec::with_capacity(if pq_share.is_some() { 1650 } else { 380 });
+    let mut out = Vec::with_capacity(if pq_share.is_some() { 1850 } else { 580 });
     write_ext_sni(&mut out, sni);
     write_ext(&mut out, 0x0017, &[]);
     write_ext(&mut out, 0xff01, &[0x00]);
@@ -333,8 +364,8 @@ fn build_firefox_extensions(
     write_ext(&mut out, 0x002d, &[0x01, 0x01]);
     write_ext(&mut out, 0x001c, &[0x40, 0x01]);
     write_ext(&mut out, 0x001b, &[0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03]); // zlib, brotli, zstd
-    write_ext_grease_ech(&mut out);
-    out
+    write_ext_grease_ech(&mut out, pq_share.is_some());
+    (out, p256_sk)
 }
 
 fn build_safari_extensions(
@@ -402,19 +433,28 @@ fn build_ios_extensions(
     out
 }
 
-fn write_ext_grease_ech(out: &mut Vec<u8>) {
-    let mut rnd = [0u8; 36];
+fn write_ext_grease_ech(out: &mut Vec<u8>, is_pq: bool) {
+    // Classic (<512B) ClientHellos use compact HPKE GREASE lengths [100, 128] so total body
+    // stays below 512 bytes and preserves RFC 7685 0x0015 padding; PQ flights use [144..240].
+    const ECH_PQ_LENS: [usize; 4] = [144, 176, 208, 240];
+    const ECH_CLASSIC_LENS: [usize; 2] = [100, 128];
+    let mut rnd = [0u8; 34];
     rand::rng().fill_bytes(&mut rnd);
-    let mut payload = Vec::with_capacity(44);
+    let enc_len = if is_pq {
+        ECH_PQ_LENS[(rnd[33] as usize) & 0x03]
+    } else {
+        ECH_CLASSIC_LENS[(rnd[33] as usize) & 0x01]
+    };
+    let mut payload = Vec::with_capacity(42 + enc_len);
     payload.push(0x00); // outer ECHClientHello
     payload.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // HKDF-SHA256 + AES-128-GCM
     payload.push(rnd[0]); // config_id
     payload.extend_from_slice(&[0x00, 0x20]); // enc len = 32
     payload.extend_from_slice(&rnd[1..33]);
-    payload.extend_from_slice(&[0x00, 0x10]); // payload len = 16
-    let mut enc_payload = [0u8; 16];
-    rand::rng().fill_bytes(&mut enc_payload);
-    payload.extend_from_slice(&enc_payload);
+    payload.extend_from_slice(&(enc_len as u16).to_be_bytes());
+    let start = payload.len();
+    payload.resize(start + enc_len, 0);
+    rand::rng().fill_bytes(&mut payload[start..]);
     write_ext(out, 0xfe0d, &payload);
 }
 

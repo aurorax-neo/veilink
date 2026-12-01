@@ -2309,12 +2309,12 @@ async fn serve_generate(req: Request<Body>) -> Response<Body> {
         },
         "vless" => {
             if input.mode.is_empty() {
-                input.mode = "native".to_string();
+                input.mode = "random".to_string();
             }
             if input.authentication.is_empty() {
                 input.authentication = "x25519".to_string();
             }
-            if !matches!(input.mode.as_str(), "native" | "xorpub" | "random")
+            if !matches!(input.mode.as_str(), "xorpub" | "random")
                 || !matches!(input.authentication.as_str(), "x25519" | "mlkem768")
             {
                 return failure_response(StatusCode::BAD_REQUEST, true);
@@ -2380,8 +2380,8 @@ fn generation_vless_mode(value: &str, mode: &str) -> Result<String, &'static str
     let mut parts: Vec<&str> = value.split('.').collect();
     if parts.len() != 4
         || parts[0] != "mlkem768x25519plus"
-        || parts[1] != "native"
-        || !matches!(mode, "native" | "xorpub" | "random")
+        || !matches!(parts[1], "xorpub" | "random")
+        || !matches!(mode, "xorpub" | "random")
     {
         return Err("unexpected VLESS generation grammar");
     }
@@ -2424,7 +2424,12 @@ fn generate_certificate(name: &str, days: i32) -> Result<HashMap<String, String>
 
     let mut ca_params = CertificateParams::default();
     let mut ca_dn = DistinguishedName::new();
-    ca_dn.push(DnType::CommonName, "Veilink local generated CA");
+    let ca_cn = if name.parse::<IpAddr>().is_ok() || name.is_empty() {
+        "Global TLS Root Authority".to_string()
+    } else {
+        format!("{} Root Authority", name)
+    };
+    ca_dn.push(DnType::CommonName, ca_cn);
     ca_params.distinguished_name = ca_dn;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -3421,5 +3426,71 @@ mod tests {
         .unwrap();
         assert_eq!(put_json["name"], "cli-1-renamed");
         assert_eq!(put_json["software_version"], "0.6.3");
+
+        // Verify /api/v1/nodes/generate for VLESS Encryption (default random + xorpub, rejecting removed native) and de-branded certificate
+        for (req_mode, expected_mode) in [("", "random"), ("xorpub", "xorpub"), ("random", "random")] {
+            let gen_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/nodes/generate")
+                        .header(header::AUTHORIZATION, &auth_hdr)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "role": "server",
+                                "kind": "vless",
+                                "mode": req_mode,
+                                "authentication": "mlkem768"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(gen_resp.status(), StatusCode::OK);
+            let gen_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(gen_resp.into_body(), 8192).await.unwrap(),
+            )
+            .unwrap();
+            let prefix = format!("mlkem768x25519plus.{expected_mode}.");
+            assert!(gen_json["decryption"].as_str().unwrap().starts_with(&prefix));
+            assert!(gen_json["encryption"].as_str().unwrap().starts_with(&prefix));
+        }
+
+        let native_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/nodes/generate")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "role": "server",
+                            "kind": "vless",
+                            "mode": "native",
+                            "authentication": "x25519"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(native_resp.status(), StatusCode::BAD_REQUEST);
+
+        let cert_map = generate_certificate("cdn.example.com", 30).unwrap();
+        let pem = cert_map.get("cert_pem").unwrap();
+        let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!certs.is_empty());
+        assert!(
+            !certs[0]
+                .as_ref()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"veilink")),
+            "generated TLS certificate DER must not contain Veilink brand strings"
+        );
     }
 }

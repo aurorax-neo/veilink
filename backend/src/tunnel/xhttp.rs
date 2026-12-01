@@ -16,15 +16,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::sync::mpsc;
 
 use super::vless_enc::TaskedDuplex;
-use super::{xhttp_effective_mode, BoxStream};
+use super::{xhttp_effective_mode, BoxRead, BoxStream, BoxWrite};
 use crate::model::{Binding, LocalTLS, XHTTP};
 
 const MAX_XHTTP_SESSIONS: usize = 1024;
-const MAX_XHTTP_REORDER_WINDOW: usize = 64;
+const MAX_XHTTP_REORDER_WINDOW: usize = 256;
+const CLIENT_PACKET_UP_MAX_SPAN: u64 = 24;
 const MAX_XHTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 const H2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Electron/35.1.2";
+const H2_MAX_FRAME_SIZE: u32 = 65535;
+const H2_MAX_SEND_BUF: usize = 4 * 1024 * 1024;
+const XHTTP_ACTIVE_SESSION_IDLE_MS: u64 = 86_400_000;
+const XHTTP_PENDING_SESSION_IDLE_MS: u64 = 30_000;
+const PACKET_UP_RETRY_BACKOFF_MS: [u64; 5] = [50, 150, 400, 900, 1800];
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 const BASE62_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -124,7 +130,7 @@ fn xhttp_session_key(x: &XHTTP) -> &str {
     if !x.session_id_key.is_empty() {
         &x.session_id_key
     } else if xhttp_meta_placement(&x.session_id_placement) == "header" {
-        "X-Veilink-Session"
+        "X-Session-Id"
     } else {
         "x_session"
     }
@@ -134,7 +140,7 @@ fn xhttp_seq_key(x: &XHTTP) -> &str {
     if !x.seq_key.is_empty() {
         &x.seq_key
     } else if xhttp_meta_placement(&x.seq_placement) == "header" {
-        "X-Veilink-Seq"
+        "X-Request-Seq"
     } else {
         "x_seq"
     }
@@ -178,7 +184,7 @@ fn xhttp_data_key(x: &XHTTP) -> &str {
     if !x.uplink_data_key.is_empty() {
         &x.uplink_data_key
     } else if xhttp_data_placement(x) == "header" {
-        "X-Veilink-Data"
+        "X-Payload-Data"
     } else {
         "x_data"
     }
@@ -415,7 +421,7 @@ fn build_client_req_parts(
     sid: Option<&str>,
     seq: Option<u64>,
     uplink_payload: Option<&[u8]>,
-    is_eof: bool,
+    _is_eof: bool,
     explicit_content_type: Option<&str>,
 ) -> BuiltClientReqParts {
     let x = &local.xhttp;
@@ -441,10 +447,6 @@ fn build_client_req_parts(
             "cookie" => cookies.push((xhttp_seq_key(x).to_string(), qs)),
             _ => path_segs.push(qs),
         }
-    }
-
-    if is_eof {
-        headers.push(("X-Veilink-EOF".to_string(), "1".to_string()));
     }
 
     let mut body = Vec::new();
@@ -646,7 +648,8 @@ fn format_http_authority_host(h: &str) -> String {
 fn validate_request_host_and_headers(
     local: &LocalTLS,
     req_host: &str,
-    _req_headers: &HashMap<String, String>,
+    req_headers: &HashMap<String, String>,
+    is_options_preflight: bool,
 ) -> bool {
     let expected_host = crate::config::normalize_ip_host(&local.xhttp.host);
     if !expected_host.is_empty() {
@@ -659,7 +662,26 @@ fn validate_request_host_and_headers(
             return false;
         }
     }
+    if !is_options_preflight {
+        if let Ok(entries) = local.xhttp.headers.entries() {
+            for (k, v) in entries {
+                if is_reserved_custom_header(&k) || k.eq_ignore_ascii_case("user-agent") {
+                    continue;
+                }
+                let key_lc = k.to_ascii_lowercase();
+                if req_headers.get(&key_lc).map(|s| s.as_str()) != Some(v.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
     true
+}
+
+fn path_matches_xhttp_base(raw_uri: &str, local: &LocalTLS) -> bool {
+    let path_only = raw_uri.split_once('?').map(|(p, _)| p).unwrap_or(raw_uri);
+    let base_path = normalize_xhttp_path(&local.xhttp.path);
+    extract_xhttp_subpath(path_only, &base_path).is_some()
 }
 
 enum ParsedXhttpRoute {
@@ -827,9 +849,9 @@ struct XhttpSession {
 }
 
 enum SessionPacket {
-    SeqData(u64, Vec<u8>),
+    SeqData(u64, Bytes),
     SeqEof(u64),
-    StreamData(Vec<u8>),
+    StreamData(Bytes),
     StreamEof,
 }
 
@@ -837,6 +859,14 @@ impl XhttpSession {
     fn touch(&self, epoch: &Instant) {
         let ms = epoch.elapsed().as_millis() as u64;
         self.last_active_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn max_idle_ms(&self) -> u64 {
+        if self.dn_taken.load(Ordering::Relaxed) && !self.dn_done.load(Ordering::Relaxed) {
+            XHTTP_ACTIVE_SESSION_IDLE_MS
+        } else {
+            XHTTP_PENDING_SESSION_IDLE_MS
+        }
     }
 }
 
@@ -860,20 +890,14 @@ impl XhttpServerState {
         if !is_valid_xhttp_sid(sid) {
             return None;
         }
-        let reorder_cap = reorder_window.clamp(1, MAX_XHTTP_REORDER_WINDOW);
+        let reorder_cap = reorder_window.clamp(96, MAX_XHTTP_REORDER_WINDOW);
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         let mut map = self.sessions.lock();
         if map.len() >= 16 {
             map.retain(|_, s| {
-                if s.up_tx.is_closed() {
-                    return false;
-                }
-                let max_idle_ms = if s.dn_taken.load(Ordering::Relaxed) {
-                    120_000
-                } else {
-                    15_000
-                };
-                now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed)) < max_idle_ms
+                !s.up_tx.is_closed()
+                    && now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed))
+                        < s.max_idle_ms()
             });
         }
         if let Some(existing) = map.get(sid) {
@@ -882,15 +906,9 @@ impl XhttpServerState {
         }
         if map.len() >= MAX_XHTTP_SESSIONS {
             map.retain(|_, s| {
-                if s.up_tx.is_closed() {
-                    return false;
-                }
-                let max_idle_ms = if s.dn_taken.load(Ordering::Relaxed) {
-                    120_000
-                } else {
-                    15_000
-                };
-                now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed)) < max_idle_ms
+                !s.up_tx.is_closed()
+                    && now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed))
+                        < s.max_idle_ms()
             });
             if map.len() >= MAX_XHTTP_SESSIONS {
                 return None;
@@ -914,7 +932,7 @@ impl XhttpServerState {
 
         tokio::spawn(async move {
             let mut next_seq = 0u64;
-            let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let mut pending: BTreeMap<u64, Bytes> = BTreeMap::new();
             let mut eof_seq: Option<u64> = None;
             let mut abort_session = false;
             loop {
@@ -924,13 +942,8 @@ impl XhttpServerState {
                     Err(_) => {
                         if let (Some(st), Some(s)) = (state_weak.upgrade(), sess_weak.upgrade()) {
                             let now = st.epoch.elapsed().as_millis() as u64;
-                            let max_idle_ms = if s.dn_taken.load(Ordering::Relaxed) {
-                                120_000
-                            } else {
-                                15_000
-                            };
                             if now.saturating_sub(s.last_active_ms.load(Ordering::Relaxed))
-                                >= max_idle_ms
+                                >= s.max_idle_ms()
                             {
                                 abort_session = true;
                                 break;
@@ -1030,10 +1043,51 @@ impl XhttpServerState {
     }
 }
 
-struct PrefixedStream {
+pub(crate) struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
     inner: BoxStream,
+}
+
+pub(crate) struct PrefixedReadHalf {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: BoxRead,
+}
+
+impl PrefixedStream {
+    pub(crate) fn into_split(self) -> (PrefixedReadHalf, BoxWrite) {
+        let (r, w) = super::split_box_stream(self.inner);
+        (
+            PrefixedReadHalf {
+                prefix: self.prefix,
+                pos: self.pos,
+                inner: r,
+            },
+            w,
+        )
+    }
+}
+
+impl AsyncRead for PrefixedReadHalf {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            self.pos += n;
+            if self.pos >= self.prefix.len() {
+                self.prefix.clear();
+                self.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
 }
 
 impl AsyncRead for PrefixedStream {
@@ -1130,13 +1184,21 @@ pub async fn handle_xhttp_server_conn<F>(
         builder
             .initial_window_size(H2_STREAM_WINDOW)
             .initial_connection_window_size(H2_CONN_WINDOW)
-            .max_concurrent_streams(256)
+            .max_frame_size(H2_MAX_FRAME_SIZE)
+            .max_send_buffer_size(H2_MAX_SEND_BUF)
+            .max_concurrent_streams(1024)
             .max_header_list_size(max_header_bytes as u32);
         let Ok(Ok(mut h2_conn)) =
             tokio::time::timeout(Duration::from_secs(15), builder.handshake(prefixed)).await
         else {
             return;
         };
+        let srv_dead = Arc::new(AtomicBool::new(false));
+        if let Some(pp) = h2_conn.ping_pong() {
+            let ka_secs = (local.xhttp.xmux.keep_alive_period > 0)
+                .then_some(local.xhttp.xmux.keep_alive_period as u64);
+            super::mux_proto::spawn_h2_ping_keepalive(pp, srv_dead.clone(), ka_secs);
+        }
         while let Some(Ok((req, respond))) = h2_conn.accept().await {
             let local_c = local.clone();
             let state_c = state.clone();
@@ -1145,6 +1207,7 @@ pub async fn handle_xhttp_server_conn<F>(
                 handle_xhttp_h2_stream(req, respond, local_c, state_c, cb_c).await;
             });
         }
+        srv_dead.store(true, Ordering::Relaxed);
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| h2_conn.poll_closed(cx)),
@@ -1154,7 +1217,7 @@ pub async fn handle_xhttp_server_conn<F>(
     }
 
     let reorder_win = if local.xhttp.max_buffered_posts > 0 {
-        local.xhttp.max_buffered_posts as usize
+        (local.xhttp.max_buffered_posts as usize).max(32)
     } else {
         MAX_XHTTP_REORDER_WINDOW
     };
@@ -1174,7 +1237,9 @@ pub async fn handle_xhttp_server_conn<F>(
             _ => break,
         };
 
-        if !validate_request_host_and_headers(&local, &req.host, &req.headers) {
+        let is_cors_options =
+            req.method == "OPTIONS" && req.headers.contains_key("access-control-request-method");
+        if !validate_request_host_and_headers(&local, &req.host, &req.headers, is_cors_options) {
             let _ = wr
                 .write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1189,7 +1254,15 @@ pub async fn handle_xhttp_server_conn<F>(
             .map(|s| s.as_str())
             .unwrap_or("*");
 
-        if req.method == "OPTIONS" && req.headers.contains_key("access-control-request-method") {
+        if is_cors_options {
+            if !path_matches_xhttp_base(&req.path, &local) {
+                let _ = wr
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                break;
+            }
             let acrm = req
                 .headers
                 .get("access-control-request-method")
@@ -1212,18 +1285,10 @@ pub async fn handle_xhttp_server_conn<F>(
 
         let route = match parse_xhttp_route(&req.method, &req.path, &req.headers, &local) {
             Ok(r) => r,
-            Err(404) => {
-                let _ = wr
-                    .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                break;
-            }
             Err(_) => {
                 let _ = wr
                     .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
                 break;
@@ -1337,7 +1402,7 @@ pub async fn handle_xhttp_server_conn<F>(
                                 match chunk_res {
                                     Ok(Some(chunk)) => {
                                         sess.touch(&state.epoch);
-                                        if sess.up_tx.send(SessionPacket::StreamData(chunk)).await.is_err() {
+                                        if sess.up_tx.send(SessionPacket::StreamData(Bytes::from(chunk))).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1350,6 +1415,7 @@ pub async fn handle_xhttp_server_conn<F>(
                                     None => std::future::pending::<()>().await,
                                 }
                             } => {
+                                sess.touch(&state.epoch);
                                 let ka_pad = generate_xhttp_padding(&local.xhttp);
                                 if write_http_chunk(&mut wr, ka_pad.as_bytes(), &mut scratch).await.is_err() {
                                     break;
@@ -1362,7 +1428,7 @@ pub async fn handle_xhttp_server_conn<F>(
                         read_exact_with_buf(&mut rd, &mut read_buf, req.content_length).await
                     {
                         sess.touch(&state.epoch);
-                        let _ = sess.up_tx.send(SessionPacket::StreamData(body)).await;
+                        let _ = sess.up_tx.send(SessionPacket::StreamData(Bytes::from(body))).await;
                     }
                 }
                 let _ = sess.up_tx.send(SessionPacket::StreamEof).await;
@@ -1410,7 +1476,7 @@ pub async fn handle_xhttp_server_conn<F>(
                     Vec::new()
                 };
 
-                let payload = header_or_cookie_data.unwrap_or(body);
+                let payload = Bytes::from(header_or_cookie_data.unwrap_or(body));
                 if explicit_eof || payload.is_empty() {
                     if !payload.is_empty() {
                         sess.touch(&state.epoch);
@@ -1485,17 +1551,28 @@ async fn handle_xhttp_h2_stream<F>(
         .map(|a| a.as_str())
         .or_else(|| hdr_map.get("host").map(|s| s.as_str()))
         .unwrap_or("");
-    if !validate_request_host_and_headers(&local, req_host, &hdr_map) {
+    let method = req.method().as_str().to_ascii_uppercase();
+    let is_cors_options = method == "OPTIONS" && hdr_map.contains_key("access-control-request-method");
+    if !validate_request_host_and_headers(&local, req_host, &hdr_map, is_cors_options) {
         send_empty_status(&mut respond, 404);
         return;
     }
+
+    let raw_uri = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
 
     let cors_origin = hdr_map
         .get("origin")
         .cloned()
         .unwrap_or_else(|| "*".to_string());
-    let method = req.method().as_str().to_ascii_uppercase();
-    if method == "OPTIONS" && hdr_map.contains_key("access-control-request-method") {
+    if is_cors_options {
+        if !path_matches_xhttp_base(&raw_uri, &local) {
+            send_empty_status(&mut respond, 404);
+            return;
+        }
         let acrm = hdr_map
             .get("access-control-request-method")
             .cloned()
@@ -1517,22 +1594,16 @@ async fn handle_xhttp_h2_stream<F>(
         return;
     }
 
-    let raw_uri = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
-
     let route = match parse_xhttp_route(&method, &raw_uri, &hdr_map, &local) {
         Ok(r) => r,
-        Err(status) => {
-            send_empty_status(&mut respond, status);
+        Err(_) => {
+            send_empty_status(&mut respond, 404);
             return;
         }
     };
 
     let reorder_win = if local.xhttp.max_buffered_posts > 0 {
-        local.xhttp.max_buffered_posts as usize
+        (local.xhttp.max_buffered_posts as usize).max(32)
     } else {
         MAX_XHTTP_REORDER_WINDOW
     };
@@ -1639,7 +1710,7 @@ async fn handle_xhttp_h2_stream<F>(
                                     sess.touch(&state.epoch);
                                     if sess
                                         .up_tx
-                                        .send(SessionPacket::StreamData(chunk.to_vec()))
+                                        .send(SessionPacket::StreamData(chunk))
                                         .await
                                         .is_err()
                                     {
@@ -1656,6 +1727,7 @@ async fn handle_xhttp_h2_stream<F>(
                             None => std::future::pending::<()>().await,
                         }
                     } => {
+                        sess.touch(&state.epoch);
                         if let Some(ref mut sb) = maybe_send_body {
                             let ka = generate_xhttp_padding(&local.xhttp);
                             if h2_send_chunk(sb, ka.as_bytes()).await.is_err() {
@@ -1691,7 +1763,7 @@ async fn handle_xhttp_h2_stream<F>(
                 }
                 all.extend_from_slice(&chunk);
             }
-            let payload = header_or_cookie_data.unwrap_or(all);
+            let payload = Bytes::from(header_or_cookie_data.unwrap_or(all));
             if explicit_eof || payload.is_empty() {
                 if !payload.is_empty() {
                     sess.touch(&state.epoch);
@@ -1736,16 +1808,22 @@ async fn handle_xhttp_h2_stream<F>(
 async fn dial_h2_client(
     conn: BoxStream,
     timeout_dur: Duration,
+    keep_alive_secs: Option<u64>,
 ) -> Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>), String> {
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(H2_STREAM_WINDOW)
-        .initial_connection_window_size(H2_CONN_WINDOW);
-    let (sender, h2_conn) = tokio::time::timeout(timeout_dur, builder.handshake(conn))
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_send_buffer_size(H2_MAX_SEND_BUF);
+    let (sender, mut h2_conn) = tokio::time::timeout(timeout_dur, builder.handshake(conn))
         .await
         .map_err(|_| "xhttp h2 handshake timeout".to_string())?
         .map_err(|e| format!("xhttp h2 handshake: {}", e))?;
     let dead = Arc::new(AtomicBool::new(false));
+    if let Some(pp) = h2_conn.ping_pong() {
+        super::mux_proto::spawn_h2_ping_keepalive(pp, dead.clone(), keep_alive_secs);
+    }
     let dead_c = dead.clone();
     tokio::spawn(async move {
         let _ = h2_conn.await;
@@ -1917,7 +1995,9 @@ impl H2XmuxPool {
         let _dial_slot = DialSlotGuard(&self.dialing);
 
         let raw = connect_transport(addr, local.clone(), binding.clone()).await?;
-        let (mut sender, dead) = dial_h2_client(raw, timeout_dur).await?;
+        let ka_secs = (local.xhttp.xmux.keep_alive_period > 0)
+            .then_some(local.xhttp.xmux.keep_alive_period as u64);
+        let (mut sender, dead) = dial_h2_client(raw, timeout_dur, ka_secs).await?;
         sender = sender.ready().await.map_err(|e| e.to_string())?;
         let active_streams = Arc::new(AtomicUsize::new(1));
         let active_guard = super::hysteria2::ActiveStreamGuard(active_streams.clone());
@@ -1932,7 +2012,14 @@ impl H2XmuxPool {
             let mut guard = self.conns.lock();
             guard.retain(|c| !c.dead.load(Ordering::Relaxed));
             while guard.len() >= max_conns {
-                guard.remove(0);
+                if let Some(idle_idx) = guard
+                    .iter()
+                    .position(|c| c.active_streams.load(Ordering::Relaxed) == 0)
+                {
+                    guard.remove(idle_idx);
+                } else {
+                    break;
+                }
             }
             guard.push(entry);
         }
@@ -2029,7 +2116,9 @@ pub async fn handle_xhttp_h3_stream<F>(
         hdr_map.get("host").map(|s| s.as_str()).unwrap_or("")
     };
 
-    if !validate_request_host_and_headers(&local, req_host, &hdr_map) {
+    let is_cors_options =
+        method == "OPTIONS" && hdr_map.contains_key("access-control-request-method");
+    if !validate_request_host_and_headers(&local, req_host, &hdr_map, is_cors_options) {
         send_h3_empty_status(&mut send, "404").await;
         return;
     }
@@ -2040,7 +2129,11 @@ pub async fn handle_xhttp_h3_stream<F>(
         .unwrap_or("*")
         .to_string();
 
-    if method == "OPTIONS" && hdr_map.contains_key("access-control-request-method") {
+    if is_cors_options {
+        if !path_matches_xhttp_base(&raw_path, &local) {
+            send_h3_empty_status(&mut send, "404").await;
+            return;
+        }
         let acrm = hdr_map
             .get("access-control-request-method")
             .map(|s| s.as_str())
@@ -2066,14 +2159,14 @@ pub async fn handle_xhttp_h3_stream<F>(
 
     let route = match parse_xhttp_route(&method, &raw_path, &hdr_map, &local) {
         Ok(r) => r,
-        Err(status) => {
-            send_h3_empty_status(&mut send, &status.to_string()).await;
+        Err(_) => {
+            send_h3_empty_status(&mut send, "404").await;
             return;
         }
     };
 
     let reorder_win = if local.xhttp.max_buffered_posts > 0 {
-        local.xhttp.max_buffered_posts as usize
+        (local.xhttp.max_buffered_posts as usize).max(32)
     } else {
         MAX_XHTTP_REORDER_WINDOW
     };
@@ -2180,7 +2273,7 @@ pub async fn handle_xhttp_h3_stream<F>(
                                 sess.touch(&state.epoch);
                                 if sess
                                     .up_tx
-                                    .send(SessionPacket::StreamData(chunk))
+                                    .send(SessionPacket::StreamData(Bytes::from(chunk)))
                                     .await
                                     .is_err()
                                 {
@@ -2196,6 +2289,7 @@ pub async fn handle_xhttp_h3_stream<F>(
                             None => std::future::pending::<()>().await,
                         }
                     } => {
+                        sess.touch(&state.epoch);
                         let ka = generate_xhttp_padding(&local.xhttp);
                         if super::hysteria2::write_h3_data_frame(&mut send, ka.as_bytes()).await.is_err() {
                             break;
@@ -2226,7 +2320,7 @@ pub async fn handle_xhttp_h3_stream<F>(
                 }
                 all.extend_from_slice(&chunk);
             }
-            let payload = header_or_cookie_data.unwrap_or(all);
+            let payload = Bytes::from(header_or_cookie_data.unwrap_or(all));
             if explicit_eof || payload.is_empty() {
                 if !payload.is_empty() {
                     sess.touch(&state.epoch);
@@ -2596,7 +2690,13 @@ where
                     break;
                 }
                 let mut reconnected = false;
-                for _ in 0..3 {
+                for attempt in 0..=PACKET_UP_RETRY_BACKOFF_MS.len() {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(
+                            PACKET_UP_RETRY_BACKOFF_MS[attempt - 1],
+                        ))
+                        .await;
+                    }
                     if let Ok(new_conn) =
                         connect_up(up_addr, ep_clone.clone(), binding_clone.clone()).await
                     {
@@ -2623,7 +2723,6 @@ where
                             break;
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 if !reconnected {
                     break;
@@ -2836,19 +2935,23 @@ async fn xhttp_client_connect_h3(
     } else {
         4
     };
-    let ep_clone = local.clone();
-    let up_base_owned = up_base.to_string();
-    let up_host_owned = up_host.to_string();
+    let ep_arc = Arc::new(local.clone());
+    let up_base_arc: Arc<str> = Arc::from(up_base);
+    let up_host_arc: Arc<str> = Arc::from(up_host);
+    let sid_arc: Arc<str> = Arc::from(sid.as_str());
+    let sni_arc: Arc<str> = Arc::from(sni.as_str());
     let (write_failed_tx, mut write_failed_rx) = tokio::sync::watch::channel(false);
 
     let write_task = tokio::spawn(async move {
         let mut seq = 0u64;
         let mut buf = vec![0u8; max_buf_cap];
         let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+        let seq_win = PacketSeqWindow::new();
         let mut in_flight = tokio::task::JoinSet::new();
 
         loop {
-            let chunk_target = sample_post_size(&ep_clone).min(buf.len());
+            while in_flight.try_join_next().is_some() {}
+            let chunk_target = sample_post_size(&ep_arc).min(buf.len());
             let (payload, is_eof_pkt) = match peer_rd.read(&mut buf[..chunk_target]).await {
                 Ok(0) => (Vec::new(), true),
                 Ok(n) => (buf[..n].to_vec(), false),
@@ -2857,17 +2960,19 @@ async fn xhttp_client_connect_h3(
             let pkt_seq = seq;
             seq += 1;
 
+            let seq_guard = seq_win.acquire(pkt_seq, CLIENT_PACKET_UP_MAX_SPAN).await;
             let Ok(permit) = sem.clone().acquire_owned().await else {
                 break;
             };
-            let ep_p = ep_clone.clone();
-            let base_p = up_base_owned.clone();
-            let host_p = up_host_owned.clone();
-            let sid_p = sid.clone();
-            let sni_p = sni.clone();
+            let ep_p = Arc::clone(&ep_arc);
+            let base_p = Arc::clone(&up_base_arc);
+            let host_p = Arc::clone(&up_host_arc);
+            let sid_p = Arc::clone(&sid_arc);
+            let sni_p = Arc::clone(&sni_arc);
             let wf_tx = write_failed_tx.clone();
 
             in_flight.spawn(async move {
+                let _seq_guard = seq_guard;
                 let _permit = permit;
                 let ct = if !payload.is_empty() && xhttp_data_placement(&ep_p.xhttp) == "body" {
                     Some("application/octet-stream")
@@ -2875,9 +2980,12 @@ async fn xhttp_client_connect_h3(
                     None
                 };
                 let mut delivered = false;
-                for attempt in 0..3 {
+                for attempt in 0..=PACKET_UP_RETRY_BACKOFF_MS.len() {
                     if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(
+                            PACKET_UP_RETRY_BACKOFF_MS[attempt - 1],
+                        ))
+                        .await;
                     }
                     let Ok((mut send, mut recv, _c, _g)) =
                         super::hysteria2::xhttp_h3_open_bi(up_addr, &ep_p, &sni_p).await
@@ -2932,7 +3040,7 @@ async fn xhttp_client_connect_h3(
             if *write_failed_tx.borrow() {
                 break;
             }
-            let interval_ms = sample_post_interval_ms(&ep_clone);
+            let interval_ms = sample_post_interval_ms(&ep_arc);
             if interval_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(interval_ms)).await;
             }
@@ -3144,11 +3252,12 @@ where
     } else {
         4
     };
-    let ep_clone = local.clone();
-    let binding_clone = binding.clone();
+    let ep_arc = Arc::new(local.clone());
+    let bind_arc = Arc::new(binding.clone());
     let connect_up = Arc::clone(&connect_transport);
-    let up_base_owned = up_base.to_string();
-    let up_host_owned = up_host.to_string();
+    let up_base_arc: Arc<str> = Arc::from(up_base);
+    let up_host_arc: Arc<str> = Arc::from(up_host);
+    let sid_arc: Arc<str> = Arc::from(sid.as_str());
     let up_pool_writer = up_pool.clone();
     let (write_failed_tx, mut write_failed_rx) = tokio::sync::watch::channel(false);
 
@@ -3156,10 +3265,12 @@ where
         let mut seq = 0u64;
         let mut buf = vec![0u8; max_buf_cap];
         let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+        let seq_win = PacketSeqWindow::new();
         let mut in_flight = tokio::task::JoinSet::new();
 
         loop {
-            let chunk_target = sample_post_size(&ep_clone).min(buf.len());
+            while in_flight.try_join_next().is_some() {}
+            let chunk_target = sample_post_size(&ep_arc).min(buf.len());
             let (payload, is_eof_pkt) = match peer_rd.read(&mut buf[..chunk_target]).await {
                 Ok(0) => (Vec::new(), true),
                 Ok(n) => (buf[..n].to_vec(), false),
@@ -3168,19 +3279,21 @@ where
             let pkt_seq = seq;
             seq += 1;
 
+            let seq_guard = seq_win.acquire(pkt_seq, CLIENT_PACKET_UP_MAX_SPAN).await;
             let Ok(permit) = sem.clone().acquire_owned().await else {
                 break;
             };
-            let ep_p = ep_clone.clone();
-            let bind_p = binding_clone.clone();
-            let base_p = up_base_owned.clone();
-            let host_p = up_host_owned.clone();
-            let sid_p = sid.clone();
+            let ep_p = Arc::clone(&ep_arc);
+            let bind_p = Arc::clone(&bind_arc);
+            let base_p = Arc::clone(&up_base_arc);
+            let host_p = Arc::clone(&up_host_arc);
+            let sid_p = Arc::clone(&sid_arc);
             let pool_p = up_pool_writer.clone();
             let conn_fn = connect_up.clone();
             let wf_tx = write_failed_tx.clone();
 
             in_flight.spawn(async move {
+                let _seq_guard = seq_guard;
                 let _permit = permit;
                 let ct = if !payload.is_empty() && xhttp_data_placement(&ep_p.xhttp) == "body" {
                     Some("application/octet-stream")
@@ -3188,9 +3301,12 @@ where
                     None
                 };
                 let mut delivered = false;
-                for attempt in 0..3 {
+                for attempt in 0..=PACKET_UP_RETRY_BACKOFF_MS.len() {
                     if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(
+                            PACKET_UP_RETRY_BACKOFF_MS[attempt - 1],
+                        ))
+                        .await;
                     }
                     let Ok((mut sender, _g)) = pool_p
                         .acquire(up_addr, &ep_p, &bind_p, req_timeout, &*conn_fn)
@@ -3248,7 +3364,7 @@ where
             if *write_failed_tx.borrow() {
                 break;
             }
-            let interval_ms = sample_post_interval_ms(&ep_clone);
+            let interval_ms = sample_post_interval_ms(&ep_arc);
             if interval_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(interval_ms)).await;
             }
@@ -3296,85 +3412,71 @@ where
     )))
 }
 
+struct PacketSeqWindow {
+    in_flight: Mutex<std::collections::BTreeSet<u64>>,
+    notify: tokio::sync::Notify,
+}
+
+struct PacketSeqGuard {
+    win: Arc<PacketSeqWindow>,
+    seq: u64,
+}
+
+impl Drop for PacketSeqGuard {
+    fn drop(&mut self) {
+        let mut g = self.win.in_flight.lock();
+        g.remove(&self.seq);
+        drop(g);
+        self.win.notify.notify_waiters();
+    }
+}
+
+impl PacketSeqWindow {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>, seq: u64, max_span: u64) -> PacketSeqGuard {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut g = self.in_flight.lock();
+                let oldest = g.iter().next().copied().unwrap_or(seq);
+                if seq.saturating_sub(oldest) < max_span {
+                    g.insert(seq);
+                    return PacketSeqGuard {
+                        win: Arc::clone(self),
+                        seq,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 fn wrap_h2_duplex(recv_body: h2::RecvStream, send_body: h2::SendStream<Bytes>) -> BoxStream {
-    wrap_h2_duplex_keep(recv_body, send_body, ())
+    Box::new(super::mux_proto::H2DirectStream::from_parts(
+        recv_body, send_body, None,
+    ))
 }
 
 fn wrap_h2_duplex_keep<K>(
-    mut recv_body: h2::RecvStream,
-    mut send_body: h2::SendStream<Bytes>,
+    recv_body: h2::RecvStream,
+    send_body: h2::SendStream<Bytes>,
     keep: K,
 ) -> BoxStream
 where
     K: Send + 'static,
 {
-    let keep = Arc::new(Mutex::new(keep));
-    let keep_w = keep.clone();
-    let (local_stream, peer_stream) = tokio::io::duplex(256 * 1024);
-    let (mut peer_rd, mut peer_wr) = tokio::io::split(peer_stream);
-    let (write_failed_tx, mut write_failed_rx) = tokio::sync::watch::channel(false);
-
-    let write_task = tokio::spawn(async move {
-        let _keep = keep_w;
-        let mut buf = vec![0u8; 65536];
-        let mut clean_eof = false;
-        loop {
-            match peer_rd.read(&mut buf).await {
-                Ok(0) => {
-                    clean_eof = true;
-                    let _ = send_body.send_data(Bytes::new(), true);
-                    break;
-                }
-                Ok(n) => {
-                    if h2_send_chunk(&mut send_body, &buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !clean_eof {
-            let _ = write_failed_tx.send(true);
-            send_body.send_reset(h2::Reason::CANCEL);
-        }
-    });
-
-    let write_abort = write_task.abort_handle();
-    let read_task = tokio::spawn(async move {
-        let _keep = keep;
-        let mut read_errored = false;
-        loop {
-            tokio::select! {
-                _ = write_failed_rx.changed() => {
-                    if *write_failed_rx.borrow() {
-                        read_errored = true;
-                        break;
-                    }
-                }
-                chunk_res = recv_body.data() => {
-                    match chunk_res {
-                        Some(Ok(chunk)) => {
-                            let _ = recv_body.flow_control().release_capacity(chunk.len());
-                            if !chunk.is_empty() && peer_wr.write_all(&chunk).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Err(_)) => {
-                            read_errored = true;
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        if read_errored {
-            write_abort.abort();
-        }
-        let _ = peer_wr.shutdown().await;
-    });
-
-    Box::new(TaskedDuplex::new(local_stream, vec![write_task, read_task]))
+    Box::new(super::mux_proto::H2DirectStream::from_parts(
+        recv_body,
+        send_body,
+        Some(Arc::new(Mutex::new(keep))),
+    ))
 }
 
 fn wrap_chunked_duplex<R, W>(rd: R, wr: W, read_buf: Vec<u8>) -> BoxStream
@@ -3828,5 +3930,33 @@ mod tests {
             }
             other => panic!("unexpected route parse result: {:?}", other.err()),
         }
+    }
+
+    #[tokio::test]
+    async fn packet_seq_window_bounds_out_of_order_span_until_lagging_post_completes() {
+        let win = PacketSeqWindow::new();
+        let g0 = win.acquire(0, 4).await;
+        let _g1 = win.acquire(1, 4).await;
+        drop(_g1);
+        let _g3 = win.acquire(3, 4).await;
+        drop(_g3);
+
+        // seq=4 exceeds max_span=4 while seq=0 is still unacknowledged
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), win.acquire(4, 4))
+                .await
+                .is_err(),
+            "seq=4 must backpressure while lagging seq=0 is still unacked"
+        );
+
+        let w2 = Arc::clone(&win);
+        let waiter = tokio::spawn(async move { w2.acquire(4, 4).await });
+        tokio::task::yield_now().await;
+        drop(g0);
+
+        let _g4 = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("seq=4 must unblock immediately once seq=0 completes")
+            .unwrap();
     }
 }
