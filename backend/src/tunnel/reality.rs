@@ -5,9 +5,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Key, Nonce, Tag};
-use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -15,6 +12,10 @@ use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{EncapsulationKey, MlKem768};
 use parking_lot::Mutex;
 use rand::RngCore;
+use ring::aead::{
+    Aad as RingAad, LessSafeKey, Nonce as RingNonce, Tag as RingTag, UnboundKey, AES_128_GCM,
+    AES_256_GCM, CHACHA20_POLY1305,
+};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -65,6 +66,7 @@ struct ReplayCacheInner {
 
 pub struct RealityReplayCache {
     inner: Mutex<ReplayCacheInner>,
+    dest_flights: Mutex<HashMap<(String, bool), (MirroredDestFlight, Instant)>>,
 }
 
 impl RealityReplayCache {
@@ -74,7 +76,35 @@ impl RealityReplayCache {
                 seen: HashMap::new(),
                 order: VecDeque::new(),
             }),
+            dest_flights: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn get_mirrored_flight(
+        &self,
+        dest: &str,
+        has_pq: bool,
+        offered_ciphers: &[u16],
+    ) -> Option<MirroredDestFlight> {
+        let now = Instant::now();
+        let mut g = self.dest_flights.lock();
+        if let Some((f, ts)) = g.get(&(dest.to_string(), has_pq)) {
+            if now.saturating_duration_since(*ts) < Duration::from_secs(300)
+                && offered_ciphers.contains(&f.cipher.id())
+            {
+                return Some(f.clone());
+            }
+        }
+        if g.len() > 32 {
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        }
+        None
+    }
+
+    fn put_mirrored_flight(&self, dest: String, has_pq: bool, flight: MirroredDestFlight) {
+        self.dest_flights
+            .lock()
+            .insert((dest, has_pq), (flight, Instant::now()));
     }
 
     pub fn check_and_insert(&self, sid: [u8; 32], ttl: Duration) -> bool {
@@ -159,45 +189,35 @@ impl Tls13Cipher {
     }
 }
 
-enum CipherKey {
-    Aes128(Aes128Gcm),
-    Aes256(Aes256Gcm),
-    ChaCha(ChaCha20Poly1305),
+struct CipherKey {
+    key: LessSafeKey,
 }
 
 impl CipherKey {
     fn new(cipher: Tls13Cipher, key: &[u8]) -> io::Result<Self> {
-        match cipher {
-            Tls13Cipher::Aes128GcmSha256 => Ok(Self::Aes128(
-                Aes128Gcm::new_from_slice(key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes128 key"))?,
-            )),
-            Tls13Cipher::Aes256GcmSha384 => Ok(Self::Aes256(
-                Aes256Gcm::new_from_slice(key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes256 key"))?,
-            )),
-            Tls13Cipher::ChaCha20Poly1305Sha256 => Ok(Self::ChaCha(
-                ChaCha20Poly1305::new_from_slice(key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chacha key"))?,
-            )),
-        }
+        let alg = match cipher {
+            Tls13Cipher::Aes128GcmSha256 => &AES_128_GCM,
+            Tls13Cipher::Aes256GcmSha384 => &AES_256_GCM,
+            Tls13Cipher::ChaCha20Poly1305Sha256 => &CHACHA20_POLY1305,
+        };
+        let unbound = UnboundKey::new(alg, key)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD key length"))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+        })
     }
 
     fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> io::Result<[u8; 16]> {
-        let n = Nonce::from_slice(nonce);
-        let tag = match self {
-            Self::Aes128(c) => c
-                .encrypt_in_place_detached(n, aad, buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes128 encrypt"))?,
-            Self::Aes256(c) => c
-                .encrypt_in_place_detached(n, aad, buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes256 encrypt"))?,
-            Self::ChaCha(c) => c
-                .encrypt_in_place_detached(chacha20poly1305::Nonce::from_slice(nonce), aad, buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chacha encrypt"))?,
-        };
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                RingAad::from(aad),
+                buf,
+            )
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD encrypt"))?;
         let mut out = [0u8; 16];
-        out.copy_from_slice(tag.as_slice());
+        out.copy_from_slice(tag.as_ref());
         Ok(out)
     }
 
@@ -208,24 +228,16 @@ impl CipherKey {
         buf: &mut [u8],
         tag_bytes: &[u8; 16],
     ) -> io::Result<()> {
-        let n = Nonce::from_slice(nonce);
-        let tag = Tag::from_slice(tag_bytes);
-        match self {
-            Self::Aes128(c) => c
-                .decrypt_in_place_detached(n, aad, buf, tag)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes128 decrypt")),
-            Self::Aes256(c) => c
-                .decrypt_in_place_detached(n, aad, buf, tag)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aes256 decrypt")),
-            Self::ChaCha(c) => c
-                .decrypt_in_place_detached(
-                    chacha20poly1305::Nonce::from_slice(nonce),
-                    aad,
-                    buf,
-                    chacha20poly1305::Tag::from_slice(tag_bytes),
-                )
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chacha decrypt")),
-        }
+        self.key
+            .open_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                RingAad::from(aad),
+                RingTag::from(*tag_bytes),
+                buf,
+                0..,
+            )
+            .map(|_| ())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD decrypt"))
     }
 }
 
@@ -515,14 +527,22 @@ fn encrypt_reality_session_id(
     plaintext16: &[u8; 16],
     aad: &[u8],
 ) -> io::Result<[u8; 32]> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(auth_key));
+    let unbound = UnboundKey::new(&AES_256_GCM, auth_key)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM key failed"))?;
+    let cipher = LessSafeKey::new(unbound);
+    let mut n = [0u8; 12];
+    n.copy_from_slice(&nonce12[..12]);
     let mut buf = *plaintext16;
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce12), aad, &mut buf)
+        .seal_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(n),
+            RingAad::from(aad),
+            &mut buf,
+        )
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM encrypt failed"))?;
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&buf);
-    out[16..].copy_from_slice(tag.as_slice());
+    out[16..].copy_from_slice(tag.as_ref());
     Ok(out)
 }
 
@@ -532,19 +552,36 @@ fn decrypt_reality_session_id(
     ciphertext32: &[u8; 32],
     aad: &[u8],
 ) -> io::Result<[u8; 16]> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(auth_key));
+    let unbound = UnboundKey::new(&AES_256_GCM, auth_key)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM key failed"))?;
+    let cipher = LessSafeKey::new(unbound);
+    let mut n = [0u8; 12];
+    n.copy_from_slice(&nonce12[..12]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&ciphertext32[16..]);
     let mut buf = [0u8; 16];
     buf.copy_from_slice(&ciphertext32[..16]);
-    let tag = Tag::from_slice(&ciphertext32[16..]);
     if cipher
-        .decrypt_in_place_detached(Nonce::from_slice(nonce12), aad, &mut buf, tag)
+        .open_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(n),
+            RingAad::from(aad),
+            RingTag::from(tag),
+            &mut buf,
+            0..,
+        )
         .is_ok()
     {
         return Ok(buf);
     }
     buf.copy_from_slice(&ciphertext32[..16]);
     cipher
-        .decrypt_in_place_detached(Nonce::from_slice(nonce12), b"", &mut buf, tag)
+        .open_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(n),
+            RingAad::empty(),
+            RingTag::from(tag),
+            &mut buf,
+            0..,
+        )
         .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "invalid reality session_id"))?;
     Ok(buf)
 }
@@ -935,24 +972,7 @@ pub async fn reality_accept_stream(
     cfg: &RealityServerConfig,
 ) -> io::Result<Option<RealityTlsStream<TcpStream>>> {
     let dest_trimmed = cfg.dest.trim().to_string();
-    let connect_dest = async {
-        if dest_trimmed.is_empty() {
-            return None;
-        }
-        match tokio::time::timeout(
-            Duration::from_millis(2500),
-            TcpStream::connect(&dest_trimmed),
-        )
-        .await
-        {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                Some(s)
-            }
-            _ => None,
-        }
-    };
-    let read_initial = async {
+    let initial_res = {
         let mut hdr = [0u8; 5];
         inner.read_exact(&mut hdr).await?;
         let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
@@ -962,21 +982,21 @@ pub async fn reality_accept_stream(
             if let Ok(n) = inner.read(&mut rest).await {
                 raw.extend_from_slice(&rest[..n]);
             }
-            return Ok::<Result<Vec<u8>, Vec<u8>>, io::Error>(Err(raw));
+            Err(raw)
+        } else {
+            let mut hs_msg = vec![0u8; rec_len];
+            inner.read_exact(&mut hs_msg).await?;
+            let mut raw_record = Vec::with_capacity(5 + rec_len);
+            raw_record.extend_from_slice(&hdr);
+            raw_record.extend_from_slice(&hs_msg);
+            Ok(raw_record)
         }
-        let mut hs_msg = vec![0u8; rec_len];
-        inner.read_exact(&mut hs_msg).await?;
-        let mut raw_record = Vec::with_capacity(5 + rec_len);
-        raw_record.extend_from_slice(&hdr);
-        raw_record.extend_from_slice(&hs_msg);
-        Ok(Ok(raw_record))
     };
 
-    let (initial_res, dest_conn) = tokio::join!(read_initial, connect_dest);
-    let raw_record = match initial_res? {
+    let raw_record = match initial_res {
         Ok(rec) => rec,
         Err(raw) => {
-            fallback_with_conn(inner, dest_conn, raw, &dest_trimmed).await;
+            fallback_with_conn(inner, None, raw, &dest_trimmed).await;
             return Ok(None);
         }
     };
@@ -985,7 +1005,7 @@ pub async fn reality_accept_stream(
     let ch = match parse_client_hello(&hs_msg) {
         Ok(c) => c,
         Err(_) => {
-            fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+            fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
             return Ok(None);
         }
     };
@@ -996,7 +1016,7 @@ pub async fn reality_accept_stream(
             .iter()
             .any(|s| s.eq_ignore_ascii_case(&ch.sni))
     {
-        fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+        fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
         return Ok(None);
     }
 
@@ -1004,14 +1024,14 @@ pub async fn reality_accept_stream(
     let cli_pub = PublicKey::from(ch.x25519_pub);
     let shared = srv_static.diffie_hellman(&cli_pub);
     if shared.as_bytes().iter().all(|&b| b == 0) {
-        fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+        fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
         return Ok(None);
     }
 
     let auth_key = match derive_reality_auth_key(shared.as_bytes(), &ch.client_random[..20]) {
         Ok(k) => k,
         Err(_) => {
-            fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+            fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
             return Ok(None);
         }
     };
@@ -1026,7 +1046,7 @@ pub async fn reality_accept_stream(
     ) {
         Ok(p) => p,
         Err(_) => {
-            fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+            fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
             return Ok(None);
         }
     };
@@ -1038,11 +1058,38 @@ pub async fn reality_accept_stream(
         cfg.max_time_diff_ms,
         &cfg.replay_cache,
     ) {
-        fallback_with_conn(inner, dest_conn, raw_record, &dest_trimmed).await;
+        fallback_with_conn(inner, None, raw_record, &dest_trimmed).await;
         return Ok(None);
     }
 
-    let mirrored = mirror_dest_server_flight(dest_conn, &raw_record, &ch.cipher_suites).await;
+    let has_pq_offer = ch.mlkem768_share.is_some();
+    let mirrored = if dest_trimmed.is_empty() {
+        None
+    } else if let Some(cached) =
+        cfg.replay_cache
+            .get_mirrored_flight(&dest_trimmed, has_pq_offer, &ch.cipher_suites)
+    {
+        Some(cached)
+    } else {
+        let dest_conn = match tokio::time::timeout(
+            Duration::from_millis(2500),
+            TcpStream::connect(&dest_trimmed),
+        )
+        .await
+        {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                Some(s)
+            }
+            _ => None,
+        };
+        let m = mirror_dest_server_flight(dest_conn, &raw_record, &ch.cipher_suites).await;
+        if let Some(ref f) = m {
+            cfg.replay_cache
+                .put_mirrored_flight(dest_trimmed.clone(), has_pq_offer, f.clone());
+        }
+        m
+    };
 
     let cipher = mirrored
         .as_ref()
@@ -1371,6 +1418,7 @@ const TLS13_HRR_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
+#[derive(Clone)]
 struct MirroredDestFlight {
     cipher: Tls13Cipher,
     selected_group: u16,
@@ -1413,7 +1461,7 @@ async fn mirror_dest_server_flight(
         let wait = if enc_record_lens.is_empty() {
             Duration::from_millis(1500)
         } else {
-            Duration::from_millis(80)
+            Duration::from_millis(5)
         };
         let Ok(Ok((hdr, body))) = tokio::time::timeout(wait, read_tls_record(&mut remote)).await
         else {

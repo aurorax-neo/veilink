@@ -13,7 +13,7 @@ Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-late
 | `tokio`、`tokio-util`、`tokio-stream` | 异步运行时与 I/O 工具 | MIT |
 | `axum`、`tower`、`http`、`http-body`、`http-body-util` | Web / API 与控制面 HTTP 路由处理 | MIT |
 | `hyper`、`hyper-util`、`h2` | HTTP/1.1 与 HTTP/2 协议栈及 `h2mux` | MIT |
-| `rustls`、`tokio-rustls`、`hyper-rustls`、`rustls-pemfile`、`rustls-pki-types` | TLS 1.2/1.3 协议栈与 PEM 解析 | Apache-2.0 OR ISC OR MIT |
+| `rustls`、`tokio-rustls`、`hyper-rustls`、`rustls-pemfile`、`rustls-pki-types`、`ring` | TLS 1.2/1.3 协议栈、硬件加速 AEAD 与 PEM 解析 | Apache-2.0 OR ISC OR MIT |
 | `webpki-roots` | Mozilla 根证书集 | MPL-2.0 |
 | `quinn`、`quinn-proto` | QUIC 传输层与状态机实现（用于 Hysteria2 与 HTTP/3） | MIT OR Apache-2.0 |
 | `rusqlite`（含 `bundled` SQLite） | SQLite 数据库存储驱动 | MIT（SQLite 核心为 Public Domain） |

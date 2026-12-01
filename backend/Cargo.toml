@@ -1,6 +1,6 @@
 [package]
 name = "veilink"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 build = "build.rs"
 
@@ -42,6 +42,7 @@ quinn-proto = { version = "0.11", default-features = false }
 rand = "0.9"
 rcgen = "0.13"
 regex = "1"
+ring = "0.17"
 rusqlite = { version = "0.33", features = ["bundled"] }
 rust-embed = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

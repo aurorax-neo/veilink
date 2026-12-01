@@ -8,6 +8,22 @@ Release。
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-01
+
+### Performance & VLESS Protocol Fixes
+
+- **切换 `REALITY` 与 `VLESS Encryption` 至 `ring` 硬件汇编 AEAD，单流吞吐提升 10–16 倍**（`tunnel/reality.rs` / `tunnel/vless_enc.rs` / `Cargo.toml` / `THIRD_PARTY_NOTICES.md`）：
+  - 将 `REALITY`（`AES-128-GCM` / `AES-256-GCM` / `ChaCha20-Poly1305` 及 `session_id` 鉴权加解密）与 `VLESS Encryption` 数据面全面切换至 `ring::aead::LessSafeKey`（启用 x86_64 `AES-NI`/`VAES`/`CLMUL` 与 `ARMv8 Crypto`/`PMULL` 硬件加速），消除原纯软实现导致的单核吞吐瓶颈；同时将 `VLESS Encryption` 单帧写入块由 `8 KiB` 对齐至标准 TLS 记录上限 `16 KiB`、双向原始流转发缓冲提升至 `64 KiB`。
+- **优化 `REALITY` 授权握手 `dest` 镜像缓存并消除 `80ms` 尾包超时等待**（`tunnel/reality.rs`）：
+  - `reality_accept_stream` 改为先完成 `ClientHello` 读取与 `short_id` / HMAC 恒定时间鉴权，未授权主动探测仍 100% 实时建连回源透传真实 `dest`；对已授权隧道连接按 `(dest, pq_offer)` 维度以 `300s` TTL 缓存 `MirroredDestFlight` 并将首次镜像尾包聚合等待由 `80ms` 缩减至 `5ms`，在保持线级 `ServerHello` 指纹一致的前提下将建连延迟由 `86–227ms` 降至 `<1ms`，同时消除对伪装目标站的高频半开连接噪音。
+- **修复 `h2mux` / `yamux` / `smux` 多连接池并发坍缩并扩大跨洋流控窗口**（`tunnel/mod.rs` / `tunnel/mux_proto.rs`）：
+  - 修复 `v0.7.1` 中 `acquire_mux_opener` 对 `h2mux` 按 `active / 8` 分桶以及 `active_streams` 延迟至子流首包写完后才自增导致的并发连接堆积单核退化问题：改为在选路锁内同步原子预占 `MuxStreamGuard`，全类型 TCP `mux` 统一按最小活跃流优先（顺序单流优先复用热连接，并发突发流立即均摊至全部 `pool` 条载体连接并由各 `worker` 预热）。
+  - 将 `smux` 初始流窗口由 `2 MiB` 提升至 `16 MiB`（单帧上限 `65520B`），`h2mux` 流窗口 / 连接窗口提升至 `16 MiB / 64 MiB`，`yamux` 发送分片由 `16 KiB` 提升至 `64 KiB`。
+- **修复 `XHTTP H2` 共享连接池跨握手持锁与单连接瓶颈**（`tunnel/xhttp.rs`）：
+  - 移除 `H2XmuxPool::acquire` 跨网络握手持有的异步 `Mutex`；空闲连接（`active_streams == 0`）优先直接复用以保留浏览器级长连接特征，并发流到达时无锁并行扩展至最多 `8` 条 HTTP/2 连接，并将 H2 流控窗口提升至 `16 MiB / 64 MiB`。
+- **消除首包窥探空等待与待命流串行补池延迟，加固 `Vision` 延迟握手识别**（`tunnel/mod.rs` / `tunnel/vision.rs`）：
+  - `peek_initial_visitor_bytes` 改为栈缓冲 + `yield_now` + `150 µs` 微轮询，消除服务端先发包协议的 `2ms` 固定等待；待命流池扩容至 `6` 条并改为并发异步抖动补池，`SessionHandle` 新增 `in_flight_dials` 计分使回退拨号均匀分布至全连接池；`VisionFilterState` 在识别到内层 TLS `ClientHello` 时重置 `8` 包过滤窗口，确保待命流上延迟或分片到达的内层 TLS 1.3 握手仍能 100% 触发 `VISION_CMD_DIRECT` 零拷贝裸流拼接。
+
 ## [0.7.1] - 2026-12-01
 
 ### Performance & Cross-Ocean Tunnel Optimization

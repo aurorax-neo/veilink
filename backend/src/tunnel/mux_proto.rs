@@ -420,8 +420,8 @@ const SMUX_CMD_FIN: u8 = 1;
 const SMUX_CMD_PSH: u8 = 2;
 const SMUX_CMD_NOP: u8 = 3;
 const SMUX_CMD_UPD: u8 = 4;
-const SMUX_INIT_WINDOW: u32 = 2 * 1024 * 1024;
-const SMUX_MAX_FRAME_DATA: usize = 32 * 1024;
+const SMUX_INIT_WINDOW: u32 = 16 * 1024 * 1024;
+const SMUX_MAX_FRAME_DATA: usize = 65520;
 
 type SmuxFrame = (u8, u32, Vec<u8>);
 type SmuxPermitFut = Pin<
@@ -1103,6 +1103,14 @@ enum SingMuxRespState {
     Established,
 }
 
+pub struct MuxStreamGuard(Arc<AtomicUsize>);
+
+impl Drop for MuxStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// 0-RTT sing-mux stream wrapper: lets the gateway immediately write visitor bytes right
 /// behind `sing_mux_stream_request` in Flight 1, while stripping the 1-byte `0x00` status
 /// (or surfacing `[0x01][u16 len][err]`) lazily on the first `poll_read`.
@@ -1110,13 +1118,7 @@ struct DeferredSingMuxStream {
     inner: BoxStream,
     state: SingMuxRespState,
     hdr_buf: Vec<u8>,
-    active_streams: Arc<AtomicUsize>,
-}
-
-impl Drop for DeferredSingMuxStream {
-    fn drop(&mut self) {
-        self.active_streams.fetch_sub(1, Ordering::Relaxed);
-    }
+    _guard: MuxStreamGuard,
 }
 
 impl AsyncRead for DeferredSingMuxStream {
@@ -1250,10 +1252,11 @@ impl SingMuxOpener {
             SingMuxProto::Yamux => {
                 let mut cfg = yamux::Config::default();
                 cfg.set_read_after_close(true);
+                cfg.set_split_send_size(64 * 1024);
                 let mut conn =
                     yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Client);
                 let (open_tx, mut open_rx) =
-                    mpsc::channel::<oneshot::Sender<Result<BoxStream, String>>>(128);
+                    mpsc::channel::<oneshot::Sender<Result<BoxStream, String>>>(256);
                 let closed = Arc::new(AtomicBool::new(false));
                 let closed_c = closed.clone();
                 tokio::spawn(async move {
@@ -1302,8 +1305,8 @@ impl SingMuxOpener {
             SingMuxProto::H2Mux => {
                 let mut builder = h2::client::Builder::new();
                 builder
-                    .initial_window_size(4 * 1024 * 1024)
-                    .initial_connection_window_size(16 * 1024 * 1024);
+                    .initial_window_size(16 * 1024 * 1024)
+                    .initial_connection_window_size(64 * 1024 * 1024);
                 let (sender, h2_conn) =
                     tokio::time::timeout(Duration::from_secs(10), builder.handshake(stream))
                         .await
@@ -1399,20 +1402,28 @@ impl SingMuxOpener {
         }
     }
 
+    #[inline]
+    pub fn reserve_stream(&self) -> MuxStreamGuard {
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        MuxStreamGuard(self.active_streams.clone())
+    }
+
     pub async fn open_tcp_substream(
         &self,
         target_host: &str,
         target_port: u16,
     ) -> Result<BoxStream, String> {
-        self.open_tcp_substream_with_initial(target_host, target_port, &[])
+        let guard = self.reserve_stream();
+        self.open_tcp_substream_with_guard(target_host, target_port, &[], guard)
             .await
     }
 
-    pub async fn open_tcp_substream_with_initial(
+    pub async fn open_tcp_substream_with_guard(
         &self,
         target_host: &str,
         target_port: u16,
         initial_payload: &[u8],
+        guard: MuxStreamGuard,
     ) -> Result<BoxStream, String> {
         let mut sub = self.open_raw_substream().await?;
         let mut first_flight = Vec::with_capacity(12 + target_host.len() + initial_payload.len());
@@ -1426,12 +1437,11 @@ impl SingMuxOpener {
         sub.flush().await.map_err(|e| e.to_string())?;
         self.last_data_ms
             .store(super::mono_now_ms(), Ordering::Relaxed);
-        self.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(DeferredSingMuxStream {
             inner: sub,
             state: SingMuxRespState::PendingStatus,
             hdr_buf: Vec::new(),
-            active_streams: self.active_streams.clone(),
+            _guard: guard,
         }))
     }
 }
@@ -1446,7 +1456,7 @@ pub async fn serve_sing_mux_responder<F>(
     let on_substream = Arc::new(on_substream);
     match proto {
         SingMuxProto::Smux => {
-            let (acc_tx, mut acc_rx) = mpsc::channel::<BoxStream>(128);
+            let (acc_tx, mut acc_rx) = mpsc::channel::<BoxStream>(256);
             let (_ctrl_tx, _data_tx, _streams, _closed) = spawn_smux_engine(stream, Some(acc_tx));
             while let Some(sub) = acc_rx.recv().await {
                 let cb = on_substream.clone();
@@ -1456,6 +1466,7 @@ pub async fn serve_sing_mux_responder<F>(
         SingMuxProto::Yamux => {
             let mut cfg = yamux::Config::default();
             cfg.set_read_after_close(true);
+            cfg.set_split_send_size(64 * 1024);
             let mut conn =
                 yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Server);
             while let Some(Ok(y_stream)) =
@@ -1468,9 +1479,9 @@ pub async fn serve_sing_mux_responder<F>(
         SingMuxProto::H2Mux => {
             let mut builder = h2::server::Builder::new();
             builder
-                .initial_window_size(4 * 1024 * 1024)
-                .initial_connection_window_size(16 * 1024 * 1024)
-                .max_concurrent_streams(512);
+                .initial_window_size(16 * 1024 * 1024)
+                .initial_connection_window_size(64 * 1024 * 1024)
+                .max_concurrent_streams(1024);
             let Ok(Ok(mut h2_conn)) =
                 tokio::time::timeout(Duration::from_secs(10), builder.handshake(stream)).await
             else {

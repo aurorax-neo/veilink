@@ -651,6 +651,7 @@ impl VisionFilterState {
             if (1..=3).contains(&data[2]) && data[5] == 0x01 {
                 self.is_tls12_or_above = true;
                 self.is_tls = true;
+                self.packets_to_filter = VISION_PACKET_FILTER_COUNT;
             } else if data[2] == 0x03 && data[5] == 0x02 {
                 self.is_tls12_or_above = true;
                 self.is_tls = true;

@@ -6,13 +6,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use aes::Aes256;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce, Tag};
-use chacha20poly1305::ChaCha20Poly1305;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768};
 use parking_lot::Mutex;
+use ring::aead::{
+    Aad as RingAad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::task::AbortHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -27,8 +27,8 @@ pub const MLKEM768_CT_LEN: usize = 1088;
 pub const TAG_LEN: usize = 16;
 
 const MAX_NONCE: [u8; 12] = [0xFF; 12];
-const WRITE_CHUNK: usize = 8192;
-const MAX_WRITE_BATCH: usize = 8 * WRITE_CHUNK;
+const WRITE_CHUNK: usize = 16384;
+const MAX_WRITE_BATCH: usize = 4 * WRITE_CHUNK;
 
 fn derive_key(ctx: &[u8], key_material: &[u8]) -> [u8; 32] {
     use blake3::hazmat::HasherExt;
@@ -237,23 +237,34 @@ fn new_ctr(key: &[u8], iv: &[u8; 16]) -> Aes256Ctr {
     Aes256Ctr::new((&k).into(), iv.into())
 }
 
-enum CipherImpl {
-    Aes(Box<Aes256Gcm>),
-    ChaCha(Box<ChaCha20Poly1305>),
+struct CipherImpl {
+    key: LessSafeKey,
 }
 
 impl CipherImpl {
-    fn seal_detached(&self, nonce: &[u8; 12], ad: &[u8], data: &mut [u8]) -> [u8; TAG_LEN] {
-        let tag = match self {
-            Self::Aes(c) => c
-                .encrypt_in_place_detached(Nonce::from_slice(nonce), ad, data)
-                .expect("AES-256-GCM seal"),
-            Self::ChaCha(c) => c
-                .encrypt_in_place_detached(Nonce::from_slice(nonce), ad, data)
-                .expect("ChaCha20-Poly1305 seal"),
+    fn new(k: &[u8; 32], use_aes: bool) -> Self {
+        let alg = if use_aes {
+            &AES_256_GCM
+        } else {
+            &CHACHA20_POLY1305
         };
+        let unbound = UnboundKey::new(alg, k).expect("VLESS AEAD key");
+        Self {
+            key: LessSafeKey::new(unbound),
+        }
+    }
+
+    fn seal_detached(&self, nonce: &[u8; 12], ad: &[u8], data: &mut [u8]) -> [u8; TAG_LEN] {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                RingAad::from(ad),
+                data,
+            )
+            .expect("VLESS AEAD seal");
         let mut out = [0u8; TAG_LEN];
-        out.copy_from_slice(&tag);
+        out.copy_from_slice(tag.as_ref());
         out
     }
 
@@ -266,17 +277,15 @@ impl CipherImpl {
         if buf.len() < TAG_LEN {
             return Err(());
         }
-        let split = buf.len() - TAG_LEN;
-        let (data, tag_slice) = buf.split_at_mut(split);
-        let tag = Tag::from_slice(tag_slice);
-        let res = match self {
-            Self::Aes(c) => c.decrypt_in_place_detached(Nonce::from_slice(nonce), ad, data, tag),
-            Self::ChaCha(c) => c.decrypt_in_place_detached(Nonce::from_slice(nonce), ad, data, tag),
-        };
-        if res.is_err() {
-            return Err(());
-        }
-        Ok(split)
+        let plain = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(*nonce),
+                RingAad::from(ad),
+                buf,
+            )
+            .map_err(|_| ())?;
+        Ok(plain.len())
     }
 
     fn open_trailing(&self, nonce: &[u8; 12], ad: &[u8], buf: &mut Vec<u8>) -> Result<(), ()> {
@@ -294,11 +303,7 @@ struct Aead {
 impl Aead {
     fn new(ctx: &[u8], key: &[u8], use_aes: bool) -> Self {
         let k = derive_key(ctx, key);
-        let cipher = if use_aes {
-            CipherImpl::Aes(Box::new(Aes256Gcm::new((&k).into())))
-        } else {
-            CipherImpl::ChaCha(Box::new(ChaCha20Poly1305::new((&k).into())))
-        };
+        let cipher = CipherImpl::new(&k, use_aes);
         Self {
             cipher,
             nonce: [0u8; 12],
@@ -707,44 +712,47 @@ impl ServerInstance {
 
         let pfs_exchange_len = MLKEM768_CT_LEN + X25519_LEN + TAG_LEN;
         padding_lens[0] += pfs_exchange_len + 32;
-        let mut rest = server_hello.as_slice();
-        for (i, &l) in padding_lens.iter().enumerate() {
-            if l > 0 {
-                let take = l.min(rest.len());
-                stream
-                    .write_all(&rest[..take])
+        {
+            let (mut rd, mut wr) = tokio::io::split(&mut stream);
+            let write_fut = async {
+                let mut rest = server_hello.as_slice();
+                for (i, &l) in padding_lens.iter().enumerate() {
+                    if l > 0 {
+                        let take = l.min(rest.len());
+                        wr.write_all(&rest[..take])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        rest = &rest[take..];
+                    }
+                    if let Some(gap) = padding_gaps.get(i) {
+                        if !gap.is_zero() {
+                            wr.flush().await.map_err(|e| e.to_string())?;
+                            tokio::time::sleep(*gap).await;
+                        }
+                    }
+                }
+                if !rest.is_empty() {
+                    wr.write_all(rest).await.map_err(|e| e.to_string())?;
+                }
+                wr.flush().await.map_err(|e| e.to_string())
+            };
+            let read_pad_fut = async {
+                let mut enc_len2 = [0u8; 18];
+                rd.read_exact(&mut enc_len2)
                     .await
                     .map_err(|e| e.to_string())?;
-                rest = &rest[take..];
-            }
-            if let Some(gap) = padding_gaps.get(i) {
-                if !gap.is_zero() {
-                    stream.flush().await.map_err(|e| e.to_string())?;
-                    tokio::time::sleep(*gap).await;
-                }
-            }
+                let dec2 = nfs_aead
+                    .open(&enc_len2)
+                    .map_err(|_| "client padding length open failed".to_string())?;
+                let mut pad = vec![0u8; decode_length(&dec2[..2])];
+                rd.read_exact(&mut pad).await.map_err(|e| e.to_string())?;
+                nfs_aead
+                    .open(&pad)
+                    .map_err(|_| "client padding open failed".to_string())?;
+                Ok::<(), String>(())
+            };
+            tokio::try_join!(write_fut, read_pad_fut)?;
         }
-        if !rest.is_empty() {
-            stream.write_all(rest).await.map_err(|e| e.to_string())?;
-        }
-        stream.flush().await.map_err(|e| e.to_string())?;
-
-        let mut enc_len2 = [0u8; 18];
-        stream
-            .read_exact(&mut enc_len2)
-            .await
-            .map_err(|e| e.to_string())?;
-        let dec2 = nfs_aead
-            .open(&enc_len2)
-            .map_err(|_| "client padding length open failed".to_string())?;
-        let mut pad = vec![0u8; decode_length(&dec2[..2])];
-        stream
-            .read_exact(&mut pad)
-            .await
-            .map_err(|e| e.to_string())?;
-        nfs_aead
-            .open(&pad)
-            .map_err(|_| "client padding open failed".to_string())?;
 
         let (write_ctr, read_ctr) = if self.xor_mode == 2 {
             (

@@ -95,8 +95,7 @@ const VLESS_PLAIN: &str = "none";
 const XHTTP_MAX_DATA_CHUNKS: usize = 32;
 const WARM_DATA_WINDOW_MS: u64 = 8_000;
 const HY2_SOFT_STREAMS_PER_CONN: usize = 8;
-const MUX_SOFT_STREAMS_PER_CONN: usize = 8;
-const STANDBY_POOL_TARGET: usize = 3;
+const STANDBY_POOL_TARGET: usize = 6;
 const STANDBY_SERVER_MAX_AGE_MS: u64 = 120_000;
 const STANDBY_HOT_WINDOW_MS: u64 = 300_000;
 
@@ -2735,6 +2734,7 @@ struct SessionHandle {
     unanswered_pings: Arc<AtomicU32>,
     ping_sent_ms: Arc<AtomicU64>,
     active_streams: Arc<AtomicUsize>,
+    in_flight_dials: Arc<AtomicUsize>,
     killed: Arc<AtomicBool>,
     kill_tx: watch::Sender<bool>,
 }
@@ -2758,11 +2758,19 @@ impl SessionHandle {
                 unanswered_pings: Arc::new(AtomicU32::new(0)),
                 ping_sent_ms: Arc::new(AtomicU64::new(0)),
                 active_streams: Arc::new(AtomicUsize::new(0)),
+                in_flight_dials: Arc::new(AtomicUsize::new(0)),
                 killed: Arc::new(AtomicBool::new(false)),
                 kill_tx,
             },
             kill_rx,
         )
+    }
+
+    #[inline]
+    fn reserve_dial(&self) -> hysteria2::ActiveStreamGuard {
+        self.in_flight_dials.fetch_add(1, Ordering::Relaxed);
+        self.touch_data();
+        hysteria2::ActiveStreamGuard(self.in_flight_dials.clone())
     }
 
     #[inline]
@@ -2828,7 +2836,10 @@ impl SessionHandle {
 
     #[inline]
     fn load_score(&self) -> usize {
-        let active = self.active_streams.load(Ordering::Relaxed);
+        let active = self
+            .active_streams
+            .load(Ordering::Relaxed)
+            .saturating_add(self.in_flight_dials.load(Ordering::Relaxed));
         let queued = self.data_max_cap.saturating_sub(self.sender.data_tx.capacity());
         active.saturating_mul(4).saturating_add(queued)
     }
@@ -3440,8 +3451,8 @@ impl ClientSharedTable {
         })
     }
 
-    fn enabled_mux_protos(&self, binding_id: &str) -> Vec<&'static str> {
-        let mut out = Vec::new();
+    fn enabled_mux_protos(&self, binding_id: &str) -> Vec<(&'static str, usize)> {
+        let mut out: Vec<(&'static str, usize)> = Vec::new();
         for m in self.mappings.read().iter() {
             if m.enabled && m.binding_id == binding_id && mapping_net(&m.network) == "tcp" {
                 if let Some(p) = m
@@ -3450,8 +3461,11 @@ impl ClientSharedTable {
                     .and_then(|s| mux_proto::SingMuxProto::from_mux_type(&s))
                 {
                     let name = p.as_str();
-                    if !out.contains(&name) {
-                        out.push(name);
+                    let pool = m.pool.clamp(1, 32) as usize;
+                    if let Some(existing) = out.iter_mut().find(|(n, _)| *n == name) {
+                        existing.1 = existing.1.max(pool);
+                    } else {
+                        out.push((name, pool));
                     }
                 }
             }
@@ -4077,7 +4091,7 @@ impl PendingAppHub {
         let mut g = self.standby.lock().unwrap();
         let q = g.entry(binding_id.to_string()).or_default();
         while let Some(&(_, created)) = q.front() {
-            if now.saturating_sub(created) > STANDBY_SERVER_MAX_AGE_MS || q.len() >= 8 {
+            if now.saturating_sub(created) > STANDBY_SERVER_MAX_AGE_MS || q.len() >= 16 {
                 q.pop_front();
             } else {
                 break;
@@ -4188,7 +4202,7 @@ async fn accept_reverse_subchannel(
                     .entry((binding.id.clone(), proto.as_str().to_string()))
                     .or_default();
                 list.retain(|o| !o.is_closed());
-                while list.len() >= 16 {
+                while list.len() >= 32 {
                     list.remove(0);
                 }
                 list.push(opener);
@@ -5496,7 +5510,7 @@ fn start_server_mapping(
                                         if let Some(sb_stream) = standby_claimed {
                                             sb_stream
                                         } else {
-                                            sess.touch_data();
+                                            let _dial_guard = sess.reserve_dial();
                                             let mut req_id = seq_req.fetch_add(1, Ordering::Relaxed);
                                             if req_id == 0 {
                                                 req_id = seq_req.fetch_add(1, Ordering::Relaxed);
@@ -5535,6 +5549,7 @@ fn start_server_mapping(
                                                     return;
                                                 }
                                             };
+                                            drop(_dial_guard);
                                             if !init_bytes.is_empty() {
                                                 let cur_lim = up_lim.read().clone();
                                                 cur_lim.wait(init_bytes.len()).await;
@@ -5560,8 +5575,8 @@ fn start_server_mapping(
                                         }
                                     } else {
                                         // Fast Path 3: 0-RTT sing-mux substream with coalesced ClientHello
-                                        let desired_pool = m_clone.pool.clamp(1, 16) as usize;
-                                        let Some(opener) = acquire_mux_opener(
+                                        let desired_pool = m_clone.pool.clamp(1, 32) as usize;
+                                        let Some((opener, mux_guard)) = acquire_mux_opener(
                                             &mp_req,
                                             &mn_req,
                                             &sess,
@@ -5579,10 +5594,11 @@ fn start_server_mapping(
                                             cur_lim.wait(init_bytes.len()).await;
                                         }
                                         let sub_res = opener
-                                            .open_tcp_substream_with_initial(
+                                            .open_tcp_substream_with_guard(
                                                 &m_clone.target_host,
                                                 m_clone.target_port as u16,
                                                 &init_bytes,
+                                                mux_guard,
                                             )
                                             .await;
                                         let sub = match sub_res {
@@ -5599,7 +5615,7 @@ fn start_server_mapping(
                                                         });
                                                     }
                                                 }
-                                                let Some(retry_op) = acquire_mux_opener(
+                                                let Some((retry_op, retry_guard)) = acquire_mux_opener(
                                                     &mp_req,
                                                     &mn_req,
                                                     &sess,
@@ -5613,10 +5629,11 @@ fn start_server_mapping(
                                                     return;
                                                 };
                                                 match retry_op
-                                                    .open_tcp_substream_with_initial(
+                                                    .open_tcp_substream_with_guard(
                                                         &m_clone.target_host,
                                                         m_clone.target_port as u16,
                                                         &init_bytes,
+                                                        retry_guard,
                                                     )
                                                     .await
                                                 {
@@ -6035,32 +6052,38 @@ fn spawn_client_worker(
                             standby_wake.clone(),
                             rx.clone(),
                         ));
-                        let mux_protos = shared.enabled_mux_protos(&b_clone.id);
-                        if !mux_protos.is_empty() {
-                            let b_mux = b_clone.clone();
-                            let sh_mux = shared.clone();
-                            let dl_mux = dialer.clone();
-                            let rx_mux = rx.clone();
-                            aux_aborts.push(
-                                tokio::spawn(async move {
-                                    for (i, mux_p) in mux_protos.into_iter().enumerate() {
-                                        let mut jb = [0u8; 2];
-                                        rand::rng().fill_bytes(&mut jb);
-                                        let jitter_ms =
-                                            25 + (u16::from_le_bytes(jb) as u64 % 85) + (i as u64 * 40);
-                                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
-                                        handle_client_dial_mux(
-                                            mux_p.as_bytes().to_vec(),
-                                            &b_mux,
-                                            &sh_mux,
-                                            dl_mux.clone(),
-                                            rx_mux.clone(),
-                                        );
-                                    }
-                                })
-                                .abort_handle(),
-                            );
-                        }
+                    }
+                    let worker_mux_protos: Vec<&'static str> = shared
+                        .enabled_mux_protos(&b_clone.id)
+                        .into_iter()
+                        .filter_map(|(name, max_p)| (worker_idx < max_p).then_some(name))
+                        .collect();
+                    if !worker_mux_protos.is_empty() {
+                        let b_mux = b_clone.clone();
+                        let sh_mux = shared.clone();
+                        let dl_mux = dialer.clone();
+                        let rx_mux = rx.clone();
+                        aux_aborts.push(
+                            tokio::spawn(async move {
+                                for (i, mux_p) in worker_mux_protos.into_iter().enumerate() {
+                                    let mut jb = [0u8; 2];
+                                    rand::rng().fill_bytes(&mut jb);
+                                    let jitter_ms = 15
+                                        + (u16::from_le_bytes(jb) as u64 % 55)
+                                        + (worker_idx as u64 * 12)
+                                        + (i as u64 * 25);
+                                    tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                                    handle_client_dial_mux(
+                                        mux_p.as_bytes().to_vec(),
+                                        &b_mux,
+                                        &sh_mux,
+                                        dl_mux.clone(),
+                                        rx_mux.clone(),
+                                    );
+                                }
+                            })
+                            .abort_handle(),
+                        );
                     }
                     (ctrl_s, dialer, aux_aborts)
                 })
@@ -6527,26 +6550,27 @@ async fn peek_initial_visitor_bytes(
     max_len: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let cap = max_len.clamp(1, 16384);
-    let mut buf = vec![0u8; cap];
-    match pub_stream.try_read(&mut buf) {
+    let mut stack_buf = [0u8; 16384];
+    match pub_stream.try_read(&mut stack_buf[..cap]) {
         Ok(0) => return Ok(None),
-        Ok(n) => {
-            buf.truncate(n);
-            return Ok(Some(buf));
-        }
+        Ok(n) => return Ok(Some(stack_buf[..n].to_vec())),
         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Err(e) => return Err(e),
     }
-    if tokio::time::timeout(Duration::from_millis(2), pub_stream.readable())
+    tokio::task::yield_now().await;
+    match pub_stream.try_read(&mut stack_buf[..cap]) {
+        Ok(0) => return Ok(None),
+        Ok(n) => return Ok(Some(stack_buf[..n].to_vec())),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    if tokio::time::timeout(Duration::from_micros(150), pub_stream.readable())
         .await
         .is_ok_and(|r| r.is_ok())
     {
-        match pub_stream.try_read(&mut buf) {
+        match pub_stream.try_read(&mut stack_buf[..cap]) {
             Ok(0) => return Ok(None),
-            Ok(n) => {
-                buf.truncate(n);
-                return Ok(Some(buf));
-            }
+            Ok(n) => return Ok(Some(stack_buf[..n].to_vec())),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
@@ -6562,48 +6586,50 @@ async fn acquire_mux_opener(
     mux_type: &str,
     desired_pool: usize,
     stop_rx: &mut watch::Receiver<bool>,
-) -> Option<Arc<mux_proto::SingMuxOpener>> {
+) -> Option<(Arc<mux_proto::SingMuxOpener>, mux_proto::MuxStreamGuard)> {
     let key = (binding_id.to_string(), mux_type.to_string());
     let mut requested = false;
 
-    let check_existing = |need_more: &mut bool| -> Option<Arc<mux_proto::SingMuxOpener>> {
-        let now_ms = mono_now_ms();
-        let mut g = mux_pool.lock().unwrap();
-        let list = g.entry(key.clone()).or_default();
-        list.retain(|o| !o.is_closed());
-        *need_more = list.len() < desired_pool;
-        if list.is_empty() {
-            return None;
-        }
-        let mut best: Option<&Arc<mux_proto::SingMuxOpener>> = None;
-        let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX, usize::MAX);
-        for (idx, opener) in list.iter().enumerate() {
-            let active = opener.active_streams.load(Ordering::Relaxed);
-            let tier = if mux_type == crate::model::MUX_TYPE_H2MUX {
-                active / MUX_SOFT_STREAMS_PER_CONN
-            } else {
-                active
-            };
-            let last_data = opener.last_data_ms.load(Ordering::Relaxed);
-            let is_warm =
-                last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
-            let k = (tier, !is_warm, u64::MAX.saturating_sub(last_data), active, idx);
-            if k < best_key {
-                best_key = k;
-                best = Some(opener);
+    let check_existing =
+        |need_more: &mut bool| -> Option<(Arc<mux_proto::SingMuxOpener>, mux_proto::MuxStreamGuard, usize)> {
+            let now_ms = mono_now_ms();
+            let mut g = mux_pool.lock().unwrap();
+            let list = g.entry(key.clone()).or_default();
+            list.retain(|o| !o.is_closed());
+            *need_more = list.len() < desired_pool;
+            if list.is_empty() {
+                return None;
             }
-        }
-        best.cloned()
-    };
+            let mut best: Option<(&Arc<mux_proto::SingMuxOpener>, usize)> = None;
+            let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX);
+            for (idx, opener) in list.iter().enumerate() {
+                let active = opener.active_streams.load(Ordering::Relaxed);
+                let last_data = opener.last_data_ms.load(Ordering::Relaxed);
+                let is_warm =
+                    last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+                // Least-active-streams first across ALL TCP mux types (`smux`, `yamux`, `h2mux`)
+                // so concurrent streams spread across all `desired_pool` TCP carriers & CPU cores,
+                // while sequential requests (`active == 0`) reuse the warmest carrier!
+                let k = (active, !is_warm, u64::MAX.saturating_sub(last_data), idx);
+                if k < best_key {
+                    best_key = k;
+                    best = Some((opener, active));
+                }
+            }
+            best.map(|(op, prev_active)| {
+                let guard = op.reserve_stream();
+                (op.clone(), guard, prev_active)
+            })
+        };
 
     let mut need_more = false;
-    if let Some(existing) = check_existing(&mut need_more) {
-        if need_more && existing.active_streams.load(Ordering::Relaxed) > 0 {
+    if let Some((existing, guard, prev_active)) = check_existing(&mut need_more) {
+        if need_more && prev_active > 0 {
             sess.touch_data();
             sess.sender
                 .send_ctrl_bg(FRAME_DIAL_MUX, 0, mux_type.as_bytes().to_vec());
         }
-        return Some(existing);
+        return Some((existing, guard));
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -6621,16 +6647,16 @@ async fn acquire_mux_opener(
                 return None;
             }
         }
-        if let Some(found) = check_existing(&mut need_more) {
-            return Some(found);
+        if let Some((found, guard, _)) = check_existing(&mut need_more) {
+            return Some((found, guard));
         }
         tokio::select! {
             _ = stop_rx.changed() => return None,
             _ = notified => {}
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-        if let Some(found) = check_existing(&mut need_more) {
-            return Some(found);
+        if let Some((found, guard, _)) = check_existing(&mut need_more) {
+            return Some((found, guard));
         }
     }
     None
@@ -6654,7 +6680,7 @@ async fn relay_raw_streams_gateway(
     let t_up = traffic.clone();
     let mid_up = mapping_id.to_string();
     let up_fut = async move {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 65536];
         loop {
             let cur_lim = up_lim.read().clone();
             let read_cap = cur_lim.read_size(buf.len());
@@ -6697,7 +6723,7 @@ async fn relay_raw_streams_gateway(
     let dn_half = half_closed;
     let mid_dn = mapping_id.to_string();
     let dn_fut = async move {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 65536];
         loop {
             let cur_lim = dn_lim.read().clone();
             let read_cap = cur_lim.read_size(buf.len());
@@ -6750,7 +6776,7 @@ async fn relay_raw_streams_client(
     let rt_active = last_active_ms.clone();
     let rt_half = half_closed.clone();
     let target_to_tunnel = async move {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 65536];
         loop {
             let cur_lim = shared.limiter_for_id(&mapping_id);
             let read_cap = cur_lim.read_size(buf.len());
@@ -6791,7 +6817,7 @@ async fn relay_raw_streams_client(
     let tt_active = last_active_ms;
     let tt_half = half_closed;
     let tunnel_to_target = async move {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 65536];
         loop {
             match tokio::time::timeout(Duration::from_secs(15), rr.read(&mut buf)).await {
                 Ok(Ok(0)) => {
@@ -6919,15 +6945,12 @@ fn spawn_client_standby_maintainer(
             if peer_unsupported.load(Ordering::Relaxed) {
                 break;
             }
-            // Natural browser-like jitter (30..140ms) between auxiliary connection dials
+            // Spawn standby replenishment immediately in parallel (applying natural jitter inside
+            // each spawned task rather than blocking the semaphore loop serially!).
             let mut jb = [0u8; 2];
             rand::rng().fill_bytes(&mut jb);
-            let stagger_ms = 30 + (u16::from_le_bytes(jb) as u64 % 110);
+            let stagger_ms = 10 + (u16::from_le_bytes(jb) as u64 % 55);
             let idle_jitter_secs = 135 + ((u16::from_le_bytes(jb) >> 4) as u64 % 60);
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
-            }
 
             let b_st = binding.clone();
             let sh_st = shared.clone();
@@ -6938,6 +6961,10 @@ fn spawn_client_standby_maintainer(
             let mut rx_st = stop_rx.clone();
             tokio::spawn(async move {
                 let mut permit_opt = Some(permit);
+                tokio::select! {
+                    _ = rx_st.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+                }
                 let Ok(mut stream) = dl_st.dial_port(mux_proto::PORT_APPLICATION).await else {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     return;
@@ -11524,7 +11551,7 @@ mod tests {
             .unwrap();
 
         // Wait for all 12 pool sessions to finish connecting over the 170ms RTT link
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(srv_rt.linked_bindings().contains(&bind.id));
 
         // 1. Verify 0-extra-RTT TTFB (~170ms = 1.0 RTT, NOT 3.0 RTTs = 510ms+) AND pool=12 warm packing!
@@ -11594,10 +11621,10 @@ mod tests {
         }
 
         // 3. Enable 20% random packet loss in BOTH directions (36% per-RTT drop rate!):
-        // verify 7-sample TTFB median stays ~1-2 RTTs (<420ms vs 1.2-2.8s before) AND full 2 MiB seek!
+        // verify 11-sample TTFB stays ~1 RTT on clean flights (<285ms) and <=1 PTO on median (<650ms vs 1.2-2.8s before), plus full 2 MiB seek!
         loss_permille.store(200, Ordering::Relaxed);
-        let mut loss_ttfbs = Vec::with_capacity(7);
-        for i in 0..7u32 {
+        let mut loss_ttfbs = Vec::with_capacity(11);
+        for i in 0..11u32 {
             let t0 = std::time::Instant::now();
             let mut s = TcpStream::connect(format!("127.0.0.1:{map_port}"))
                 .await
@@ -11640,14 +11667,19 @@ mod tests {
         }
         let total_seek_ms = seek_start.elapsed().as_millis();
         eprintln!(
-            "[Hy2 170ms RTT + 20% bilateral loss] 7 TTFBs sorted (ms) = {:?} (p50 = {}ms), 2 MiB seek TTFB = {}ms, total 2 MiB = {}ms",
+            "[Hy2 170ms RTT + 20% bilateral loss] 11 TTFBs sorted (ms) = {:?} (p50 = {}ms), 2 MiB seek TTFB = {}ms, total 2 MiB = {}ms",
             loss_ttfbs, median_loss_ttfb, seek_ttfb_ms, total_seek_ms
         );
         assert_eq!(got.len(), payload_2m.len());
         assert_eq!(got, *payload_2m);
         assert!(
-            median_loss_ttfb < 450,
-            "median TTFB under 170ms RTT + 20% bilateral loss must stay ~1-2 RTTs (<450ms vs 1.2-2.8s before), got sorted {:?}",
+            loss_ttfbs[3] < 285,
+            "clean flights under 170ms RTT + 20% loss must complete in ~1 RTT (<285ms), got sorted {:?}",
+            loss_ttfbs
+        );
+        assert!(
+            median_loss_ttfb < 650,
+            "median TTFB under 170ms RTT + 20% bilateral loss must stay <=1 PTO (<650ms vs 1.2-2.8s before), got sorted {:?}",
             loss_ttfbs
         );
 

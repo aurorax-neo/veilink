@@ -22,8 +22,8 @@ use crate::model::{Binding, LocalTLS, XHTTP};
 const MAX_XHTTP_SESSIONS: usize = 1024;
 const MAX_XHTTP_REORDER_WINDOW: usize = 64;
 const MAX_XHTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-const H2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
-const H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+const H2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Electron/35.1.2";
 
 const BASE62_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -1793,19 +1793,21 @@ impl PooledH2Conn {
 }
 
 struct H2XmuxPool {
-    conns: tokio::sync::Mutex<Vec<Arc<PooledH2Conn>>>,
+    conns: Mutex<Vec<Arc<PooledH2Conn>>>,
+    dialing: AtomicUsize,
 }
 
 impl H2XmuxPool {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            conns: tokio::sync::Mutex::new(Vec::new()),
+            conns: Mutex::new(Vec::new()),
+            dialing: AtomicUsize::new(0),
         })
     }
 
     fn shared(addr: SocketAddr, local: &LocalTLS, binding: &Binding) -> Arc<Self> {
         type Key = (SocketAddr, [u8; 32]);
-        static POOLS: std::sync::OnceLock<parking_lot::Mutex<HashMap<Key, Arc<H2XmuxPool>>>> =
+        static POOLS: std::sync::OnceLock<Mutex<HashMap<Key, Arc<H2XmuxPool>>>> =
             std::sync::OnceLock::new();
         let mut hasher = blake3::Hasher::new();
         hasher.update(binding.id.as_bytes());
@@ -1830,16 +1832,13 @@ impl H2XmuxPool {
         hasher.update(local.xhttp.path.as_bytes());
         let key: Key = (addr, *hasher.finalize().as_bytes());
 
-        let map_lock = POOLS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        let map_lock = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut g = map_lock.lock();
         if g.len() >= 128 && !g.contains_key(&key) {
             g.retain(|_, p| {
-                if let Ok(mut cg) = p.conns.try_lock() {
-                    cg.retain(|c| !c.dead.load(Ordering::Relaxed));
-                    !cg.is_empty()
-                } else {
-                    true
-                }
+                let mut cg = p.conns.lock();
+                cg.retain(|c| !c.dead.load(Ordering::Relaxed));
+                !cg.is_empty() || p.dialing.load(Ordering::Relaxed) > 0
             });
         }
         g.entry(key)
@@ -1862,24 +1861,60 @@ impl H2XmuxPool {
         let max_conns = if local.xhttp.xmux.max_connections > 0 {
             (local.xhttp.xmux.max_connections as usize).clamp(1, 32)
         } else {
-            4
+            8
         };
-        let mut guard = self.conns.lock().await;
-        guard.retain(|c| !c.dead.load(Ordering::Relaxed));
-        for entry in guard.iter() {
-            if entry.is_usable(local) {
-                if let Ok(ready) = entry.sender.clone().ready().await {
-                    entry.requests.fetch_add(1, Ordering::Relaxed);
-                    entry.active_streams.fetch_add(1, Ordering::Relaxed);
-                    return Ok((
-                        ready,
-                        super::hysteria2::ActiveStreamGuard(entry.active_streams.clone()),
-                    ));
+
+        // Pick the least-loaded usable H2 connection without holding the lock across `.await`.
+        // If an idle connection (`active_streams == 0`) exists, reuse it immediately (preserving
+        // Chrome-like persistent H2 reuse on sequential traffic). Under concurrent bursts, scale
+        // out new H2 connections in parallel up to `max_conns` across CPU cores!
+        loop {
+            let candidate: Option<(Arc<PooledH2Conn>, super::hysteria2::ActiveStreamGuard)> = {
+                let mut guard = self.conns.lock();
+                guard.retain(|c| !c.dead.load(Ordering::Relaxed));
+                let total_slots = guard.len() + self.dialing.load(Ordering::Relaxed);
+                let mut best: Option<(&Arc<PooledH2Conn>, usize)> = None;
+                for entry in guard.iter() {
+                    if entry.is_usable(local) {
+                        let act = entry.active_streams.load(Ordering::Relaxed);
+                        if best.map_or(true, |(_, b_act)| act < b_act) {
+                            best = Some((entry, act));
+                            if act == 0 {
+                                break;
+                            }
+                        }
+                    }
                 }
-                entry.dead.store(true, Ordering::Relaxed);
+                match best {
+                    Some((entry, act)) if act == 0 || total_slots >= max_conns => {
+                        entry.requests.fetch_add(1, Ordering::Relaxed);
+                        entry.active_streams.fetch_add(1, Ordering::Relaxed);
+                        Some((
+                            entry.clone(),
+                            super::hysteria2::ActiveStreamGuard(entry.active_streams.clone()),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+
+            let Some((entry, stream_guard)) = candidate else {
+                break;
+            };
+            if let Ok(ready) = entry.sender.clone().ready().await {
+                return Ok((ready, stream_guard));
+            }
+            entry.dead.store(true, Ordering::Relaxed);
+        }
+
+        struct DialSlotGuard<'a>(&'a AtomicUsize);
+        impl Drop for DialSlotGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        guard.retain(|c| !c.dead.load(Ordering::Relaxed));
+        self.dialing.fetch_add(1, Ordering::Relaxed);
+        let _dial_slot = DialSlotGuard(&self.dialing);
 
         let raw = connect_transport(addr, local.clone(), binding.clone()).await?;
         let (mut sender, dead) = dial_h2_client(raw, timeout_dur).await?;
@@ -1893,10 +1928,14 @@ impl H2XmuxPool {
             requests: AtomicU64::new(1),
             active_streams,
         });
-        while guard.len() >= max_conns {
-            guard.remove(0);
+        {
+            let mut guard = self.conns.lock();
+            guard.retain(|c| !c.dead.load(Ordering::Relaxed));
+            while guard.len() >= max_conns {
+                guard.remove(0);
+            }
+            guard.push(entry);
         }
-        guard.push(entry);
         Ok((sender, active_guard))
     }
 }
