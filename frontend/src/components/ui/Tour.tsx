@@ -79,8 +79,8 @@ export function Tour({
             跳过
           </button>
         </div>
-        <h3 style={{ fontSize: 15.5 }}>{current.title}</h3>
-        <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{current.description}</p>
+        <h3 style={{ fontSize: 'var(--fs-body)' }}>{current.title}</h3>
+        <p style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-secondary)' }}>{current.description}</p>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBlockStart: 6, gap: 8 }}>
           <button
             type="button"

@@ -317,7 +317,10 @@ export function Select<T extends string>({
 
   const handleNavKeyDown = (e: ReactKeyboardEvent) => {
     if (e.key === 'Escape') {
+      if (!open) return
       e.preventDefault()
+      e.stopPropagation()
+      e.nativeEvent.stopImmediatePropagation?.()
       setOpen(false)
       triggerRef.current?.focus()
       return
@@ -464,13 +467,18 @@ export function Dropdown({
   const [activeIndex, setActiveIndex] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const itemsRef = useRef(items)
+  const activeIndexRef = useRef(activeIndex)
+  itemsRef.current = items
+  activeIndexRef.current = activeIndex
 
   const findNext = (start: number, step: 1 | -1): number => {
-    if (items.length === 0) return -1
+    const list = itemsRef.current
+    if (list.length === 0) return -1
     let idx = start
-    for (let i = 0; i < items.length; i++) {
-      idx = (idx + step + items.length) % items.length
-      if (!items[idx]?.disabled) return idx
+    for (let i = 0; i < list.length; i++) {
+      idx = (idx + step + list.length) % list.length
+      if (!list[idx]?.disabled) return idx
     }
     return -1
   }
@@ -481,7 +489,11 @@ export function Dropdown({
       setActiveIndex(-1)
       return
     }
-    setActiveIndex(items.findIndex((item) => !item.disabled))
+    setActiveIndex(itemsRef.current.findIndex((item) => !item.disabled))
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
     const updatePos = () => {
       const rect = rootRef.current?.getBoundingClientRect()
       if (!rect) return
@@ -501,8 +513,10 @@ export function Dropdown({
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
+      const list = itemsRef.current
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         setOpen(false)
         const triggerBtn = rootRef.current?.querySelector('button')
         triggerBtn?.focus()
@@ -514,17 +528,17 @@ export function Dropdown({
         setActiveIndex((cur) => findNext(cur < 0 ? 0 : cur, -1))
       } else if (e.key === 'Home') {
         e.preventDefault()
-        setActiveIndex(items.findIndex((i) => !i.disabled))
+        setActiveIndex(list.findIndex((i) => !i.disabled))
       } else if (e.key === 'End') {
         e.preventDefault()
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (!items[i]?.disabled) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (!list[i]?.disabled) {
             setActiveIndex(i)
             break
           }
         }
-      } else if (e.key === 'Enter' && activeIndex >= 0) {
-        const chosen = items[activeIndex]
+      } else if (e.key === 'Enter' && activeIndexRef.current >= 0) {
+        const chosen = list[activeIndexRef.current]
         if (chosen && !chosen.disabled) {
           e.preventDefault()
           triggerHaptic(10)
@@ -543,8 +557,7 @@ export function Dropdown({
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, align, activeIndex, items])
+  }, [open, align])
 
   return (
     <div ref={rootRef} className="dropdown-root">

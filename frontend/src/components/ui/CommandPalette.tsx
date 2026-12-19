@@ -91,7 +91,7 @@ export function CommandPalette({
         </div>
         <div className="cmdk-results" role="listbox">
           {filtered.length === 0 ? (
-            <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+            <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 'var(--fs-body)' }}>
               没有找到匹配的页面或对象
             </div>
           ) : (
@@ -116,7 +116,7 @@ export function CommandPalette({
                   <span style={{ color: 'var(--text-muted)' }}>{cmd.icon}</span>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cmd.label}</span>
                 </span>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                <span style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-muted)', flexShrink: 0 }}>
                   {cmd.hint || cmd.group}
                 </span>
               </button>

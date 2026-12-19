@@ -466,14 +466,15 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     const cur = routeRef.current
     const clean = tab.trim()
     if (cur.tab === clean) return
-    applyRouteHistory({ ...cur, tab: clean }, true, false)
+    applyRouteHistory({ ...cur, tab: clean }, false, false)
   }, [applyRouteHistory])
 
   const setInspectId = useCallback((id: string) => {
     const cur = routeRef.current
     const clean = id.trim()
     if (cur.inspect === clean) return
-    applyRouteHistory({ ...cur, inspect: clean }, true, false)
+    const shouldPush = !cur.inspect && Boolean(clean)
+    applyRouteHistory({ ...cur, inspect: clean }, !shouldPush, false)
   }, [applyRouteHistory])
 
   const enterApp = useCallback(

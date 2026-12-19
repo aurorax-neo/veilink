@@ -84,12 +84,14 @@ export function Modal({
   const onCloseRef = useRef(onClose)
   const dirtyRef = useRef(dirty)
   const isFormRef = useRef(isForm)
+  const busyRef = useRef(busy)
   onCloseRef.current = onClose
   dirtyRef.current = dirty
   isFormRef.current = isForm
+  busyRef.current = busy
 
   const requestClose = () => {
-    if (busy) return
+    if (busyRef.current) return
     if (isFormRef.current && dirtyRef.current) {
       setConfirmDiscard(true)
       return
@@ -115,7 +117,8 @@ export function Modal({
     })
 
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.defaultPrevented) return
+      if (e.key === 'Escape' && !busyRef.current) {
         e.preventDefault()
         if (isFormRef.current && dirtyRef.current) {
           setConfirmDiscard((curr) => !curr)
@@ -154,7 +157,7 @@ export function Modal({
         openerRef.current.focus({ preventScroll: true })
       }
     }
-  }, [open, busy])
+  }, [open])
 
   if (!open) return null
 
@@ -338,6 +341,7 @@ export function InspectorDrawer({
     const releaseLock = acquireModalLock()
 
     const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented) return
       if (e.key === 'Escape') {
         e.preventDefault()
         onCloseRef.current()

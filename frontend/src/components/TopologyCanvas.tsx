@@ -90,9 +90,37 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
   const [expandHealthyClients, setExpandHealthyClients] = useState(false)
   const [mobileHealthyOpen, setMobileHealthyOpen] = useState(true)
   const [mobileInspectId, setMobileInspectId] = useState<string>('')
+  const pushedMobileSheetRef = useRef(false)
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 768 : false,
   )
+
+  const openMobileInspect = (id: string) => {
+    if (!mobileInspectId && typeof window !== 'undefined' && window.history?.pushState) {
+      window.history.pushState({ ...(window.history.state || {}), veilinkTopoSheet: id }, '')
+      pushedMobileSheetRef.current = true
+    }
+    setMobileInspectId(id)
+  }
+
+  const closeMobileInspect = () => {
+    const hadPush = pushedMobileSheetRef.current
+    pushedMobileSheetRef.current = false
+    setMobileInspectId('')
+    if (hadPush && typeof window !== 'undefined' && window.history?.state?.veilinkTopoSheet) {
+      window.history.replaceState({ ...(window.history.state || {}), veilinkTopoSheet: null }, '')
+    }
+  }
+
+  useEffect(() => {
+    if (!mobileInspectId || typeof window === 'undefined') return
+    const onPop = () => {
+      pushedMobileSheetRef.current = false
+      setMobileInspectId('')
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [mobileInspectId])
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
@@ -473,7 +501,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                 key={node.id}
                 type="button"
                 className="topology-mobile-row is-abnormal"
-                onClick={() => setMobileInspectId(node.id)}
+                onClick={() => openMobileInspect(node.id)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                   <AlertTriangle size={15} style={{ color: 'var(--bad)', flexShrink: 0 }} />
@@ -508,7 +536,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                       key={node.id}
                       type="button"
                       className="topology-mobile-row"
-                      onClick={() => setMobileInspectId(node.id)}
+                      onClick={() => openMobileInspect(node.id)}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                         {node.role === 'server' ? <Server size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} /> : <Laptop size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />}
@@ -527,7 +555,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
 
         <InspectorDrawer
           open={!!inspectedNode}
-          onClose={() => setMobileInspectId('')}
+          onClose={closeMobileInspect}
           kicker={inspectedNode?.role === 'server' ? '公网网关' : '内网节点'}
           title={inspectedNode?.name || ''}
           footer={
@@ -538,7 +566,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                 style={{ width: '100%' }}
                 onClick={() => {
                   const target = inspectedNode
-                  setMobileInspectId('')
+                  closeMobileInspect()
                   onNavigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
                 }}
               >
@@ -713,7 +741,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                   y="3.5"
                   textAnchor="middle"
                   fill={textColor}
-                  fontSize="11"
+                  fontSize="12"
                   fontWeight={highlighted || edge.abnormal ? '600' : '500'}
                   fontFamily="var(--font-mono)"
                 >
@@ -794,7 +822,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                   x="23"
                   y="29.5"
                   fill={abnormal ? 'var(--bad)' : 'var(--text-muted)'}
-                  fontSize="11"
+                  fontSize="12"
                   fontFamily={abnormal ? 'var(--font-sans)' : 'var(--font-mono)'}
                 >
                   {sub.length > maxSubChars ? `${sub.slice(0, maxSubChars - 1)}…` : sub}
@@ -873,7 +901,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
                 x="14"
                 y="29.5"
                 fill={abnormal ? 'var(--bad)' : 'var(--text-muted)'}
-                fontSize="11"
+                fontSize="12"
                 fontFamily={abnormal ? 'var(--font-sans)' : 'var(--font-mono)'}
               >
                 {sub.length > maxSubChars ? `${sub.slice(0, maxSubChars - 1)}…` : sub}

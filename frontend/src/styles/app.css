@@ -637,7 +637,7 @@ textarea:disabled {
 .snackbar-host {
   position: fixed;
   inset-block-end: 20px;
-  inset-inline-start: 50%;
+  left: 50%;
   transform: translateX(-50%);
   z-index: 1550;
   width: max-content;
@@ -951,9 +951,9 @@ textarea:disabled {
 }
 .select-search {
   margin-block-end: 6px;
-  min-height: 34px !important;
-  padding: 6px 10px !important;
-  font-size: var(--fs-caption) !important;
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: var(--fs-caption);
 }
 .select-list {
   max-height: 264px;
@@ -1989,10 +1989,10 @@ textarea:disabled {
   cursor: not-allowed;
 }
 .pagination-jump {
-  width: 56px !important;
-  min-height: 32px !important;
-  padding: 4px 8px !important;
-  font-size: var(--fs-caption) !important;
+  width: 56px;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: var(--fs-caption);
   text-align: center;
 }
 .pagination-size-select .select-trigger {
@@ -3010,7 +3010,9 @@ textarea {
   input[type='search'],
   input[type='number'],
   input[type='url'],
-  textarea {
+  textarea,
+  .select-search,
+  .pagination-jump {
     font-size: 16px;
     min-height: 44px;
   }
