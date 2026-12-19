@@ -951,7 +951,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         options={[
           { value: 'all', label: dict.common.all, count: tabCounts.all },
           { value: 'online', label: dict.common.online, count: tabCounts.online },
-          { value: 'offline', label: '脱机独立', count: tabCounts.offline },
+          { value: 'offline', label: dict.common.standalone, count: tabCounts.offline },
           { value: 'attention', label: dict.common.attention, count: tabCounts.attention },
           { value: 'disabled', label: dict.common.disabled, count: tabCounts.disabled },
         ]}

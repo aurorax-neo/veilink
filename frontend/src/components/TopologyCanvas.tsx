@@ -681,12 +681,21 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
             return (
               <g
                 key={`pill-${edge.key}`}
+                role="button"
+                tabIndex={0}
+                aria-label={`${edge.serverName} → ${edge.clientName}`}
                 transform={`translate(${edge.pillX}, ${edge.pillY})`}
                 opacity={muted ? 0.32 : 1}
                 style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                 onMouseEnter={() => setHoverEdgeKey(edge.key)}
                 onMouseLeave={() => setHoverEdgeKey('')}
                 onClick={() => toggleEdgeSelection(edge)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    toggleEdgeSelection(edge)
+                  }
+                }}
               >
                 <title>{`${edge.serverName} → ${edge.clientName}：${edge.label} 条已就绪（点击筛选）`}</title>
                 <rect
@@ -751,12 +760,21 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
           return (
             <g
               key={node.id}
+              role="button"
+              tabIndex={0}
+              aria-label={node.name}
               transform={`translate(${leftX}, ${Math.round(pos.y - nodeH / 2)})`}
               opacity={muted ? 0.3 : 1}
               style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
               onMouseEnter={() => setHoverNodeId(node.id)}
               onMouseLeave={() => setHoverNodeId('')}
               onClick={() => toggleNodeSelection(node)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  toggleNodeSelection(node)
+                }
+              }}
             >
               <title>{hoverTip}</title>
               <rect
@@ -823,12 +841,21 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
           return (
             <g
               key={node.id}
+              role="button"
+              tabIndex={0}
+              aria-label={node.name}
               transform={`translate(${rightX}, ${Math.round(pos.y - nodeH / 2)})`}
               opacity={muted ? 0.3 : 1}
               style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
               onMouseEnter={() => setHoverNodeId(node.id)}
               onMouseLeave={() => setHoverNodeId('')}
               onClick={() => toggleNodeSelection(node)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  toggleNodeSelection(node)
+                }
+              }}
             >
               <title>{`${node.name} (${routeCount} 映射，点击筛选)`}</title>
               <rect

@@ -590,14 +590,16 @@ textarea:disabled {
 
 .toast-stack {
   position: fixed;
-  inset-block-start: calc(var(--header-height) + 12px);
-  inset-inline-end: 20px;
+  inset-block-start: calc(var(--header-height) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 1500;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   pointer-events: none;
-  max-width: min(400px, calc(100vw - 32px));
+  max-width: min(440px, calc(100vw - 32px));
 }
 
 .toast-pill {
@@ -1144,6 +1146,31 @@ textarea:disabled {
   overflow: hidden;
   isolation: isolate;
 }
+.modal-panel:focus,
+.inspector-drawer:focus,
+.drawer-panel:focus {
+  outline: none;
+}
+
+.btn-inline-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: var(--fs-caption);
+  cursor: help;
+}
+.btn-inline-help:hover,
+.btn-inline-help:focus-visible {
+  color: var(--text-primary);
+  background: var(--surface-3);
+}
+
 .modal-sm { max-width: 480px; }
 .modal-md { max-width: 680px; }
 .modal-lg { max-width: min(92vw, 880px); }
@@ -1237,6 +1264,17 @@ textarea:disabled {
 .overlay-foot.elastic-bar .primary-action,
 .overlay-foot.single-action .primary-action {
   flex: 1 1 auto;
+}
+@media screen and (min-width: 641px) {
+  .modal-panel .overlay-foot {
+    justify-content: flex-end;
+  }
+  .modal-panel .overlay-foot.elastic-bar .aux-action,
+  .modal-panel .overlay-foot.elastic-bar .primary-action,
+  .modal-panel .overlay-foot.single-action .primary-action {
+    flex: 0 0 auto;
+    min-width: 96px;
+  }
 }
 
 /* Mobile Action Sheet */
@@ -2643,8 +2681,8 @@ textarea {
 }
 .notif-badge {
   position: absolute;
-  inset-block-start: 3px;
-  inset-inline-end: 3px;
+  inset-block-start: 0px;
+  inset-inline-end: -2px;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;

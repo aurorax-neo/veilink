@@ -195,7 +195,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         onSelect: () => navigate(id),
       }),
     )
-    const nodeCmds: CommandEntry[] = nodes.slice(0, 12).map((n) => ({
+    const nodeCmds: CommandEntry[] = nodes.map((n) => ({
       id: `node-${n.id}`,
       group: n.role === 'server' ? '公网网关' : '内网节点',
       label: n.name,
@@ -203,7 +203,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       icon: n.role === 'server' ? <Server size={15} /> : <Laptop size={15} />,
       onSelect: () => navigate(n.role === 'server' ? 'servers' : 'clients', { inspect: n.id }),
     }))
-    const mappingCmds: CommandEntry[] = mappings.slice(0, 8).map((m) => ({
+    const mappingCmds: CommandEntry[] = mappings.map((m) => ({
       id: `mapping-${m.id}`,
       group: dict.pages.proxies.title,
       label: m.name,

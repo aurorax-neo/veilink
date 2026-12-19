@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertCircle, AlertTriangle, Info } from 'lucide-react'
 import type { Tone } from '../../format'
@@ -30,9 +30,10 @@ export function Tooltip({ content, children }: { content: string; children: Reac
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number; placeBelow: boolean } | null>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
+  const tipRef = useRef<HTMLSpanElement>(null)
   const tipId = useId()
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || !content) {
       setPos(null)
       return
@@ -43,17 +44,32 @@ export function Tooltip({ content, children }: { content: string; children: Reac
       const vw = window.innerWidth
       const placeBelow = rect.top < 56
       const center = rect.left + rect.width / 2
-      const halfEst = Math.min(140, (vw - 24) / 2)
+      const measuredHalf = tipRef.current ? tipRef.current.getBoundingClientRect().width / 2 : 0
+      const halfEst = Math.min(Math.max(measuredHalf, 140), (vw - 24) / 2)
       const left = Math.min(vw - halfEst - 12, Math.max(halfEst + 12, center))
       const top = placeBelow ? rect.bottom + 8 : rect.top - 8
       setPos({ top, left, placeBelow })
     }
     update()
+    const rafId = window.requestAnimationFrame(update)
+    return () => window.cancelAnimationFrame(rafId)
+  }, [open, content])
+
+  useEffect(() => {
+    if (!open || !content) return
     const dismiss = () => setOpen(false)
-    window.addEventListener('scroll', dismiss, true)
+    let armed = false
+    const timer = window.setTimeout(() => {
+      armed = true
+    }, 60)
+    const onScroll = () => {
+      if (armed) dismiss()
+    }
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', dismiss)
     return () => {
-      window.removeEventListener('scroll', dismiss, true)
+      window.clearTimeout(timer)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', dismiss)
     }
   }, [open, content])
@@ -76,6 +92,7 @@ export function Tooltip({ content, children }: { content: string; children: Reac
         typeof document !== 'undefined' &&
         createPortal(
           <span
+            ref={tipRef}
             id={tipId}
             role="tooltip"
             className="tooltip-portal"

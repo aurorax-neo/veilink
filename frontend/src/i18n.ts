@@ -39,6 +39,7 @@ export interface Dict {
     reset: string
     all: string
     online: string
+    standalone: string
     attention: string
     disabled: string
     revoked: string
@@ -230,6 +231,7 @@ const zhCN: Dict = {
     reset: '重置筛选',
     all: '全部',
     online: '在线',
+    standalone: '脱机独立',
     attention: '需关注',
     disabled: '已停用',
     revoked: '已吊销',
@@ -421,6 +423,7 @@ const en: Dict = {
     reset: 'Reset Filters',
     all: 'All',
     online: 'Online',
+    standalone: 'Standalone',
     attention: 'Attention',
     disabled: 'Disabled',
     revoked: 'Revoked',
@@ -613,6 +616,7 @@ const de: Dict = {
     reset: 'Filter zurücksetzen',
     all: 'Alle',
     online: 'Online',
+    standalone: 'Autark',
     attention: 'Auffällig',
     disabled: 'Deaktiviert',
     revoked: 'Widerrufen',
@@ -767,6 +771,7 @@ const id: Dict = {
     reset: 'Setel Ulang Filter',
     all: 'Semua',
     online: 'Daring',
+    standalone: 'Mandiri',
     attention: 'Perlu Perhatian',
     disabled: 'Nonaktif',
     revoked: 'Dicabut',
@@ -898,6 +903,7 @@ const th: Dict = {
     reset: 'ล้างตัวกรอง',
     all: 'ทั้งหมด',
     online: 'ออนไลน์',
+    standalone: 'ออฟไลน์อิสระ',
     attention: 'ต้องตรวจสอบ',
     disabled: 'ปิดใช้งาน',
     revoked: 'เพิกถอนแล้ว',
@@ -1029,6 +1035,7 @@ const vi: Dict = {
     reset: 'Đặt lại bộ lọc',
     all: 'Tất cả',
     online: 'Trực tuyến',
+    standalone: 'Độc lập',
     attention: 'Cần chú ý',
     disabled: 'Đã tắt',
     revoked: 'Đã thu hồi',
@@ -1160,6 +1167,7 @@ const ar: Dict = {
     reset: 'إعادة تعيين',
     all: 'الكل',
     online: 'متصل',
+    standalone: 'مستقل',
     attention: 'يحتاج انتباه',
     disabled: 'معطل',
     revoked: 'ملغى',

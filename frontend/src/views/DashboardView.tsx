@@ -153,13 +153,10 @@ export function DashboardView() {
           {dict.dashboard.updatedAt} {formatTime(lastSyncedAt)} (Asia/Shanghai)
         </span>
         <Tooltip content={dict.dashboard.metricHelp}>
-          <span
-            tabIndex={0}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'help', color: 'var(--text-muted)' }}
-          >
+          <button type="button" className="btn-inline-help">
             <HelpCircle size={13} />
             <span>口径说明</span>
-          </span>
+          </button>
         </Tooltip>
       </div>
 
@@ -169,7 +166,7 @@ export function DashboardView() {
             <span>{dict.dashboard.onlineServers}</span>
             <Server size={14} />
           </div>
-          <div className="kpi-value tabular">
+          <div className="kpi-value tabular ltr-force">
             {readyServers}
             <span style={{ fontSize: 'var(--fs-body)', color: 'var(--text-muted)', fontWeight: 'var(--fw-regular)' }}> / {servers.length}</span>
           </div>
@@ -187,7 +184,7 @@ export function DashboardView() {
             <span>{dict.dashboard.onlineClients}</span>
             <Laptop size={14} />
           </div>
-          <div className="kpi-value tabular">
+          <div className="kpi-value tabular ltr-force">
             {readyClients}
             <span style={{ fontSize: 'var(--fs-body)', color: 'var(--text-muted)', fontWeight: 'var(--fw-regular)' }}> / {clients.length}</span>
           </div>
@@ -205,7 +202,7 @@ export function DashboardView() {
             <span>{dict.dashboard.activeMappings}</span>
             <ArrowLeftRight size={14} />
           </div>
-          <div className="kpi-value tabular">
+          <div className="kpi-value tabular ltr-force">
             {linkedMappings}
             <span style={{ fontSize: 'var(--fs-body)', color: 'var(--text-muted)', fontWeight: 'var(--fw-regular)' }}> / {enabledMappings}</span>
           </div>

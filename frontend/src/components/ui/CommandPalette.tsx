@@ -36,8 +36,8 @@ export function CommandPalette({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return commands
-    return commands.filter((c) => `${c.group} ${c.label} ${c.hint || ''}`.toLowerCase().includes(q))
+    if (!q) return commands.slice(0, 24)
+    return commands.filter((c) => `${c.group} ${c.label} ${c.hint || ''}`.toLowerCase().includes(q)).slice(0, 40)
   }, [commands, query])
 
   useEffect(() => {
