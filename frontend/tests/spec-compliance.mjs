@@ -49,10 +49,8 @@ test('Global CSS satisfies Spec 2.3/2.6/3.2/4.1/5.4/6.4-6.9/7.4 layout, motion, 
   assert.match(css, /\.modal-sm\s*\{\s*max-width:\s*480px/)
   assert.match(css, /\.modal-md\s*\{\s*max-width:\s*680px/)
   assert.match(css, /\.modal-lg\s*\{\s*max-width:\s*min\(92vw,\s*880px\)/)
-  // Mobile BottomSheet 30% / 60% / 80% dvh
-  assert.match(css, /\.snap-30\s*\{\s*height:\s*30dvh/)
-  assert.match(css, /\.snap-60\s*\{\s*height:\s*60dvh/)
-  assert.match(css, /\.snap-80\s*\{\s*height:\s*80dvh/)
+  // Zero side drawers (AGENTS.md §1): all overlays are centered Modals
+  assert.doesNotMatch(css, /\.inspector-drawer\b|\.drawer-panel\b|\.overlay-backdrop\.is-drawer\b/)
   // Select max-height 264px
   assert.match(css, /\.select-list\s*\{[^}]*max-height:\s*264px/)
   // Hit target >= 40px
@@ -543,7 +541,7 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
 
   assert.match(topo, /export interface TopologySelection\b/)
   assert.match(topo, /topology-mobile-list/)
-  assert.match(topo, /<InspectorDrawer\b/)
+  assert.match(topo, /<DetailModal\b/)
   assert.match(topo, /max-width:\s*768px/)
   assert.match(topo, />\s*8/, 'TopologyCanvas must collapse healthy node groups when count > 8')
 })
@@ -566,7 +564,7 @@ test('NodesView uses PageTabBar, 3-state sort, Pagination, SkeletonTable, Inspec
   assert.match(nodesView, /sortRows/)
   assert.match(nodesView, /cycleSort/)
   assert.match(nodesView, /<SkeletonTable/)
-  assert.match(nodesView, /<InspectorDrawer\b/)
+  assert.match(nodesView, /<DetailModal\b/)
   assert.match(nodesView, /inspectId/)
   assert.match(nodesView, /setInspectId/)
   assert.match(nodesView, /sticky-col-end/)

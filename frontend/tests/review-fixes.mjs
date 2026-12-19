@@ -21,7 +21,7 @@ function collectTsxFiles(dir) {
 
 test('Critical #1: Modal focus/lock effect tracks busy via ref instead of [open, busy] deps', () => {
   const overlays = readSrc('components/ui/Overlays.tsx')
-  const modalBlock = overlays.slice(overlays.indexOf('export function Modal('), overlays.indexOf('export function InspectorDrawer('))
+  const modalBlock = overlays.slice(overlays.indexOf('export function Modal('), overlays.indexOf('export function DetailModal('))
   assert.match(modalBlock, /busyRef\s*=\s*useRef/, 'Modal must keep busy in a ref')
   assert.doesNotMatch(
     modalBlock,
@@ -42,7 +42,7 @@ test('Critical #2: Dropdown isolates initial activeIndex reset from keyboard/lis
   assert.match(dropdownBlock, /itemsRef\s*=\s*useRef/, 'Dropdown keyboard handler must read items via ref')
 })
 
-test('Important #1: Select Escape stops propagation and Modal/InspectorDrawer respect defaultPrevented', () => {
+test('Important #1: Select Escape stops propagation and Modal/DetailModal respect defaultPrevented', () => {
   const controls = readSrc('components/ui/Controls.tsx')
   const selectBlock = controls.slice(controls.indexOf('export function Select<'), controls.indexOf('export interface DropdownItem'))
   const escIdx = selectBlock.indexOf("if (e.key === 'Escape')")
@@ -51,10 +51,10 @@ test('Important #1: Select Escape stops propagation and Modal/InspectorDrawer re
   assert.match(escHandler, /e\.stopPropagation\(\)/, 'Select Escape must stop propagation so enclosing Modal stays open')
 
   const overlays = readSrc('components/ui/Overlays.tsx')
-  const modalBlock = overlays.slice(overlays.indexOf('export function Modal('), overlays.indexOf('export function InspectorDrawer('))
-  const drawerBlock = overlays.slice(overlays.indexOf('export function InspectorDrawer('), overlays.indexOf('export function Drawer('))
+  const modalBlock = overlays.slice(overlays.indexOf('export function Modal('), overlays.indexOf('export function DetailModal('))
+  const detailBlock = overlays.slice(overlays.indexOf('export function DetailModal('), overlays.indexOf('export function AlertDialog('))
   assert.match(modalBlock, /if\s*\(\s*e\.defaultPrevented\s*\)\s*return/, 'Modal keydown handler must ignore defaultPrevented Escape')
-  assert.match(drawerBlock, /if\s*\(\s*e\.defaultPrevented\s*\)\s*return/, 'InspectorDrawer keydown handler must ignore defaultPrevented Escape')
+  assert.match(detailBlock, /if\s*\(\s*e\.defaultPrevented\s*\)\s*return/, 'DetailModal keydown handler must ignore defaultPrevented Escape')
 })
 
 test('Important #2: Inspector open, route tab switch, and mobile Topology BottomSheet integrate with browser Back history', () => {

@@ -1094,8 +1094,8 @@ textarea:disabled {
 }
 
 /* ============================================================================
-   Overlays: Centered Modal (480/680/880px), Read-Only InspectorDrawer + Mobile
-   BottomSheet (30/60/80%), AlertDialog, ActionSheet — ZERO backdrop blur
+   Overlays: Centered Modal & DetailModal (480/680/880px), AlertDialog,
+   ActionSheet — Strictly ZERO side drawers & ZERO backdrop blur
    ============================================================================ */
 
 .overlay-backdrop {
@@ -1119,12 +1119,6 @@ textarea:disabled {
   z-index: 0;
 }
 
-.overlay-backdrop.is-drawer {
-  align-items: stretch;
-  justify-content: flex-end;
-  padding: 0;
-}
-
 .overlay-backdrop.is-action-sheet {
   align-items: flex-end;
   justify-content: center;
@@ -1146,9 +1140,7 @@ textarea:disabled {
   overflow: hidden;
   isolation: isolate;
 }
-.modal-panel:focus,
-.inspector-drawer:focus,
-.drawer-panel:focus {
+.modal-panel:focus {
   outline: none;
 }
 
@@ -1187,29 +1179,6 @@ textarea:disabled {
   color: var(--warn);
   font-size: var(--fs-caption);
   font-weight: var(--fw-medium);
-}
-
-.drawer-panel,
-.inspector-drawer {
-  position: relative;
-  z-index: 1;
-  width: min(520px, 100vw);
-  height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface-2);
-  box-shadow: var(--shadow-modal);
-  border-inline-start: var(--hairline-width) solid var(--line-subtle);
-  overflow: hidden;
-  isolation: isolate;
-}
-.drawer-panel.drawer-wide,
-.inspector-drawer.drawer-wide {
-  width: min(640px, 100vw);
-}
-
-.sheet-handle {
-  display: none;
 }
 
 .overlay-head {
@@ -1329,68 +1298,6 @@ textarea:disabled {
 }
 .action-sheet-btn.is-danger {
   color: var(--bad);
-}
-
-/* Mobile Bottom Sheet with 30% / 60% / 80% dvh snaps */
-@media screen and (max-width: 768px) {
-  .overlay-backdrop.is-drawer {
-    align-items: flex-end;
-    justify-content: center;
-  }
-  .drawer-panel,
-  .drawer-panel.drawer-wide,
-  .inspector-drawer,
-  .inspector-drawer.drawer-wide {
-    width: 100vw;
-    border-inline-start: 0;
-    border-radius: var(--radius-xl) var(--radius-xl) 0 0;
-    transition: height 200ms var(--ease-snap);
-  }
-  .drawer-panel.sheet-dragging,
-  .inspector-drawer.sheet-dragging {
-    transition: none;
-  }
-  .drawer-panel.snap-30,
-  .inspector-drawer.snap-30 { height: 30dvh; }
-  .drawer-panel.snap-60,
-  .inspector-drawer.snap-60 { height: 60dvh; }
-  .drawer-panel.snap-80,
-  .inspector-drawer.snap-80 { height: 80dvh; }
-
-  .sheet-handle {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 16px 4px;
-    cursor: grab;
-    touch-action: none;
-  }
-  .sheet-grip {
-    width: 38px;
-    height: 4px;
-    border-radius: 999px;
-    background: var(--line-strong);
-    margin-inline: auto;
-  }
-  .sheet-snap-pills {
-    display: flex;
-    gap: 4px;
-  }
-  .sheet-snap-pill {
-    min-height: 28px;
-    padding: 0 8px;
-    border: 0;
-    border-radius: var(--radius-xs);
-    background: var(--surface-3);
-    color: var(--text-muted);
-    font-size: var(--fs-caption);
-    cursor: pointer;
-    user-select: none;
-  }
-  .sheet-snap-pill[aria-pressed='true'] {
-    background: var(--accent-soft);
-    color: var(--accent-strong);
-  }
 }
 
 /* ============================================================================
@@ -3080,7 +2987,7 @@ textarea {
 }
 
 @media screen and (max-width: 640px) {
-  .overlay-backdrop:not(.is-drawer):not(.is-action-sheet) {
+  .overlay-backdrop:not(.is-action-sheet) {
     padding: 12px;
   }
   .modal-panel {

@@ -80,7 +80,7 @@ test('ProxiesView, LogsView, AuditView, SettingsView, and AccountView satisfy re
   assert.match(proxies, /<Pagination\b/)
   assert.match(proxies, /sortRows/)
   assert.match(proxies, /cycleSort/)
-  assert.match(proxies, /<InspectorDrawer\b/)
+  assert.match(proxies, /<DetailModal\b/)
   assert.match(proxies, /inspectId/)
   assert.match(proxies, /setInspectId/)
   assert.match(proxies, /e\.stopPropagation\(\)/)

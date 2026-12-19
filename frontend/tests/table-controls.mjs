@@ -94,7 +94,7 @@ test('Shared UI primitives satisfy Portal Tooltip, useLayoutEffect PageHeaderAct
   assert.match(overlays, /e\.key\s*===\s*'Tab'/)
   assert.match(overlays, /dirty/)
   assert.match(overlays, /有未保存的更改/)
-  assert.match(overlays, /export function InspectorDrawer\b/)
+  assert.match(overlays, /export function DetailModal\b/)
   assert.match(overlays, /onStep/)
   assert.match(overlays, /ArrowDown/)
 

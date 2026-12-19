@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertTriangle, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { isImeComposingEnter, triggerHaptic } from '../../format'
@@ -279,16 +279,17 @@ export function Modal({
 }
 
 /* ============================================================================
-   2. InspectorDrawer — Strictly read-only inspection side drawer (desktop)
-      + velocity-aware 30%/60%/80% dvh BottomSheet (mobile <=768px)
-      + keyboard ArrowUp / ArrowDown stepping
+   2. DetailModal — Centered Read-Only Detail / Inspection Modal
+      - Strictly centered viewport modal (NO side slide-over drawers)
+      - Tab focus trap, opener focus restore, data-modal-open scroll lock
+      - Supports ↑/↓ keyboard stepping, backdrop click & Esc / Back dismissal
    ============================================================================ */
-export function InspectorDrawer({
+export function DetailModal({
   open,
   onClose,
   title,
   kicker,
-  wide = false,
+  size = 'md',
   resetScrollKey,
   headerActions,
   footer,
@@ -301,7 +302,7 @@ export function InspectorDrawer({
   onClose: () => void
   title: string
   kicker?: string
-  wide?: boolean
+  size?: 'sm' | 'md' | 'lg'
   resetScrollKey?: string
   headerActions?: ReactNode
   footer?: ReactNode
@@ -311,11 +312,6 @@ export function InspectorDrawer({
   children: ReactNode
 }) {
   const titleId = useId()
-  const [snap, setSnap] = useState<'30' | '60' | '80'>('60')
-  const [dragY, setDragY] = useState(0)
-  const [dragging, setDragging] = useState(false)
-  const dragStartRef = useRef(0)
-  const dragTimeRef = useRef(0)
   const bodyRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const openerRef = useRef<HTMLElement | null>(null)
@@ -331,20 +327,41 @@ export function InspectorDrawer({
   }, [resetScrollKey])
 
   useEffect(() => {
-    if (!open) {
-      setSnap('60')
-      setDragY(0)
-      setDragging(false)
-      return
-    }
+    if (!open) return
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+        panelRef.current.focus({ preventScroll: true })
+      }
+    })
 
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented) return
       if (e.key === 'Escape') {
         e.preventDefault()
         onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusableElements(panelRef.current)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === first || !panelRef.current?.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !panelRef.current?.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
         return
       }
       if (!onStepRef.current || isEditableTarget(e.target)) return
@@ -358,6 +375,7 @@ export function InspectorDrawer({
     }
     window.addEventListener('keydown', onKey)
     return () => {
+      window.cancelAnimationFrame(rafId)
       window.removeEventListener('keydown', onKey)
       releaseLock()
       if (openerRef.current?.isConnected) {
@@ -368,81 +386,21 @@ export function InspectorDrawer({
 
   if (!open) return null
 
-  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement | null)?.closest('button')) return
-    setDragging(true)
-    dragStartRef.current = e.clientY
-    dragTimeRef.current = Date.now()
-    setDragY(0)
-    e.currentTarget.setPointerCapture?.(e.pointerId)
-  }
-  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return
-    const delta = e.clientY - dragStartRef.current
-    setDragY(delta > 0 ? delta * 0.65 : delta * 0.25)
-  }
-  const onPointerUp = () => {
-    if (!dragging) return
-    const delta = dragY
-    const elapsed = Math.max(16, Date.now() - dragTimeRef.current)
-    const velocity = delta / elapsed
-    setDragging(false)
-    setDragY(0)
-    const order: Array<'30' | '60' | '80'> = ['30', '60', '80']
-    const idx = order.indexOf(snap)
-    if (snap === '30' && (delta > 56 || velocity > 0.55)) {
-      triggerHaptic(10)
-      onClose()
-      return
-    }
-    if ((delta > 36 || velocity > 0.45) && idx > 0) {
-      setSnap(order[idx - 1])
-      triggerHaptic(10)
-    } else if ((delta < -36 || velocity < -0.45) && idx < order.length - 1) {
-      setSnap(order[idx + 1])
-      triggerHaptic(10)
-    }
-  }
-
   return createPortal(
     <div
-      className="overlay-backdrop is-drawer"
+      className="overlay-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
         ref={panelRef}
-        className={`inspector-drawer ${wide ? 'drawer-wide' : ''} snap-${snap} ${dragging ? 'sheet-dragging' : ''}`.trim()}
-        style={dragY ? { transform: `translateY(${Math.round(dragY)}px)` } : undefined}
+        tabIndex={-1}
+        className={`modal-panel modal-${size}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
       >
-        <div
-          className="sheet-handle"
-          aria-label="面板高度档位"
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-        >
-          <span className="sheet-grip" aria-hidden="true" />
-          <div className="sheet-snap-pills">
-            {(['30', '60', '80'] as const).map((level) => (
-              <button
-                key={level}
-                type="button"
-                className="sheet-snap-pill tabular"
-                aria-pressed={snap === level}
-                onClick={() => setSnap(level)}
-              >
-                {level}%
-              </button>
-            ))}
-          </div>
-        </div>
-
         <header className="overlay-head">
           <div style={{ minWidth: 0 }}>
             {kicker && <p className="overlay-kicker">{kicker}</p>}
@@ -484,7 +442,7 @@ export function InspectorDrawer({
           {children}
         </div>
 
-        {footer && <footer className="overlay-foot">{footer}</footer>}
+        {footer && <footer className="overlay-foot detail-modal-foot">{footer}</footer>}
       </div>
     </div>,
     document.body,

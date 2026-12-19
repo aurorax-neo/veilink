@@ -15,7 +15,7 @@ import {
 } from '../format'
 import type { Mapping, MappingStatus, Node, PageId } from '../types'
 import { Badge } from './ui/Badge'
-import { InspectorDrawer } from './ui/Overlays'
+import { DetailModal } from './ui/Overlays'
 
 export interface TopologySelection {
   kind: 'node' | 'edge'
@@ -553,7 +553,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
           )}
         </div>
 
-        <InspectorDrawer
+        <DetailModal
           open={!!inspectedNode}
           onClose={closeMobileInspect}
           kicker={inspectedNode?.role === 'server' ? '公网网关' : '内网节点'}
@@ -602,7 +602,7 @@ export function TopologyCanvas({ nodes, mappings, statuses, now, selection, onSe
               ))}
             </div>
           )}
-        </InspectorDrawer>
+        </DetailModal>
       </>
     )
   }

@@ -47,7 +47,7 @@ import { NodeEditorModal } from '../components/NodeEditorModal'
 import { NodeOnboardingModal } from '../components/NodeOnboardingModal'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
 import { Dropdown, PageHeaderActions, PageTabBar } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, InspectorDrawer, Modal, Popconfirm } from '../components/ui/Overlays'
+import { ActionSheet, AlertDialog, DetailModal, Modal, Popconfirm } from '../components/ui/Overlays'
 import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -972,7 +972,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
       <div className="panel">{tablePane}</div>
 
-      <InspectorDrawer
+      <DetailModal
         open={!!selectedNode}
         onClose={() => setInspectId('')}
         kicker={roleLabel}
@@ -1042,7 +1042,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         }
       >
         {inspectorContent}
-      </InspectorDrawer>
+      </DetailModal>
 
       <NodeEditorModal
         open={editorOpen}

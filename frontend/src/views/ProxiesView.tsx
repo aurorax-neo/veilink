@@ -28,7 +28,7 @@ import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReport
 import type { Mapping, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
 import { Checkbox, Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, InspectorDrawer, Modal } from '../components/ui/Overlays'
+import { ActionSheet, AlertDialog, DetailModal, Modal } from '../components/ui/Overlays'
 import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -858,8 +858,8 @@ export function ProxiesView() {
         )}
       </div>
 
-      {/* Symmetric Read-Only Mapping InspectorDrawer / Mobile BottomSheet (?inspect=<id>) */}
-      <InspectorDrawer
+      {/* Centered Read-Only Mapping DetailModal (?inspect=<id>) */}
+      <DetailModal
         open={!!inspectedMapping}
         onClose={() => setInspectId('')}
         kicker="端口映射"
@@ -996,7 +996,7 @@ export function ProxiesView() {
             </div>
           )
         })()}
-      </InspectorDrawer>
+      </DetailModal>
 
       {/* Mapping Editor Centered Modal (md: 680px, Checkbox instead of Switch, numeric/decimal inputMode) */}
       <Modal
