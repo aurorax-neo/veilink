@@ -517,7 +517,7 @@ export function ProxiesView() {
                         <td className="cell-nowrap">
                           <div className="cell-inline-nowrap">
                             <strong className="cell-primary-truncate" title={m.name}>{m.name}</strong>
-                            <Badge text={net} tone={net === 'UDP' ? 'purple' : 'accent'} className="badge-sm" />
+                            <Badge text={net} tone="neutral" className="badge-sm" />
                           </div>
                           {m.bandwidth_limit && <div className="cell-sub tabular ltr-force cell-nowrap">限速 {m.bandwidth_limit}</div>}
                         </td>
@@ -550,7 +550,7 @@ export function ProxiesView() {
                                   {multi && entry && (
                                     <Badge
                                       text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
-                                      tone={tunnelConfigNet(entry.tunnel) === 'udp' ? 'purple' : 'info'}
+                                      tone="neutral"
                                       className="badge-sm"
                                     />
                                   )}
@@ -666,7 +666,7 @@ export function ProxiesView() {
                     <div className="mobile-card-head">
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 15, fontWeight: 'var(--fw-medium)' }}>{m.name}</strong>
-                        <Badge text={net} tone={net === 'UDP' ? 'purple' : 'accent'} />
+                        <Badge text={net} tone="neutral" />
                         <Badge text={`Pool ${m.pool || 1}`} />
                       </div>
                       <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
@@ -680,7 +680,7 @@ export function ProxiesView() {
                           return multi && entry ? (
                             <Badge
                               text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
-                              tone={tunnelConfigNet(entry.tunnel) === 'udp' ? 'purple' : 'info'}
+                              tone="neutral"
                             />
                           ) : null
                         })()}

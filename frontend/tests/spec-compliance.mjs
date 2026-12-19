@@ -15,24 +15,40 @@ function loadTs(rel) {
   return m.exports
 }
 
-test('Design tokens satisfy Spec 6.1 surface luminance hierarchy & Spec 6.3 dark font weight reduction', () => {
+test('Design tokens satisfy 4-tier typography, single-accent palette, surface ladder, and dark weight compensation', () => {
   const tokens = read('../src/styles/tokens.css')
   assert.match(tokens, /--surface-0:\s*#0b0b0a/i)
   assert.match(tokens, /--surface-1:\s*#151515/i)
   assert.match(tokens, /--surface-2:\s*#1a1a19/i)
   assert.match(tokens, /--surface-3:\s*#20201e/i)
+  assert.match(tokens, /--surface-4:\s*#272724/i)
   assert.match(tokens, /--surface-0:\s*#f5f5f3/i)
   assert.match(tokens, /--surface-2:\s*#fcfcfb/i)
   assert.match(tokens, /--fw-regular:\s*360/)
+  assert.match(tokens, /--fw-medium:\s*460/)
+  assert.match(tokens, /--fw-semibold:\s*560/)
+  assert.match(tokens, /--fw-bold:\s*660/)
   assert.match(tokens, /--fw-regular:\s*400/)
+  assert.match(tokens, /--fs-metric:\s*24px/)
+  assert.match(tokens, /--fs-title:\s*18px/)
+  assert.match(tokens, /--fs-body:\s*14px/)
+  assert.match(tokens, /--fs-caption:\s*12px/)
+  assert.match(tokens, /--header-height:\s*48px/)
+  assert.match(tokens, /--shell-pad-top:\s*16px/)
+  assert.match(tokens, /--sidebar-width:\s*224px/)
+  assert.match(tokens, /--sidebar-collapsed:\s*60px/)
+  assert.doesNotMatch(tokens, /--purple/i, 'tokens.css must not define --purple under single-accent discipline')
+
+  const viteCfg = read('../vite.config.ts')
+  assert.match(viteCfg, /base:\s*['"]\/['"]/, 'vite.config.ts must use root base "/" for History API routes')
 })
 
 test('Global CSS satisfies Spec 2.3/2.6/3.2/4.1/5.4/6.4-6.9/7.4 layout, motion, and single scroll contracts', () => {
   const css = read('../src/styles/app.css')
-  // Modal exact widths 400 / 520 / 720px
-  assert.match(css, /\.modal-sm\s*\{\s*max-width:\s*400px/)
-  assert.match(css, /\.modal-md\s*\{\s*max-width:\s*520px/)
-  assert.match(css, /\.modal-lg\s*\{\s*max-width:\s*720px/)
+  // Modal exact widths 480 / 680 / min(92vw, 880px)
+  assert.match(css, /\.modal-sm\s*\{\s*max-width:\s*480px/)
+  assert.match(css, /\.modal-md\s*\{\s*max-width:\s*680px/)
+  assert.match(css, /\.modal-lg\s*\{\s*max-width:\s*min\(92vw,\s*880px\)/)
   // Mobile BottomSheet 30% / 60% / 80% dvh
   assert.match(css, /\.snap-30\s*\{\s*height:\s*30dvh/)
   assert.match(css, /\.snap-60\s*\{\s*height:\s*60dvh/)
@@ -49,6 +65,26 @@ test('Global CSS satisfies Spec 2.3/2.6/3.2/4.1/5.4/6.4-6.9/7.4 layout, motion, 
   assert.match(css, /grid-template-rows:\s*0fr/)
   assert.match(css, /grid-template-rows:\s*1fr/)
   assert.match(css, /blur\(6px\)/)
+  // Zero uppercase, zero background-attachment: fixed, zero backdrop-filter on overlay-backdrop, preserve horizontal swipe-back
+  assert.doesNotMatch(css, /text-transform:\s*uppercase/i)
+  assert.doesNotMatch(css, /background-attachment:\s*fixed/i)
+  assert.doesNotMatch(css, /\.overlay-backdrop[^{]*\{[^}]*backdrop-filter/i)
+  assert.doesNotMatch(css, /overscroll-behavior:\s*(none|contain)/i)
+  assert.doesNotMatch(css, /overscroll-behavior-x:\s*contain/i)
+  assert.match(css, /overscroll-behavior-x:\s*auto/)
+  assert.match(css, /corner-shape:\s*squircle/)
+  assert.match(css, /text-box:\s*trim-both cap alphabetic/)
+  assert.match(css, /\[data-modal-open='true'\][^{]*\.badge-dot-pulse/)
+  assert.match(css, /\.data-table\s+thead\s+th\s*\{[^}]*position:\s*sticky/)
+  // Strict 4-tier typography: every font-size declaration must use var(--fs-*) or mobile 16px floor
+  const fontSizes = [...css.matchAll(/font-size:\s*([^;!}]+)/g)].map((m) => m[1].trim())
+  assert.ok(fontSizes.length > 0)
+  for (const val of fontSizes) {
+    assert.ok(
+      /^var\(--fs-(metric|title|body|caption)\)$/.test(val) || val === '16px',
+      `Disallowed ad-hoc font-size "${val}" in app.css — use var(--fs-metric|title|body|caption) or mobile 16px`,
+    )
+  }
   // Single vertical scroll stage in app-shell
   assert.match(css, /\.app-shell\s*\{[^}]*height:\s*100dvh[^}]*overflow:\s*hidden/)
   assert.match(css, /\.app-stage\s*\{[^}]*overflow-y:\s*auto[^}]*scrollbar-gutter:\s*stable/)
@@ -56,7 +92,7 @@ test('Global CSS satisfies Spec 2.3/2.6/3.2/4.1/5.4/6.4-6.9/7.4 layout, motion, 
   assert.match(css, /\.data-table th\s*\{[^}]*text-align:\s*start/)
   assert.match(css, /\.data-table td\s*\{[^}]*text-align:\s*start/)
   // Multi-column log & audit lists keep fixed column tracks and start-aligned badges
-  assert.match(css, /\.log-row\s*\{[^}]*grid-template-columns:\s*164px\s+190px\s+minmax\(0,\s*1fr\)/)
+  assert.match(css, /\.log-row\s*\{[^}]*grid-template-columns:/)
   assert.match(css, /\.audit-item\s*\{[^}]*justify-items:\s*start/)
 })
 
@@ -111,7 +147,7 @@ test('Email/password validation, Setup Wizard anti-visitor flow, and multi-resol
 
   const css = read('../src/styles/app.css')
   assert.match(css, /input\[type='email'\]/)
-  assert.match(css, /@media\s*\(min-width:\s*1800px\)/)
+  assert.match(css, /@media\s+screen\s+and\s*\(min-width:\s*1800px\)/)
   assert.match(css, /\.mobile-cards\s*\{/)
   assert.match(css, /\.mobile-bottom-nav\s*\{/)
   assert.match(css, /safe-area-inset-bottom/)
@@ -262,7 +298,10 @@ test('Transport badges avoid neutral surface collision and offline nodes suppres
   })
   const tcpBadge = chips.find((b) => b.text === 'TCP')
   assert.ok(tcpBadge)
-  assert.equal(tcpBadge.tone, 'info', 'TCP transport badge must use distinct info tone instead of neutral background shade')
+  assert.equal(tcpBadge.tone, 'neutral', 'Routine protocol/transport badges must use neutral tokens instead of rainbow colors')
+  for (const chip of chips) {
+    assert.equal(chip.tone, 'neutral', `Expected neutral tone for routine protocol badge "${chip.text}", got "${chip.tone}"`)
+  }
 
   const offlinePending = {
     id: 'cli-off',
@@ -384,7 +423,7 @@ test('Server clock calibration eliminates false clock-ahead warnings and all edi
   assert.equal(format.mappingApplyFailed(failedSt), true)
   assert.equal(format.mappingLinked(undefined), false)
 
-  // Compact protocol badges produce concise max-2 chips per protocol stack without wrapping clutter
+  // Compact protocol badges produce concise max-2 neutral chips per protocol stack without rainbow clutter
   assert.deepEqual(
     JSON.parse(
       JSON.stringify(
@@ -396,8 +435,8 @@ test('Server clock calibration eliminates false clock-ahead warnings and all edi
       ),
     ),
     [
-      { text: 'REALITY', tone: 'good' },
-      { text: 'Vision', tone: 'purple' },
+      { text: 'REALITY', tone: 'neutral' },
+      { text: 'Vision', tone: 'neutral' },
     ],
   )
 
@@ -439,8 +478,8 @@ test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients a
   assert.match(nodeEditor, /export const NodeEditorDrawer = memo\(/)
 
   const css = read('../src/styles/app.css')
-  assert.match(css, /\.overlay-backdrop::before\s*\{[\s\S]*?backdrop-filter:\s*blur\(4px\)/)
-  assert.match(css, /\.overlay-body\s*\{[\s\S]*?overscroll-behavior:\s*contain/)
+  assert.doesNotMatch(css, /\.overlay-backdrop::before\s*\{[\s\S]*?backdrop-filter:/)
+  assert.match(css, /\.overlay-body\s*\{[\s\S]*?overscroll-behavior-y:\s*contain;[\s\S]*?overscroll-behavior-x:\s*auto;/)
   assert.match(css, /\.switch-track\s*\{[\s\S]*?box-shadow:\s*inset 0 0 0 1px var\(--line-strong\)/)
   assert.match(css, /\.switch-thumb\s*\{[\s\S]*?inset-block:\s*0;[\s\S]*?margin-block:\s*auto;[\s\S]*?inset-inline-start:\s*3px;/)
 

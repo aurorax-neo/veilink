@@ -1,6 +1,6 @@
 import type { ConnectEndpoint, Mapping, MappingStatus, Node, TunnelConfig, TunnelEntry } from './types'
 
-export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'bad' | 'accent' | 'purple'
+export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'bad' | 'accent'
 
 const actions: Record<string, string> = {
   'node.save': '保存节点',
@@ -264,26 +264,26 @@ export function tunnelConfigBadges(t?: TunnelConfig): Array<{ text: string; tone
   const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
   if (protocol === 'hysteria2') {
     return [
-      { text: 'Hysteria2', tone: 'purple' },
-      { text: 'QUIC + TLS', tone: 'info' },
+      { text: 'Hysteria2', tone: 'neutral' },
+      { text: 'QUIC + TLS', tone: 'neutral' },
     ]
   }
-  const chips: Array<{ text: string; tone: Tone }> = [{ text: 'VLESS', tone: 'accent' }]
+  const chips: Array<{ text: string; tone: Tone }> = [{ text: 'VLESS', tone: 'neutral' }]
   if (t.xhttp?.path) {
-    chips.push({ text: `XHTTP · ${t.xhttp.mode || 'packet-up'}`, tone: 'info' })
-    if (t.xhttp.http_version) chips.push({ text: `H${t.xhttp.http_version}`, tone: 'info' })
+    chips.push({ text: `XHTTP · ${t.xhttp.mode || 'packet-up'}`, tone: 'neutral' })
+    if (t.xhttp.http_version) chips.push({ text: `H${t.xhttp.http_version}`, tone: 'neutral' })
   } else {
-    chips.push({ text: 'TCP', tone: 'info' })
+    chips.push({ text: 'TCP', tone: 'neutral' })
   }
   if (t.reality && Object.values(t.reality).some(Boolean)) {
-    chips.push({ text: 'REALITY', tone: 'good' })
+    chips.push({ text: 'REALITY', tone: 'neutral' })
   } else if (t.transport_security === 'tls') {
-    chips.push({ text: 'TLS', tone: 'good' })
+    chips.push({ text: 'TLS', tone: 'neutral' })
   } else if (t.transport_security === 'plain') {
-    chips.push({ text: 'Plain', tone: 'warn' })
+    chips.push({ text: 'Plain', tone: 'neutral' })
   }
-  if (t.flow === 'xtls-rprx-vision') chips.push({ text: 'Vision', tone: 'purple' })
-  if (t.decryption && t.decryption !== 'none') chips.push({ text: 'Encryption', tone: 'purple' })
+  if (t.flow === 'xtls-rprx-vision') chips.push({ text: 'Vision', tone: 'neutral' })
+  if (t.decryption && t.decryption !== 'none') chips.push({ text: 'Encryption', tone: 'neutral' })
   return chips
 }
 
@@ -292,37 +292,37 @@ export function tunnelCompactBadges(t?: TunnelConfig): Array<{ text: string; ton
   const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
   if (protocol === 'hysteria2') {
     return [
-      { text: 'Hysteria2', tone: 'purple' },
-      { text: 'QUIC', tone: 'info' },
+      { text: 'Hysteria2', tone: 'neutral' },
+      { text: 'QUIC', tone: 'neutral' },
     ]
   }
   if (t.xhttp?.path) {
     const hv = t.xhttp.http_version ? `H${t.xhttp.http_version}` : 'XHTTP'
     const sec = t.transport_security === 'tls' || t.xhttp.tls ? 'TLS' : 'Plain'
     return [
-      { text: hv === 'XHTTP' ? 'XHTTP' : `XHTTP · ${hv}`, tone: 'info' },
-      { text: sec, tone: sec === 'TLS' ? 'good' : 'warn' },
+      { text: hv === 'XHTTP' ? 'XHTTP' : `XHTTP · ${hv}`, tone: 'neutral' },
+      { text: sec, tone: 'neutral' },
     ]
   }
   if (t.reality && Object.values(t.reality).some(Boolean)) {
     return [
-      { text: 'REALITY', tone: 'good' },
-      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'purple' } : { text: 'TCP', tone: 'info' },
+      { text: 'REALITY', tone: 'neutral' },
+      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'neutral' } : { text: 'TCP', tone: 'neutral' },
     ]
   }
   if (t.transport_security === 'plain') {
     return [
-      { text: 'Encryption', tone: 'purple' },
-      { text: 'TCP', tone: 'info' },
+      { text: 'Encryption', tone: 'neutral' },
+      { text: 'TCP', tone: 'neutral' },
     ]
   }
   if (t.transport_security === 'tls') {
     return [
-      { text: 'VLESS · TLS', tone: 'good' },
-      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'purple' } : { text: 'TCP', tone: 'info' },
+      { text: 'VLESS · TLS', tone: 'neutral' },
+      t.flow === 'xtls-rprx-vision' ? { text: 'Vision', tone: 'neutral' } : { text: 'TCP', tone: 'neutral' },
     ]
   }
-  return [{ text: 'VLESS', tone: 'accent' }]
+  return [{ text: 'VLESS', tone: 'neutral' }]
 }
 
 export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {

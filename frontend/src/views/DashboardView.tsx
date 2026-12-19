@@ -124,7 +124,7 @@ export function DashboardView() {
             <span style={{ fontSize: 14, color: 'var(--text-muted)', fontWeight: 'var(--fw-regular)' }}> / {mappings.length}</span>
           </div>
           <div className="kpi-bar">
-            <div className="kpi-bar-fill" style={{ width: `${mappingRatio}%`, background: 'var(--purple)' }} />
+            <div className="kpi-bar-fill" style={{ width: `${mappingRatio}%`, background: 'var(--accent)' }} />
           </div>
         </button>
 

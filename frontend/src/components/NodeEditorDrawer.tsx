@@ -819,7 +819,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <strong>Hysteria2</strong>
-                  <Badge text="UDP / QUIC" tone="purple" />
+                  <Badge text="UDP / QUIC" tone="neutral" />
                 </div>
               </button>
             </div>
@@ -1055,7 +1055,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
               <Collapsible
                 title="VLESS Encryption 与 Flow 控制（Vision）"
                 badge={
-                  draft.enc ? <Badge text="已启用 Encryption" tone="purple" /> : draft.flow ? <Badge text="Vision" tone="accent" /> : undefined
+                  draft.enc ? <Badge text="已启用 Encryption" tone="neutral" /> : draft.flow ? <Badge text="Vision" tone="neutral" /> : undefined
                 }
                 defaultOpen={draft.security === 'encryption' || !!draft.enc || !!draft.flow}
               >
