@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import { test } from 'node:test'
+import ts from 'typescript'
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
+
+function loadTs(rel, extraGlobals = {}) {
+  const js = ts.transpileModule(read(rel), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText
+  const m = { exports: {} }
+  const req = (spec) => {
+    if (spec === '../types' || spec === './types') {
+      return loadTs('../src/types.ts')
+    }
+    throw new Error(`Unexpected require: ${spec}`)
+  }
+  vm.runInContext(js, vm.createContext({ exports: m.exports, module: m, require: req, URLSearchParams, ...extraGlobals }))
+  return m.exports
+}
+
+function collectLeafStrings(obj, prefix = '') {
+  const out = []
+  for (const [k, v] of Object.entries(obj)) {
+    const path = prefix ? `${prefix}.${k}` : k
+    if (typeof v === 'string') {
+      out.push([path, v])
+    } else if (v && typeof v === 'object') {
+      out.push(...collectLeafStrings(v, path))
+    }
+  }
+  return out
+}
+
+test('History API router parses clean paths, query params, legacy hash URLs, and unknown fallback', () => {
+  const router = loadTs('../src/lib/router.ts')
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/servers', '?inspect=node-1', ''))),
+    {
+      state: { page: 'servers', tab: '', inspect: 'node-1' },
+      normalizedUrl: '/servers?inspect=node-1',
+      needsReplace: false,
+    },
+  )
+
+  // Review Focus #1: Legacy hash URL normalizes to clean History API URL via replaceState
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/', '', '#/proxies'))),
+    {
+      state: { page: 'proxies', tab: '', inspect: '' },
+      normalizedUrl: '/proxies',
+      needsReplace: true,
+    },
+  )
+
+  // Root and unknown paths normalize to /dashboard with needsReplace: true
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/', '', ''))),
+    {
+      state: { page: 'dashboard', tab: '', inspect: '' },
+      normalizedUrl: '/dashboard',
+      needsReplace: true,
+    },
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/unknown-page', '', ''))),
+    {
+      state: { page: 'dashboard', tab: '', inspect: '' },
+      normalizedUrl: '/dashboard',
+      needsReplace: true,
+    },
+  )
+
+  // Clean URL construction with ?tab= and ?inspect=
+  assert.equal(router.buildRouteUrl('settings', { tab: 'appearance' }), '/settings?tab=appearance')
+  assert.equal(router.buildRouteUrl('proxies', { inspect: 'm-1' }), '/proxies?inspect=m-1')
+  assert.equal(router.buildRouteUrl('about'), '/about')
+})
+
+test('Release checker extracts Vite entry asset hash and detects stale version mismatch', () => {
+  const releaseCheck = loadTs('../src/lib/releaseCheck.ts')
+  const html1 = '<!doctype html><html><head><script type="module" crossorigin src="/assets/index-AbC123.js"></script></head></html>'
+  const html2 = '<!doctype html><html><head><script type="module" crossorigin src="/assets/index-XyZ789.js"></script></head></html>'
+
+  assert.equal(releaseCheck.extractEntryAssetSrc(html1), '/assets/index-AbC123.js')
+  assert.equal(releaseCheck.extractEntryAssetSrc('<html><body>empty</body></html>'), null)
+  assert.equal(releaseCheck.hasEntryAssetChanged('/assets/index-AbC123.js', html1), false)
+  assert.equal(releaseCheck.hasEntryAssetChanged('/assets/index-AbC123.js', html2), true)
+})
+
+test('All 7 locales define complete non-empty Dict keys including about, pagination, logs, audit, dashboard, and RTL ar', () => {
+  const i18n = loadTs('../src/i18n.ts')
+  const zh = i18n.getDict('zh-CN')
+  const en = i18n.getDict('en')
+  const requiredKeys = [
+    'pages.about.title',
+    'common.backToDashboard',
+    'common.updateAvailable',
+    'common.reloadNow',
+    'common.later',
+    'pagination.total',
+    'pagination.perPage',
+    'pagination.jumpTo',
+    'pagination.page',
+    'about.runtimeTitle',
+    'about.licenseTitle',
+    'about.shortcutsTitle',
+    'logs.exportLogs',
+    'logs.pendingNew',
+    'audit.rangeAll',
+    'audit.rangeToday',
+    'audit.rangeLast7',
+    'audit.rangeLast30',
+    'dashboard.updatedAt',
+    'dashboard.metricHelp',
+    'dashboard.clearFilter',
+  ]
+
+  const zhLeaves = new Map(collectLeafStrings(zh))
+  for (const key of requiredKeys) {
+    assert.ok(zhLeaves.has(key) && zhLeaves.get(key).length > 0, `zh-CN missing required key ${key}`)
+  }
+
+  for (const meta of i18n.LOCALES) {
+    const dict = i18n.getDict(meta.code)
+    const leaves = new Map(collectLeafStrings(dict))
+    for (const [key, zhVal] of zhLeaves) {
+      if (zhVal.length === 0) continue
+      const val = leaves.get(key)
+      assert.ok(typeof val === 'string' && val.trim().length > 0, `Locale ${meta.code} missing non-empty value for ${key}`)
+    }
+    // Verify non-English locales actually translate key chrome strings rather than falling back to English verbatim
+    if (meta.code !== 'en' && meta.code !== 'zh-CN') {
+      assert.notEqual(dict.pages.about.title, en.pages.about.title, `${meta.code} pages.about.title should be natively translated`)
+      assert.notEqual(dict.common.backToDashboard, en.common.backToDashboard, `${meta.code} backToDashboard should be natively translated`)
+      assert.notEqual(dict.logs.exportLogs, en.logs.exportLogs, `${meta.code} exportLogs should be natively translated`)
+    }
+  }
+
+  assert.equal(i18n.getLocaleDir('ar'), 'rtl')
+  assert.equal(i18n.LOCALES.find((l) => l.code === 'ar')?.dir, 'rtl')
+})

@@ -1,16 +1,29 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, ApiError, checkApiCompatibility, clearSessionToken, getVersionInfo, setSessionToken, setUnauthorized, type VersionInfo } from '../api'
+import { serverNowMs } from '../format'
 import { applyLocaleToDocument, getDict, readStoredLocale, type Dict } from '../i18n'
+import { startReleaseWatcher } from '../lib/releaseCheck'
+import { buildRouteUrl, parseRoute, type RouteState } from '../lib/router'
 import { runPageRefresh } from '../pageRefresh'
 import { stream, type StreamState } from '../stream'
-import { pageFromHash, type Audit, type AuthStatusResponse, type AuthUser, type LocaleCode, type Mapping, type MappingStatus, type Node, type PageId, type ThemeMode, type TrafficRow } from '../types'
+import type { Audit, AuthStatusResponse, AuthUser, LocaleCode, Mapping, MappingStatus, Node, PageId, ThemeMode, TrafficRow } from '../types'
 import { Modal } from '../components/ui/Overlays'
 import { ToastRegion, type SnackbarItem, type ToastItem } from '../components/ui/ToastRegion'
+
+export interface NavigateOptions {
+  tab?: string
+  inspect?: string
+  replace?: boolean
+}
 
 export interface ConsoleState {
   phase: 'boot' | 'setup' | 'login' | 'app'
   page: PageId
-  navigate: (next: PageId) => void
+  routeTab: string
+  inspectId: string
+  navigate: (next: PageId, opts?: NavigateOptions) => void
+  setRouteTab: (tab: string) => void
+  setInspectId: (id: string) => void
 
   currentUser: AuthUser | null
   secretFileHint: string
@@ -30,6 +43,7 @@ export interface ConsoleState {
   traffic: TrafficRow[]
   trafficLoaded: boolean
   trafficError: string
+  lastSyncedAt: number
 
   loading: boolean
   refreshing: boolean
@@ -40,6 +54,8 @@ export interface ConsoleState {
   versionError: boolean
   versionWarning: string
   reloadVersion: () => Promise<void>
+  updateAvailable: boolean
+  dismissUpdateAvailable: () => void
 
   streamState: StreamState
 
@@ -75,9 +91,27 @@ export function useConsole(): ConsoleState {
   return ctx
 }
 
+function readInitialRoute(): RouteState {
+  if (typeof window === 'undefined') return { page: 'dashboard', tab: '', inspect: '' }
+  const parsed = parseRoute(window.location.pathname, window.location.search, window.location.hash)
+  if (parsed.needsReplace) {
+    try {
+      window.history.replaceState(null, '', parsed.normalizedUrl)
+    } catch { /* ignore history restrictions */ }
+  }
+  try {
+    globalThis.sessionStorage?.setItem('veilink_page', parsed.state.page)
+  } catch { /* ignore */ }
+  return parsed.state
+}
+
 export function ConsoleProvider({ children }: { children: ReactNode }) {
   const [phase, setPhase] = useState<'boot' | 'setup' | 'login' | 'app'>('boot')
-  const [page, setPage] = useState<PageId>(() => pageFromHash())
+  const [route, setRoute] = useState<RouteState>(() => readInitialRoute())
+  const page = route.page
+  const routeTab = route.tab
+  const inspectId = route.inspect
+
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const [secretFileHint, setSecretFileHint] = useState('/data/.install_secret')
   const [authError, setAuthError] = useState('')
@@ -91,6 +125,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const [traffic, setTraffic] = useState<TrafficRow[]>([])
   const [trafficLoaded, setTrafficLoaded] = useState(false)
   const [trafficError, setTrafficError] = useState('')
+  const [lastSyncedAt, setLastSyncedAt] = useState<number>(() => serverNowMs())
 
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -100,6 +135,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const [software, setSoftware] = useState<VersionInfo | null>(null)
   const [versionError, setVersionError] = useState(false)
   const [versionWarning, setVersionWarning] = useState('')
+  const [updateAvailable, setUpdateAvailable] = useState(false)
 
   const [streamState, setStreamState] = useState<StreamState>('disconnected')
   const [tourOpen, setTourOpen] = useState(false)
@@ -134,9 +170,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const scheduleLiveRef = useRef<(kind: 'state' | 'stats' | 'full', minIntervalMs?: number) => void>(() => {})
   const phaseRef = useRef(phase)
   const pageRef = useRef(page)
+  const routeRef = useRef(route)
   const streamStateRef = useRef(streamState)
   phaseRef.current = phase
   pageRef.current = page
+  routeRef.current = route
   streamStateRef.current = streamState
   loadingRef.current = loading
   refreshingRef.current = refreshing
@@ -151,7 +189,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => [...prev.slice(-2), { id, text, bad }])
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id))
-    }, bad ? 5500 : 2200)
+    }, bad ? 6500 : 3500)
   }, [])
 
   const dismissSnackbar = useCallback(() => {
@@ -169,6 +207,10 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     }, 6500)
   }, [])
 
+  const dismissUpdateAvailable = useCallback(() => {
+    setUpdateAvailable(false)
+  }, [])
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     try { globalThis.localStorage?.setItem('veilink_theme', theme) } catch { /* ignore */ }
@@ -177,6 +219,12 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     applyLocaleToDocument(locale)
   }, [locale])
+
+  useEffect(() => {
+    return startReleaseWatcher(() => {
+      setUpdateAvailable(true)
+    })
+  }, [])
 
   const toggleTheme = useCallback(() => {
     setTheme((t) => (t === 'dark' ? 'light' : 'dark'))
@@ -211,6 +259,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       if (ticket !== statusGenRef.current || phaseRef.current !== 'app') return
       if (!res || typeof res !== 'object' || Array.isArray(res)) throw new Error('状态格式无效')
       lastTunnelSyncAtRef.current = Date.now()
+      setLastSyncedAt(serverNowMs())
       setMappingStatuses(res)
     } catch {
       if (ticket === statusGenRef.current && phaseRef.current === 'app') {
@@ -226,6 +275,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       if (ticket !== genRef.current) return
       if (rows !== null && !Array.isArray(rows)) throw new Error('流量数据格式不正确')
       lastStatsSyncAtRef.current = Date.now()
+      setLastSyncedAt(serverNowMs())
       setTraffic(rows || [])
       setTrafficLoaded(true)
       setTrafficError('')
@@ -269,6 +319,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     if (ticket !== genRef.current || phaseRef.current !== 'app') return
     if (!Array.isArray(list)) throw new ApiError('节点数据格式不正确。', 200)
     lastNodesSyncAtRef.current = Date.now()
+    setLastSyncedAt(serverNowMs())
     const updated = list.find((n) => n.id === id)
     if (!updated) throw new ApiError('节点已不存在，请刷新列表。', 404)
     setNodes(list)
@@ -292,6 +343,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           if (fetchedNodes !== null && !Array.isArray(fetchedNodes)) throw new ApiError('API 数据格式不正确。', 200)
           if (fetchedMappings !== null && !Array.isArray(fetchedMappings)) throw new ApiError('API 数据格式不正确。', 200)
           lastNodesSyncAtRef.current = Date.now()
+          setLastSyncedAt(serverNowMs())
           setNodes(fetchedNodes || [])
           setMappings(fetchedMappings || [])
           await Promise.all([
@@ -310,6 +362,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           throw new ApiError('API 数据格式不正确。', 200)
         }
         lastNodesSyncAtRef.current = Date.now()
+        setLastSyncedAt(serverNowMs())
         setNodes(fetchedNodes || [])
         setMappings(fetchedMappings || [])
         setAudit(fetchedAudit || [])
@@ -352,16 +405,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     dismissSnackbar()
   }, [dismissSnackbar])
 
-  const navigate = useCallback((next: PageId) => {
-    setPage(next)
-    pageRef.current = next
-    const hash = `#/${next}`
-    pageFromHash(hash)
-    if (location.hash !== hash) location.hash = hash
-    const stage = document.getElementById('main')
-    if (stage) stage.scrollTop = 0
+  const syncPageData = useCallback((next: PageId) => {
     const nowMs = Date.now()
-    // navigate() and the hashchange it triggers both request a page sync; run it once.
     if (nowMs - pageSyncAtRef.current < 1_000) return
     if (next === 'dashboard' || next === 'proxies') {
       if (nowMs - Math.min(lastNodesSyncAtRef.current, lastTunnelSyncAtRef.current, lastStatsSyncAtRef.current) > 3_000) {
@@ -375,6 +420,61 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [])
+
+  const applyRouteHistory = useCallback((next: RouteState, replace = false, resetScroll = true) => {
+    const prevPage = routeRef.current.page
+    const nextUrl = buildRouteUrl(next.page, { tab: next.tab, inspect: next.inspect })
+    const currUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
+
+    setRoute(next)
+    routeRef.current = next
+    pageRef.current = next.page
+    try {
+      globalThis.sessionStorage?.setItem('veilink_page', next.page)
+    } catch { /* ignore */ }
+
+    if (currUrl !== nextUrl) {
+      try {
+        if (replace) {
+          window.history.replaceState(null, '', nextUrl)
+        } else {
+          window.history.pushState(null, '', nextUrl)
+        }
+      } catch { /* ignore */ }
+    }
+
+    if (resetScroll && prevPage !== next.page) {
+      const stage = document.getElementById('main')
+      if (stage) stage.scrollTop = 0
+    }
+    if (prevPage !== next.page) {
+      syncPageData(next.page)
+    }
+  }, [syncPageData])
+
+  const navigate = useCallback((next: PageId, opts?: NavigateOptions) => {
+    const nextState: RouteState = {
+      page: next,
+      tab: opts?.tab?.trim() || '',
+      inspect: opts?.inspect?.trim() || '',
+    }
+    setNotificationsOpen(false)
+    applyRouteHistory(nextState, Boolean(opts?.replace), true)
+  }, [applyRouteHistory])
+
+  const setRouteTab = useCallback((tab: string) => {
+    const cur = routeRef.current
+    const clean = tab.trim()
+    if (cur.tab === clean) return
+    applyRouteHistory({ ...cur, tab: clean }, true, false)
+  }, [applyRouteHistory])
+
+  const setInspectId = useCallback((id: string) => {
+    const cur = routeRef.current
+    const clean = id.trim()
+    if (cur.inspect === clean) return
+    applyRouteHistory({ ...cur, inspect: clean }, true, false)
+  }, [applyRouteHistory])
 
   const enterApp = useCallback(
     async (user?: AuthUser | null) => {
@@ -449,8 +549,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     clearSessionToken()
     resetAll()
     setPhase('login')
-    document.title = 'Veilink · 控制平面'
-  }, [resetAll])
+    document.title = `${dict.controlPlane} · ${dict.appName}`
+  }, [dict.appName, dict.controlPlane, resetAll])
 
   const requestLogout = useCallback(() => {
     setLogoutConfirmOpen(true)
@@ -469,11 +569,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (phase === 'app') {
-      document.title = `Veilink · ${dict.pages[page].title}`
+      document.title = `${dict.pages[page].title} · ${dict.appName}`
     } else if (phase === 'setup') {
-      document.title = `Veilink · ${dict.setup.title}`
+      document.title = `${dict.setup.title} · ${dict.appName}`
     } else {
-      document.title = `Veilink · ${dict.controlPlane}`
+      document.title = `${dict.controlPlane} · ${dict.appName}`
     }
   }, [phase, page, dict])
 
@@ -486,26 +586,26 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       setAuthError('登录会话已过期，请重新输入管理员邮箱与密码。')
     })
 
-    const onHash = () => {
-      const next = pageFromHash()
-      setPage(next)
-      pageRef.current = next
-      const stage = document.getElementById('main')
-      if (stage) stage.scrollTop = 0
-      const nowMs = Date.now()
-      if (nowMs - pageSyncAtRef.current < 1_000) return
-      if (next === 'dashboard' || next === 'proxies') {
-        if (nowMs - Math.min(lastNodesSyncAtRef.current, lastTunnelSyncAtRef.current, lastStatsSyncAtRef.current) > 3_000) {
-          pageSyncAtRef.current = nowMs
-          scheduleLive('full', 0)
-        }
-      } else if (next === 'servers' || next === 'clients') {
-        if (nowMs - lastNodesSyncAtRef.current > 3_000) {
-          pageSyncAtRef.current = nowMs
-          scheduleLive('state', 0)
-        }
+    const onPopState = () => {
+      const parsed = parseRoute(window.location.pathname, window.location.search, window.location.hash)
+      if (parsed.needsReplace) {
+        try {
+          window.history.replaceState(null, '', parsed.normalizedUrl)
+        } catch { /* ignore */ }
+      }
+      const prevPage = routeRef.current.page
+      setNotificationsOpen(false)
+      setLogoutConfirmOpen(false)
+      setRoute(parsed.state)
+      routeRef.current = parsed.state
+      pageRef.current = parsed.state.page
+      if (prevPage !== parsed.state.page) {
+        const stage = document.getElementById('main')
+        if (stage) stage.scrollTop = 0
+        syncPageData(parsed.state.page)
       }
     }
+
     let pendingState = false
     let pendingStats = false
     let coalesceTimer: ReturnType<typeof setTimeout> | undefined
@@ -547,6 +647,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
             api<Node[] | null>('/nodes').then((list) => {
               if (ticket === genRef.current && phaseRef.current === 'app' && Array.isArray(list)) {
                 lastNodesSyncAtRef.current = Date.now()
+                setLastSyncedAt(serverNowMs())
                 setNodes(list)
               }
             }),
@@ -598,8 +699,6 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         return
       }
       const dueAt = Date.now() + delay
-      // A long-armed stats timer must never hold back a fast node/tunnel state refresh:
-      // re-arm whenever the new request is due earlier than the pending one.
       if (coalesceTimer) {
         if (dueAt >= coalesceDueAt) return
         clearTimeout(coalesceTimer)
@@ -615,19 +714,17 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     let lastWakeAt = 0
     const onWake = () => {
       if (document.visibilityState !== 'visible') return
-      // focus, visibilitychange and pageshow usually fire together; sync once per wake.
       const nowMs = Date.now()
       if (nowMs - lastWakeAt < 1_000) return
       lastWakeAt = nowMs
       scheduleLive('full', 0)
     }
 
-    window.addEventListener('hashchange', onHash)
+    window.addEventListener('popstate', onPopState)
+    window.addEventListener('hashchange', onPopState)
     window.addEventListener('focus', onWake)
     window.addEventListener('pageshow', onWake)
     document.addEventListener('visibilitychange', onWake)
-    // Track `lastNodesSyncAtRef` independently of `stats` traffic events so active traffic never
-    // starves node heartbeat freshness; keep nodes synced every 18s (SSE connected) or 10s (fallback).
     const timer = window.setInterval(() => {
       const nowMs = Date.now()
       const stateIntervalMs = streamStateRef.current === 'connected' ? 18_000 : 10_000
@@ -673,7 +770,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     })()
 
     return () => {
-      window.removeEventListener('hashchange', onHash)
+      window.removeEventListener('popstate', onPopState)
+      window.removeEventListener('hashchange', onPopState)
       window.removeEventListener('focus', onWake)
       window.removeEventListener('pageshow', onWake)
       document.removeEventListener('visibilitychange', onWake)
@@ -685,12 +783,16 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       offStats()
       stream.disconnect()
     }
-  }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll])
+  }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll, syncPageData])
 
   const value: ConsoleState = {
     phase,
     page,
+    routeTab,
+    inspectId,
     navigate,
+    setRouteTab,
+    setInspectId,
     currentUser,
     secretFileHint,
     authError,
@@ -708,6 +810,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     traffic,
     trafficLoaded,
     trafficError,
+    lastSyncedAt,
     loading,
     refreshing,
     loaded,
@@ -716,6 +819,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     versionError,
     versionWarning,
     reloadVersion,
+    updateAvailable,
+    dismissUpdateAvailable,
     streamState,
     theme,
     toggleTheme,
@@ -754,7 +859,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           return true
         }}
       >
-        <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
+        <p style={{ margin: 0, fontSize: 'var(--fs-body)', color: 'var(--text-secondary)' }}>
           {currentUser?.email || ''}
         </p>
       </Modal>
