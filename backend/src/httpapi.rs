@@ -579,10 +579,17 @@ impl Api {
         if self.web_manager.serving {
             if let Some(bytes) = self.web_manager.read_file(&path) {
                 let ctype = content_type_for_path(&path);
+                let cache_control = if path == "/" || path == "/index.html" {
+                    "no-cache, no-store, must-revalidate"
+                } else if path.starts_with("/assets/") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                };
                 let mut resp = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, ctype)
-                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::CACHE_CONTROL, cache_control)
                     .body(Body::from(bytes))
                     .unwrap();
                 set_security_headers(resp.headers_mut(), false);
@@ -602,7 +609,7 @@ impl Api {
                 let mut resp = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
                     .body(Body::from(index_bytes))
                     .unwrap();
                 set_security_headers(resp.headers_mut(), false);
@@ -3491,6 +3498,105 @@ mod tests {
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"veilink")),
             "generated TLS certificate DER must not contain Veilink brand strings"
+        );
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_and_index_no_store_cache_headers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("static.db").to_string_lossy().into_owned();
+        let key = dir.path().join("static.key").to_string_lossy().into_owned();
+        let html_dir = dir.path().join("html");
+        std::fs::create_dir_all(html_dir.join("assets")).unwrap();
+        let index_html = "<!doctype html><html><body><script type=\"module\" src=\"/assets/app-abc123.js\"></script></body></html>";
+        std::fs::write(html_dir.join("index.html"), index_html).unwrap();
+        std::fs::write(html_dir.join("assets/app-abc123.js"), "console.log('ok');").unwrap();
+
+        let store = Arc::new(Store::open(&db, &key).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db,
+                html_dir: html_dir.to_string_lossy().into_owned(),
+            },
+        );
+
+        let root_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert_eq!(
+            root_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache, no-store, must-revalidate"
+        );
+
+        for spa_route in ["/about", "/servers"] {
+            let resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(spa_route)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-cache, no-store, must-revalidate"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            assert_eq!(std::str::from_utf8(&body).unwrap(), index_html);
+        }
+
+        let asset_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/assets/app-abc123.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let missing_asset = api
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/assets/missing.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+
+        let missing_api = api
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert!(
+            missing_api.status() == StatusCode::NOT_FOUND
+                || missing_api.status() == StatusCode::UNAUTHORIZED,
+            "unknown /api/v1/* must never fall back to index.html, got {}",
+            missing_api.status()
         );
     }
 }
