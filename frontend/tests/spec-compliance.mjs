@@ -524,3 +524,26 @@ test('Flattened 48px AppShell uses real <a href> nav, removes duplicate topbar v
   assert.match(setupView, /window\.innerWidth\s*>\s*768/)
   assert.doesNotMatch(setupView, /\bautoFocus\b/)
 })
+
+test('Dashboard renders 4 equal-height KPI cards without progress bars, timestamp+help, skeletons, and dual-mode linked Topology', () => {
+  const dash = read('../src/views/DashboardView.tsx')
+  const topo = read('../src/components/TopologyCanvas.tsx')
+
+  const kpiCards = dash.match(/className="kpi-card"/g) || []
+  assert.equal(kpiCards.length, 4, `DashboardView must render exactly 4 KPI cards, found ${kpiCards.length}`)
+  assert.doesNotMatch(dash, /kpi-bar/, 'DashboardView must remove decorative kpi-bar progress bars')
+  assert.match(dash, /dict\.dashboard\.updatedAt/)
+  assert.match(dash, /dict\.dashboard\.metricHelp/)
+  assert.match(dash, /<SkeletonKpiGrid/)
+  assert.match(dash, /<SkeletonTopology/)
+  assert.match(dash, /TopologySelection/)
+  assert.match(dash, /topology-filter-strip/)
+  assert.match(dash, /matchedMappings/)
+  assert.doesNotMatch(dash, /key=\{`\$\{item\.at\}-\$\{item\.action\}-\$\{idx\}`\}/, 'Recent audit keys must not rely on array index')
+
+  assert.match(topo, /export interface TopologySelection\b/)
+  assert.match(topo, /topology-mobile-list/)
+  assert.match(topo, /<InspectorDrawer\b/)
+  assert.match(topo, /max-width:\s*768px/)
+  assert.match(topo, />\s*8/, 'TopologyCanvas must collapse healthy node groups when count > 8')
+})
