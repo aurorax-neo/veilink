@@ -486,3 +486,41 @@ test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients a
   const controls = read('../src/components/ui/Controls.tsx')
   assert.doesNotMatch(controls, /className="switch-track"[\s\S]{0,120}?style=\{\{/)
 })
+
+test('Flattened 48px AppShell uses real <a href> nav, removes duplicate topbar version, adds AboutView, and polishes mobile auth', () => {
+  const appShell = read('../src/components/AppShell.tsx')
+  const aboutView = read('../src/views/AboutView.tsx')
+  const appTsx = read('../src/App.tsx')
+  const loginView = read('../src/views/LoginView.tsx')
+  const setupView = read('../src/views/SetupView.tsx')
+
+  // AppShell uses real <a href> nav links, includes 'about' in NAV_GROUPS, drops topbar version duplication, mounts release-update-bar
+  assert.match(appShell, /<a\b[^>]*className="nav-item"[^>]*href=\{buildRouteUrl\(id\)\}/)
+  assert.match(appShell, /items:\s*\['settings',\s*'about'\]/)
+  assert.doesNotMatch(appShell, /software\?\.backend_version/, 'Topbar must not duplicate version info — version lives solely on /about')
+  assert.match(appShell, /release-update-bar/)
+  assert.match(appShell, /backToDashboard/)
+  assert.match(appShell, /inspect:\s*n\.id/)
+
+  // Dedicated AboutView is the sole home of version numbers, GPL-3.0-or-later license, and keyboard shortcuts
+  assert.match(aboutView, /backend_version/)
+  assert.match(aboutView, /api_version/)
+  assert.match(aboutView, /web_version/)
+  assert.match(aboutView, /GPL-3\.0-or-later|licenseName/)
+  assert.match(aboutView, /shortcutsTitle/)
+  assert.match(appTsx, /<AboutView\s*\/>/)
+  assert.match(appTsx, /<SkeletonKpiGrid/)
+
+  // LoginView and SetupView polish mobile keyboards and avoid mobile autoFocus
+  assert.match(loginView, /enterKeyHint=/)
+  assert.match(loginView, /inputMode="email"/)
+  assert.match(loginView, /autoCapitalize="none"/)
+  assert.match(loginView, /window\.innerWidth\s*>\s*768/)
+  assert.doesNotMatch(loginView, /\bautoFocus\b/)
+
+  assert.match(setupView, /enterKeyHint=/)
+  assert.match(setupView, /inputMode="email"/)
+  assert.match(setupView, /autoCapitalize="none"/)
+  assert.match(setupView, /window\.innerWidth\s*>\s*768/)
+  assert.doesNotMatch(setupView, /\bautoFocus\b/)
+})

@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Check, Copy, Eye, EyeOff, Globe, Moon, Sun } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
 import { copyText, evaluatePasswordStrength, isImeComposingEnter, triggerHaptic, validateEmailAddress } from '../format'
@@ -7,7 +7,7 @@ import { InlineAlert } from '../components/ui/Badge'
 import { Dropdown } from '../components/ui/Controls'
 
 export function SetupView() {
-  const { authError, authBusy, secretFileHint, completeSetup, theme, toggleTheme, locale, setLocale, dict } = useConsole()
+  const { authError, authBusy, secretFileHint, completeSetup, theme, toggleTheme, setLocale, dict } = useConsole()
 
   const [installSecret, setInstallSecret] = useState('')
   const [email, setEmail] = useState('')
@@ -17,8 +17,15 @@ export function SetupView() {
   const [localError, setLocalError] = useState('')
   const [copied, setCopied] = useState(false)
 
+  const secretRef = useRef<HTMLInputElement>(null)
   const composingRef = useRef(false)
   const compEndRef = useRef(0)
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth > 768) {
+      secretRef.current?.focus()
+    }
+  }, [])
 
   const strength = evaluatePasswordStrength(password)
   const emailProblem = email ? validateEmailAddress(email) : null
@@ -96,11 +103,11 @@ export function SetupView() {
       <form className="login-card setup-card" onSubmit={handleSubmit}>
         <div className="auth-brand">
           <div className="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 32 32" width={18} height={18} fill="currentColor">
+            <svg viewBox="0 0 32 32" width={16} height={16} fill="currentColor">
               <path d="M7.5 8.5h4.4L16 20.2 20.1 8.5H24.5L17.4 24.5h-2.8L7.5 8.5z" />
             </svg>
           </div>
-          <h1 style={{ fontSize: 18, fontWeight: 'var(--fw-semibold)' }}>{dict.setup.title}</h1>
+          <h1 style={{ fontSize: 'var(--fs-title)', fontWeight: 'var(--fw-semibold)' }}>{dict.setup.title}</h1>
         </div>
 
         <div className="field">
@@ -108,16 +115,19 @@ export function SetupView() {
             {dict.setup.secretLabel}
           </label>
           <input
+            ref={secretRef}
             id="setup-secret"
             name="install_secret"
             className="mono ltr-force"
             type="text"
+            autoCapitalize="none"
+            autoCorrect="off"
+            enterKeyHint="next"
             value={installSecret}
             placeholder={dict.setup.secretPlaceholder}
             autoComplete="off"
             spellCheck={false}
             disabled={authBusy}
-            autoFocus
             onChange={(e) => {
               setInstallSecret(e.target.value)
               if (localError) setLocalError('')
@@ -130,7 +140,7 @@ export function SetupView() {
             onKeyDown={handleKeyDown}
           />
           <div className="setup-cmd-row">
-            <code className="mono ltr-force" style={{ fontSize: 11.5 }}>{catCmd}</code>
+            <code className="mono ltr-force" style={{ fontSize: 'var(--fs-caption)' }}>{catCmd}</code>
             <button
               type="button"
               className={`btn btn-sm btn-ghost ${copied ? 'copy-bounce' : ''}`}
@@ -152,6 +162,10 @@ export function SetupView() {
             name="email"
             className="ltr-force"
             type="email"
+            inputMode="email"
+            autoCapitalize="none"
+            autoCorrect="off"
+            enterKeyHint="next"
             value={email}
             placeholder="admin@example.com"
             autoComplete="username"
@@ -189,6 +203,8 @@ export function SetupView() {
             id="setup-password"
             name="password"
             type={showPassword ? 'text' : 'password'}
+            autoCapitalize="none"
+            enterKeyHint="next"
             value={password}
             placeholder="至少 8 位"
             autoComplete="new-password"
@@ -221,6 +237,8 @@ export function SetupView() {
             id="setup-confirm"
             name="confirm_password"
             type={showPassword ? 'text' : 'password'}
+            autoCapitalize="none"
+            enterKeyHint="go"
             value={confirmPassword}
             placeholder="再次输入密码"
             autoComplete="new-password"
@@ -241,7 +259,12 @@ export function SetupView() {
 
         <InlineAlert message={localError || authError} />
 
-        <button type="submit" className="btn btn-primary" disabled={authBusy} style={{ width: '100%', marginBlockStart: 2 }}>
+        <button
+          type="submit"
+          className={`btn btn-primary ${authBusy ? 'is-loading' : ''}`.trim()}
+          disabled={authBusy}
+          style={{ width: '100%', marginBlockStart: 2 }}
+        >
           <span>{authBusy ? dict.setup.submitting : dict.setup.submit}</span>
         </button>
       </form>

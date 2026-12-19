@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react'
 import {
-  Activity,
+  ArrowLeft,
   ArrowLeftRight,
   ChevronsUpDown,
   Compass,
   FileClock,
   Globe,
+  Info,
   Laptop,
   LayoutDashboard,
   LogOut,
@@ -25,9 +26,10 @@ import {
 import { useConsole } from '../context/ConsoleContext'
 import { endpoint } from '../format'
 import { LOCALES } from '../i18n'
+import { buildRouteUrl } from '../lib/router'
 import type { PageId } from '../types'
 import { NotificationCenter } from './NotificationCenter'
-import { Badge, Tooltip } from './ui/Badge'
+import { Tooltip } from './ui/Badge'
 import { CommandPalette, type CommandEntry } from './ui/CommandPalette'
 import { Dropdown } from './ui/Controls'
 import { Tour, type TourStep } from './ui/Tour'
@@ -39,14 +41,14 @@ const NAV_GROUPS: Array<{
   { key: 'overview', items: ['dashboard'] },
   { key: 'network', items: ['servers', 'clients', 'proxies'] },
   { key: 'observability', items: ['logs', 'audit'] },
-  { key: 'system', items: ['settings'] },
+  { key: 'system', items: ['settings', 'about'] },
 ]
 
 const TOUR_STEPS: TourStep[] = [
   {
     selector: '[data-tour="sidebar"]',
     title: '分层导航工作台',
-    description: '按「概览 / 网络拓扑 / 可观测性 / 系统」分区组织，并支持折叠为图标栏释放更大视野。',
+    description: '按「概览 / 网络拓扑 / 可观测性 / 系统」分区组织，支持真实链接新标签打开及侧栏折叠。',
   },
   {
     selector: '[data-tour="cmdk"]',
@@ -55,8 +57,8 @@ const TOUR_STEPS: TourStep[] = [
   },
   {
     selector: '[data-tour="sse-pill"]',
-    title: 'SSE 实时遥测连接',
-    description: '控制平面通过 Server-Sent Events 毫秒级接收节点心跳、隧道状态与实时运行日志。',
+    title: 'SSE 实时遥测状态',
+    description: '绿点代表控制平面 Server-Sent Events 通道在线，实时接收节点心跳、隧道状态与运行日志。',
   },
   {
     selector: '[data-tour="page-refresh"]',
@@ -83,7 +85,13 @@ function navIcon(id: PageId) {
       return <Settings size={17} />
     case 'account':
       return <ShieldCheck size={17} />
+    case 'about':
+      return <Info size={17} />
   }
+}
+
+function isPlainLeftClick(e: MouseEvent): boolean {
+  return !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -97,9 +105,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     loading,
     refreshing,
     triggerPageRefresh,
-    software,
-    versionError,
-    reloadVersion,
+    updateAvailable,
+    dismissUpdateAvailable,
     streamState,
     theme,
     toggleTheme,
@@ -168,10 +175,17 @@ export function AppShell({ children }: { children: ReactNode }) {
       : streamState === 'reconnecting' || streamState === 'connecting'
         ? dict.common.sseReconnecting
         : dict.common.sseDisconnected
-  const sseTone = streamState === 'connected' ? 'good' : streamState === 'reconnecting' || streamState === 'connecting' ? 'warn' : 'neutral'
+  const sseDotClass =
+    streamState === 'connected'
+      ? 'is-live'
+      : streamState === 'reconnecting' || streamState === 'connecting'
+        ? 'is-reconnecting'
+        : ''
+
+  const showBackToDashboard = page === 'settings' || page === 'account' || page === 'about'
 
   const commands = useMemo<CommandEntry[]>(() => {
-    const navCmds: CommandEntry[] = (['dashboard', 'servers', 'clients', 'proxies', 'logs', 'audit', 'settings', 'account'] as PageId[]).map(
+    const navCmds: CommandEntry[] = (['dashboard', 'servers', 'clients', 'proxies', 'logs', 'audit', 'settings', 'account', 'about'] as PageId[]).map(
       (id) => ({
         id: `nav-${id}`,
         group: '页面导航',
@@ -187,7 +201,15 @@ export function AppShell({ children }: { children: ReactNode }) {
       label: n.name,
       hint: n.address ? endpoint(n.address, n.port) : n.id.slice(0, 12),
       icon: n.role === 'server' ? <Server size={15} /> : <Laptop size={15} />,
-      onSelect: () => navigate(n.role === 'server' ? 'servers' : 'clients'),
+      onSelect: () => navigate(n.role === 'server' ? 'servers' : 'clients', { inspect: n.id }),
+    }))
+    const mappingCmds: CommandEntry[] = mappings.slice(0, 8).map((m) => ({
+      id: `mapping-${m.id}`,
+      group: dict.pages.proxies.title,
+      label: m.name,
+      hint: `${m.listen_host || '0.0.0.0'}:${m.listen_port} → ${m.target_host}:${m.target_port}`,
+      icon: <ArrowLeftRight size={15} />,
+      onSelect: () => navigate('proxies', { inspect: m.id }),
     }))
     const actionCmds: CommandEntry[] = [
       {
@@ -212,10 +234,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         onSelect: () => setTourOpen(true),
       },
     ]
-    return [...navCmds, ...nodeCmds, ...actionCmds]
-  }, [dict, navigate, nodes, setTourOpen, theme, toggleTheme, triggerPageRefresh])
+    return [...navCmds, ...nodeCmds, ...mappingCmds, ...actionCmds]
+  }, [dict, mappings, navigate, nodes, setTourOpen, theme, toggleTheme, triggerPageRefresh])
 
   const activeLocale = LOCALES.find((l) => l.code === locale)
+
+  const handleLinkNav = (id: PageId) => (e: MouseEvent<HTMLAnchorElement>) => {
+    if (!isPlainLeftClick(e)) return
+    e.preventDefault()
+    navigate(id)
+    setMobileMenuOpen(false)
+  }
 
   return (
     <>
@@ -233,15 +262,11 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div className="brand-bar">
               <a
                 className="brand-link"
-                href="#/dashboard"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigate('dashboard')
-                  setMobileMenuOpen(false)
-                }}
+                href={buildRouteUrl('dashboard')}
+                onClick={handleLinkNav('dashboard')}
               >
                 <span className="brand-logo" aria-hidden="true">
-                  <svg viewBox="0 0 32 32" width={18} height={18} fill="currentColor">
+                  <svg viewBox="0 0 32 32" width={16} height={16} fill="currentColor">
                     <path d="M7.5 8.5h4.4L16 20.2 20.1 8.5H24.5L17.4 24.5h-2.8L7.5 8.5z" />
                   </svg>
                 </span>
@@ -268,16 +293,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                   {group.items.map((id) => {
                     const meta = badgeCount(id)
                     return (
-                      <button
+                      <a
                         key={id}
-                        type="button"
                         className="nav-item"
+                        href={buildRouteUrl(id)}
                         aria-current={page === id ? 'page' : undefined}
                         title={railCollapsed ? dict.pages[id].title : undefined}
-                        onClick={() => {
-                          navigate(id)
-                          setMobileMenuOpen(false)
-                        }}
+                        onClick={handleLinkNav(id)}
                       >
                         <span className="nav-item-icon inline-icon" aria-hidden="true">
                           {navIcon(id)}
@@ -294,7 +316,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                             )}
                           </>
                         )}
-                      </button>
+                      </a>
                     )
                   })}
                 </div>
@@ -325,7 +347,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                         style={{
                           flex: 1,
                           minWidth: 0,
-                          fontSize: 12.5,
+                          fontSize: 'var(--fs-caption)',
                           color: 'var(--text-primary)',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -377,11 +399,33 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 <Menu size={18} />
               </button>
+
+              {showBackToDashboard && (
+                <a
+                  className="btn btn-sm btn-ghost topbar-desktop-only"
+                  href={buildRouteUrl('dashboard')}
+                  onClick={handleLinkNav('dashboard')}
+                >
+                  <ArrowLeft size={14} className="rtl-flip" />
+                  <span>{dict.common.backToDashboard}</span>
+                </a>
+              )}
+
               <nav className="breadcrumb" aria-label="面包屑">
-                <span>{dict.controlPlane}</span>
-                <span aria-hidden="true">/</span>
+                <span className="topbar-desktop-only">{dict.controlPlane}</span>
+                <span className="topbar-desktop-only" aria-hidden="true">/</span>
                 <strong>{dict.pages[page].title}</strong>
               </nav>
+
+              <Tooltip content={sseLabel}>
+                <span
+                  data-tour="sse-pill"
+                  className={`sse-status-dot ${sseDotClass}`.trim()}
+                  role="status"
+                  aria-label={sseLabel}
+                  tabIndex={0}
+                />
+              </Tooltip>
             </div>
 
             <div className="topbar-end">
@@ -396,50 +440,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <span className="topbar-desktop-only">{dict.common.commandPalette}</span>
                 <span className="cmdk-kbd ltr-force topbar-desktop-only">⌘K</span>
               </button>
-
-              <span data-tour="sse-pill" className="topbar-desktop-only">
-                <Tooltip content="Server-Sent Events 实时事件推送通道状态">
-                  <Badge text={sseLabel} tone={sseTone} dot pulse={streamState === 'connected'} />
-                </Tooltip>
-              </span>
-
-              <span className="topbar-desktop-only">
-                <Dropdown
-                  menuLabel="版本信息"
-                  trigger={(_open, toggle) => (
-                    <button type="button" className="btn btn-sm btn-ghost tabular" onClick={toggle}>
-                      <Activity size={14} />
-                      <span className="ltr-force">{software?.backend_version || (versionError ? '—' : '…')}</span>
-                    </button>
-                  )}
-                  items={[
-                    {
-                      id: 'ver-backend',
-                      label: `后端版本: ${software?.backend_version || '未知'}`,
-                      disabled: true,
-                      onSelect: () => {},
-                    },
-                    {
-                      id: 'ver-api',
-                      label: `API 契约: ${software?.api_version || 'v1'}`,
-                      disabled: true,
-                      onSelect: () => {},
-                    },
-                    {
-                      id: 'ver-web',
-                      label: `前端栈: React 19 (${software?.web_version && software.web_version !== 'prebundled' ? software.web_version : software?.backend_version || 'embedded'})`,
-                      disabled: true,
-                      onSelect: () => {},
-                    },
-                    {
-                      id: 'ver-retry',
-                      label: '重新获取版本',
-                      separatorBefore: true,
-                      onSelect: () => void reloadVersion(),
-                    },
-                  ]}
-                />
-              </span>
 
               <NotificationCenter />
 
@@ -456,14 +456,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                   onSelect: () => setLocale(item.code),
                 }))}
               />
-
-              <span className="topbar-desktop-only">
-                <Tooltip content={dict.common.tour}>
-                  <button type="button" className="icon-btn" aria-label={dict.common.tour} onClick={() => setTourOpen(true)}>
-                    <Compass size={16} />
-                  </button>
-                </Tooltip>
-              </span>
 
               <Tooltip content={theme === 'dark' ? dict.common.themeLight : dict.common.themeDark}>
                 <button
@@ -503,22 +495,39 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </div>
 
-      {/* Mobile Thumb-Reachable Bottom Dock (<= 640px, Spec 2.6 + safe-area) */}
+      {updateAvailable && (
+        <div className="release-update-bar" role="status" aria-live="polite">
+          <span style={{ flex: 1, minWidth: 0 }}>{dict.common.updateAvailable}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => window.location.reload()}
+          >
+            {dict.common.reloadNow}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={dismissUpdateAvailable}
+          >
+            {dict.common.later}
+          </button>
+        </div>
+      )}
+
+      {/* Mobile Thumb-Reachable Bottom Dock (<= 640px) */}
       <nav className="mobile-bottom-nav" aria-label="移动端快捷导航">
         {(['dashboard', 'servers', 'clients', 'proxies'] as PageId[]).map((id) => (
-          <button
+          <a
             key={id}
-            type="button"
             className="mobile-dock-btn"
+            href={buildRouteUrl(id)}
             aria-current={page === id ? 'page' : undefined}
-            onClick={() => {
-              navigate(id)
-              setMobileMenuOpen(false)
-            }}
+            onClick={handleLinkNav(id)}
           >
             {navIcon(id)}
             <span>{dict.pages[id].title}</span>
-          </button>
+          </a>
         ))}
         <button
           type="button"
