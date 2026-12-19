@@ -17,20 +17,23 @@ import {
   stripIpBrackets,
   triggerHaptic,
   tunnelConfigBadges,
-  tunnelConfigNet,
   tunnelConfigShortName,
   tunnelEntryEndpoints,
   tunnelEntryLabel,
   validateMapping,
   type Tone,
 } from '../format'
+import { compareNullable, cycleSort, sortRows, type SortState } from '../lib/tableSort'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
-import { Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, Modal } from '../components/ui/Overlays'
+import { Checkbox, Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
+import { ActionSheet, AlertDialog, InspectorDrawer, Modal } from '../components/ui/Overlays'
+import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
+import { SkeletonTable } from '../components/ui/Skeleton'
 
 type FilterState = 'all' | 'on' | 'off'
+type MappingSortKey = 'name' | 'status' | 'listen_port' | 'traffic'
 
 const MAPPING_DRAFT_KEY = 'veilink_react_mapping_draft_v1'
 const MAPPING_FILTER_KEY = 'veilink_proxies_filter'
@@ -92,6 +95,8 @@ export function ProxiesView() {
     upsertMapping,
     removeMappingLocal,
     refreshMappingStatuses,
+    inspectId,
+    setInspectId,
     toast,
     showSnackbar,
     dict,
@@ -104,10 +109,14 @@ export function ProxiesView() {
     } catch { /* ignore */ }
     return 'all'
   })
+  const [gatewayFilter, setGatewayFilter] = useState('')
   const [query, setQuery] = useState('')
+  const [sort, setSort] = useState<SortState<MappingSortKey>>({ key: null, dir: null })
+  const [pageIndex, setPageIndex] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [now, setNow] = useState(() => serverNowMs())
 
-  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [editorOpen, setEditorOpen] = useState(false)
   const [hasSavedDraft, setHasSavedDraft] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Mapping | null>(null)
   const [mobileSheet, setMobileSheet] = useState<Mapping | null>(null)
@@ -133,18 +142,23 @@ export function ProxiesView() {
     enabled: true,
   })
 
+  const initialDraftRef = useRef('')
   const activeRef = useRef(true)
   const mappingsRef = useRef(mappings)
   const nodesRef = useRef(nodes)
-  const drawerOpenRef = useRef(drawerOpen)
+  const editorOpenRef = useRef(editorOpen)
   mappingsRef.current = mappings
   nodesRef.current = nodes
-  drawerOpenRef.current = drawerOpen
+  editorOpenRef.current = editorOpen
+
+  useEffect(() => {
+    setPageIndex(1)
+  }, [filter, gatewayFilter, query, sort.key, sort.dir, pageSize])
 
   useEffect(() => {
     activeRef.current = true
     const clock = window.setInterval(() => {
-      if (!drawerOpenRef.current) setNow(serverNowMs())
+      if (!editorOpenRef.current) setNow(serverNowMs())
     }, 2000)
     const unregister = registerPageRefresh(async () => {
       const ids = [...new Set(mappingsRef.current.flatMap((m) => [m.server_id, m.client_id]))].filter((id) => {
@@ -177,14 +191,13 @@ export function ProxiesView() {
     } catch { /* ignore */ }
   }
 
-  // Spec 2.5: Auto-save unsaved mapping draft
   useEffect(() => {
-    if (!drawerOpen || draft.id) return
+    if (!editorOpen || draft.id) return
     if (!draft.name && !draft.listenPort && !draft.targetPort) return
     try {
       globalThis.sessionStorage?.setItem(MAPPING_DRAFT_KEY, JSON.stringify(draft))
     } catch { /* ignore */ }
-  }, [drawerOpen, draft])
+  }, [editorOpen, draft])
 
   const tunnelOptions = useCallback(
     (serverId: string) => {
@@ -228,6 +241,7 @@ export function ProxiesView() {
           next.tunnelId = tunnelOptions(next.serverId)[0]?.id || ''
         }
       }
+      initialDraftRef.current = JSON.stringify(next)
       setDraft(next)
       setHasSavedDraft(false)
     } else {
@@ -235,7 +249,7 @@ export function ProxiesView() {
       const firstServer = firstServerObj?.id || ''
       const firstTunnel = firstServerObj?.tunnels?.length ? tunnelOptions(firstServer)[0]?.id || '' : ''
       const firstConn = connectionOptions(firstServer, firstTunnel)[0]?.id || ''
-      setDraft({
+      const fresh: MappingDraft = {
         id: '',
         name: '',
         serverId: firstServer,
@@ -251,15 +265,22 @@ export function ProxiesView() {
         targetPort: '',
         network: 'tcp',
         enabled: true,
-      })
+      }
+      initialDraftRef.current = JSON.stringify(fresh)
+      setDraft(fresh)
       try {
         setHasSavedDraft(!!globalThis.sessionStorage?.getItem(MAPPING_DRAFT_KEY))
       } catch {
         setHasSavedDraft(false)
       }
     }
-    setDrawerOpen(true)
+    setEditorOpen(true)
   }
+
+  const isDirty = useMemo(() => {
+    if (!editorOpen || !initialDraftRef.current) return false
+    return JSON.stringify(draft) !== initialDraftRef.current
+  }, [editorOpen, draft])
 
   const restoreDraft = () => {
     try {
@@ -312,7 +333,6 @@ export function ProxiesView() {
     return true
   }
 
-  // Spec 2.4: Reversible toggle executes directly + shows bottom Undo Snackbar!
   const toggleMapping = async (mapping: Mapping) => {
     const wasEnabled = mapping.enabled
     if (!wasEnabled) {
@@ -346,59 +366,63 @@ export function ProxiesView() {
     if (!deleteTarget) return
     await api(`/mappings/${encodeURIComponent(deleteTarget.id)}`, 'DELETE')
     removeMappingLocal(deleteTarget.id)
+    if (inspectId === deleteTarget.id) setInspectId('')
     void reload({ silent: true }).catch(() => {})
     toast(`已永久删除映射「${deleteTarget.name}」。`)
   }
 
-  const tunnelState = (mapping: Mapping): { text: string; tone: Tone } => {
-    if (!mapping.enabled) return { text: '已停用', tone: 'neutral' }
-    const srv = nodes.find((n) => n.id === mapping.server_id)
-    const cli = nodes.find((n) => n.id === mapping.client_id)
-    if (!srv || !cli || srv.revoked || cli.revoked) return { text: '节点不可用', tone: 'warn' }
-    if (srv.disabled || cli.disabled) {
-      return { text: srv.disabled && cli.disabled ? '两端已停用' : srv.disabled ? '服务端已停用' : '客户端已停用', tone: 'neutral' }
-    }
-    const currentNow = Math.max(now, serverNowMs())
-    const srvOffline = isOfflineNode(srv)
-    const cliOffline = isOfflineNode(cli)
-    const st = mappingStatuses[mapping.id]
-
-    if (srvOffline && cliOffline) {
-      const srvExported = srv.desired_revision > 0 && (srv.exported_revision || 0) >= srv.desired_revision
-      const cliExported = cli.desired_revision > 0 && (cli.exported_revision || 0) >= cli.desired_revision
-      return srvExported && cliExported
-        ? { text: '脱机就绪', tone: 'info' }
-        : { text: '待导出配置', tone: 'warn' }
-    }
-
-    if (srvOffline || cliOffline) {
-      const onlinePeer = srvOffline ? cli : srv
-      const offlinePeer = srvOffline ? srv : cli
-      if (!heartbeatOnline(onlinePeer, currentNow)) {
-        return { text: srvOffline ? '客户端离线' : '服务端离线', tone: 'warn' }
+  const tunnelState = useCallback(
+    (mapping: Mapping): { text: string; tone: Tone; rank: number } => {
+      if (!mapping.enabled) return { text: '已停用', tone: 'neutral', rank: 0 }
+      const srv = nodes.find((n) => n.id === mapping.server_id)
+      const cli = nodes.find((n) => n.id === mapping.client_id)
+      if (!srv || !cli || srv.revoked || cli.revoked) return { text: '节点不可用', tone: 'warn', rank: 2 }
+      if (srv.disabled || cli.disabled) {
+        return { text: srv.disabled && cli.disabled ? '两端已停用' : srv.disabled ? '服务端已停用' : '客户端已停用', tone: 'neutral', rank: 1 }
       }
-      if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad' }
+      const currentNow = Math.max(now, serverNowMs())
+      const srvOffline = isOfflineNode(srv)
+      const cliOffline = isOfflineNode(cli)
+      const st = mappingStatuses[mapping.id]
+
+      if (srvOffline && cliOffline) {
+        const srvExported = srv.desired_revision > 0 && (srv.exported_revision || 0) >= srv.desired_revision
+        const cliExported = cli.desired_revision > 0 && (cli.exported_revision || 0) >= cli.desired_revision
+        return srvExported && cliExported
+          ? { text: '脱机就绪', tone: 'info', rank: 4 }
+          : { text: '待导出配置', tone: 'warn', rank: 3 }
+      }
+
+      if (srvOffline || cliOffline) {
+        const onlinePeer = srvOffline ? cli : srv
+        const offlinePeer = srvOffline ? srv : cli
+        if (!heartbeatOnline(onlinePeer, currentNow)) {
+          return { text: srvOffline ? '客户端离线' : '服务端离线', tone: 'warn', rank: 2 }
+        }
+        if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad', rank: 1 }
+        if (mappingLinked(st)) {
+          return { text: '隧道已连通', tone: 'good', rank: 5 }
+        }
+        if ((offlinePeer.exported_revision || 0) === 0) {
+          return { text: '待导出配置', tone: 'warn', rank: 3 }
+        }
+        return { text: '待建连', tone: 'warn', rank: 3 }
+      }
+
+      if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad', rank: 1 }
       if (mappingLinked(st)) {
-        return { text: '隧道已连通', tone: 'good' }
+        return { text: '隧道已连通', tone: 'good', rank: 5 }
       }
-      if ((offlinePeer.exported_revision || 0) === 0) {
-        return { text: '待导出配置', tone: 'warn' }
-      }
-      return { text: '待建连', tone: 'warn' }
-    }
-
-    if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad' }
-    if (mappingLinked(st)) {
-      return { text: '隧道已连通', tone: 'good' }
-    }
-    const sOn = heartbeatOnline(srv, currentNow)
-    const cOn = heartbeatOnline(cli, currentNow)
-    if (!sOn || !cOn) return { text: !sOn && !cOn ? '两端离线' : !sOn ? '服务端离线' : '客户端离线', tone: 'warn' }
-    const sDown = st?.server?.linked !== true
-    const cDown = st?.client?.linked !== true
-    if (sDown && cDown) return { text: '待建连', tone: 'warn' }
-    return { text: sDown ? '服务端未连通' : '客户端未连通', tone: 'warn' }
-  }
+      const sOn = heartbeatOnline(srv, currentNow)
+      const cOn = heartbeatOnline(cli, currentNow)
+      if (!sOn || !cOn) return { text: !sOn && !cOn ? '两端离线' : !sOn ? '服务端离线' : '客户端离线', tone: 'warn', rank: 2 }
+      const sDown = st?.server?.linked !== true
+      const cDown = st?.client?.linked !== true
+      if (sDown && cDown) return { text: '待建连', tone: 'warn', rank: 3 }
+      return { text: sDown ? '服务端未连通' : '客户端未连通', tone: 'warn', rank: 3 }
+    },
+    [nodes, mappingStatuses, now],
+  )
 
   const trafficMap = useMemo(() => new Map<string, TrafficRow>(traffic.map((r) => [r.mapping_id, r])), [traffic])
 
@@ -413,28 +437,72 @@ export function ProxiesView() {
     [nodes],
   )
 
-  const rows = useMemo(() => {
+  const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return mappings
-      .filter((m) => {
-        if (filter === 'on' && !m.enabled) return false
-        if (filter === 'off' && m.enabled) return false
-        if (!q) return true
-        const { entry } = resolveMappingTunnel(m)
-        return [
-          m.name,
-          m.listen_host,
-          m.target_host,
-          nodeName(nodes, m.server_id),
-          nodeName(nodes, m.client_id),
-          entry ? `${entry.name || ''} ${tunnelConfigShortName(entry.tunnel)}` : '',
-        ]
-          .join(' ')
-          .toLowerCase()
-          .includes(q)
-      })
-      .sort(byNameAndId)
-  }, [mappings, filter, query, nodes, resolveMappingTunnel])
+    const base = mappings.filter((m) => {
+      if (filter === 'on' && !m.enabled) return false
+      if (filter === 'off' && m.enabled) return false
+      if (gatewayFilter && m.server_id !== gatewayFilter) return false
+      if (!q) return true
+      const { entry } = resolveMappingTunnel(m)
+      return [
+        m.name,
+        m.listen_host,
+        m.target_host,
+        String(m.listen_port),
+        String(m.target_port),
+        nodeName(nodes, m.server_id),
+        nodeName(nodes, m.client_id),
+        entry ? `${entry.name || ''} ${tunnelConfigShortName(entry.tunnel)}` : '',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    })
+
+    return sortRows(
+      base,
+      sort,
+      {
+        name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+        status: (a, b) => tunnelState(a).rank - tunnelState(b).rank,
+        listen_port: (a, b) => a.listen_port - b.listen_port,
+        traffic: (a, b) => {
+          const ta = trafficMap.get(a.id)
+          const tb = trafficMap.get(b.id)
+          const av = ta?.reported_at ? (ta.up_bytes || 0) + (ta.down_bytes || 0) : null
+          const bv = tb?.reported_at ? (tb.up_bytes || 0) + (tb.down_bytes || 0) : null
+          return compareNullable(av, bv, (x, y) => x - y)
+        },
+      },
+      byNameAndId,
+    )
+  }, [mappings, filter, gatewayFilter, query, nodes, resolveMappingTunnel, sort, tunnelState, trafficMap])
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize))
+  const safePage = Math.min(pageIndex, totalPages)
+  const pageRows = useMemo(
+    () => filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredRows, safePage, pageSize],
+  )
+
+  const inspectedMapping = useMemo(
+    () => (inspectId ? mappings.find((m) => m.id === inspectId) || null : null),
+    [mappings, inspectId],
+  )
+  const inspectedIndex = useMemo(
+    () => (inspectedMapping ? pageRows.findIndex((m) => m.id === inspectedMapping.id) : -1),
+    [pageRows, inspectedMapping],
+  )
+
+  const stepInspect = useCallback(
+    (delta: -1 | 1) => {
+      if (inspectedIndex < 0) return
+      const next = pageRows[inspectedIndex + delta]
+      if (next) setInspectId(next.id)
+    },
+    [pageRows, inspectedIndex, setInspectId],
+  )
 
   const poolOptions = useMemo(
     () => Array.from({ length: 32 }, (_, i) => ({ value: String(i + 1), label: `Pool ${i + 1} 条并发隧道` })),
@@ -442,7 +510,11 @@ export function ProxiesView() {
   )
 
   if (!loaded && loading) {
-    return <div className="panel"><EmptyState title="正在加载端口映射…" /></div>
+    return (
+      <div className="panel">
+        <SkeletonTable rows={6} cols={7} />
+      </div>
+    )
   }
   if (!loaded) {
     return <div className="panel"><EmptyState title="加载失败" description={error} /></div>
@@ -468,6 +540,18 @@ export function ProxiesView() {
             { value: 'off', label: dict.proxies.disabledOnly },
           ]}
         />
+
+        {servers.length > 0 && (
+          <div style={{ minWidth: 180, flex: '0 1 220px' }}>
+            <Select
+              ariaLabel="按网关筛选"
+              value={gatewayFilter}
+              onChange={setGatewayFilter}
+              options={[{ value: '', label: '全部公网网关' }, ...servers.map((s) => ({ value: s.id, label: s.name }))]}
+            />
+          </div>
+        )}
+
         <div className="toolbar-search">
           <Search size={15} className="toolbar-search-icon" />
           <input
@@ -481,7 +565,7 @@ export function ProxiesView() {
       </div>
 
       <div className="panel">
-        {rows.length === 0 ? (
+        {filteredRows.length === 0 ? (
           <EmptyState
             icon={<ArrowLeftRight size={20} />}
             title={dict.proxies.noMappings}
@@ -498,22 +582,51 @@ export function ProxiesView() {
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>路由名称</th>
+                    <th>
+                      <SortHeaderButton
+                        label="路由名称"
+                        activeDir={sort.key === 'name' ? sort.dir : null}
+                        onClick={() => setSort((s) => cycleSort(s, 'name'))}
+                      />
+                    </th>
                     <th>网关 → 客户端</th>
-                    <th>转发路径</th>
+                    <th>
+                      <SortHeaderButton
+                        label="转发路径"
+                        activeDir={sort.key === 'listen_port' ? sort.dir : null}
+                        onClick={() => setSort((s) => cycleSort(s, 'listen_port'))}
+                      />
+                    </th>
                     <th>并发 / 复用</th>
-                    <th>隧道状态</th>
-                    <th>累计流量（上行 / 下行）</th>
-                    <th style={{ textAlign: 'end' }}>操作</th>
+                    <th>
+                      <SortHeaderButton
+                        label="隧道状态"
+                        activeDir={sort.key === 'status' ? sort.dir : null}
+                        onClick={() => setSort((s) => cycleSort(s, 'status'))}
+                      />
+                    </th>
+                    <th>
+                      <SortHeaderButton
+                        label="累计流量（上行 / 下行）"
+                        activeDir={sort.key === 'traffic' ? sort.dir : null}
+                        onClick={() => setSort((s) => cycleSort(s, 'traffic'))}
+                      />
+                    </th>
+                    <th className="sticky-col-end" style={{ textAlign: 'end' }}>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((m) => {
+                  {pageRows.map((m) => {
                     const st = tunnelState(m)
                     const tRow = trafficMap.get(m.id)
                     const net = (m.network || 'tcp').toUpperCase()
+                    const isSelected = inspectedMapping?.id === m.id
                     return (
-                      <tr key={m.id}>
+                      <tr
+                        key={m.id}
+                        className={`is-clickable ${isSelected ? 'is-selected' : ''}`.trim()}
+                        onClick={() => setInspectId(isSelected ? '' : m.id)}
+                      >
                         <td className="cell-nowrap">
                           <div className="cell-inline-nowrap">
                             <strong className="cell-primary-truncate" title={m.name}>{m.name}</strong>
@@ -537,7 +650,7 @@ export function ProxiesView() {
                                 : '默认入口'
                             return (
                               <div className="route-pair-cell">
-                                <div className="cell-inline-nowrap" style={{ fontSize: 13 }}>
+                                <div className="cell-inline-nowrap">
                                   <span className="cell-primary-truncate" title={nodeName(nodes, m.server_id)}>
                                     {nodeName(nodes, m.server_id)}
                                   </span>
@@ -562,7 +675,7 @@ export function ProxiesView() {
                         </td>
 
                         <td className="cell-nowrap">
-                          <div className="mono tabular ltr-force cell-nowrap" style={{ fontSize: 12.5 }}>
+                          <div className="mono tabular ltr-force cell-nowrap" style={{ fontSize: 'var(--fs-caption)' }}>
                             {endpoint(m.listen_host, m.listen_port)}
                           </div>
                           <div className="cell-sub mono tabular ltr-force cell-nowrap">
@@ -571,7 +684,7 @@ export function ProxiesView() {
                         </td>
 
                         <td className="cell-nowrap">
-                          <div className="tabular" style={{ fontSize: 13 }}>Pool {m.pool || 1}</div>
+                          <div className="tabular">Pool {m.pool || 1}</div>
                           <div className="cell-sub cell-nowrap">
                             {m.network === 'udp' ? 'XUDP' : m.mux ? m.mux_type || 'smux' : '直通'}
                           </div>
@@ -588,7 +701,7 @@ export function ProxiesView() {
                             <span className="cell-sub">读取中…</span>
                           ) : tRow?.reported_at ? (
                             <div style={{ display: 'grid', gap: 2 }}>
-                              <div className="tabular ltr-force cell-nowrap" style={{ fontSize: 12.5 }}>
+                              <div className="tabular ltr-force cell-nowrap" style={{ fontSize: 'var(--fs-caption)' }}>
                                 ↑ {formatBytes(tRow.up_bytes)} / ↓ {formatBytes(tRow.down_bytes)}
                               </div>
                               <div className="cell-sub tabular cell-nowrap">{formatTime(tRow.reported_at)}</div>
@@ -598,12 +711,13 @@ export function ProxiesView() {
                           )}
                         </td>
 
-                        <td>
+                        <td className="sticky-col-end" onClick={(e) => e.stopPropagation()}>
                           <div className="row-actions">
-                            <button type="button" className="btn btn-sm btn-ghost" onClick={() => void toggleMapping(m)}>
-                              <Power size={13} style={{ color: m.enabled ? 'var(--good)' : 'var(--text-muted)' }} />
-                              <span>{m.enabled ? dict.common.disable : dict.common.enable}</span>
-                            </button>
+                            <Switch
+                              checked={m.enabled}
+                              label=""
+                              onChange={() => void toggleMapping(m)}
+                            />
                             <button type="button" className="btn btn-sm btn-ghost" onClick={() => openEditor(m)}>
                               <Edit3 size={13} />
                               <span>{dict.common.edit}</span>
@@ -624,6 +738,12 @@ export function ProxiesView() {
                                 </button>
                               )}
                               items={[
+                                {
+                                  id: 'inspect',
+                                  label: '查看映射详情',
+                                  icon: <ArrowLeftRight size={14} />,
+                                  onSelect: () => setInspectId(m.id),
+                                },
                                 {
                                   id: 'edit',
                                   label: '编辑映射规则',
@@ -657,23 +777,30 @@ export function ProxiesView() {
 
             {/* Mobile Touch Cards (<= 640px) */}
             <div className="mobile-cards" role="list" aria-label="端口映射卡片列表">
-              {rows.map((m) => {
+              {pageRows.map((m) => {
                 const st = tunnelState(m)
                 const tRow = trafficMap.get(m.id)
                 const net = (m.network || 'tcp').toUpperCase()
+                const isSelected = inspectedMapping?.id === m.id
                 return (
-                  <article key={m.id} className="mobile-card" role="listitem">
+                  <article key={m.id} className={`mobile-card ${isSelected ? 'is-selected' : ''}`} role="listitem">
                     <div className="mobile-card-head">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 15, fontWeight: 'var(--fw-medium)' }}>{m.name}</strong>
-                        <Badge text={net} tone="neutral" />
-                        <Badge text={`Pool ${m.pool || 1}`} />
-                      </div>
+                      <button
+                        type="button"
+                        className="node-cell-trigger"
+                        onClick={() => setInspectId(isSelected ? '' : m.id)}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong className="node-name">{m.name}</strong>
+                          <Badge text={net} tone="neutral" />
+                          <Badge text={`Pool ${m.pool || 1}`} />
+                        </div>
+                      </button>
                       <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
                     </div>
 
                     <div className="mobile-card-meta">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                         <span>{nodeName(nodes, m.server_id)}</span>
                         {(() => {
                           const { multi, entry } = resolveMappingTunnel(m)
@@ -687,7 +814,7 @@ export function ProxiesView() {
                         <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
                         <span>{nodeName(nodes, m.client_id)}</span>
                       </div>
-                      <div className="mono tabular ltr-force" style={{ fontSize: 12.5 }}>
+                      <div className="mono tabular ltr-force" style={{ fontSize: 'var(--fs-caption)' }}>
                         {endpoint(m.listen_host, m.listen_port)} → {endpoint(m.target_host, m.target_port)}
                       </div>
                       {m.enabled && trafficLoaded && tRow?.reported_at && (
@@ -719,16 +846,165 @@ export function ProxiesView() {
                 )
               })}
             </div>
+
+            <Pagination
+              total={filteredRows.length}
+              page={safePage}
+              pageSize={pageSize}
+              onPageChange={setPageIndex}
+              onPageSizeChange={setPageSize}
+            />
           </>
         )}
       </div>
 
-      {/* Mapping Editor Centered Modal */}
+      {/* Symmetric Read-Only Mapping InspectorDrawer / Mobile BottomSheet (?inspect=<id>) */}
+      <InspectorDrawer
+        open={!!inspectedMapping}
+        onClose={() => setInspectId('')}
+        kicker="端口映射"
+        title={inspectedMapping?.name || ''}
+        resetScrollKey={inspectedMapping?.id}
+        onStep={inspectedIndex >= 0 ? stepInspect : undefined}
+        canStepPrev={inspectedIndex > 0}
+        canStepNext={inspectedIndex >= 0 && inspectedIndex < pageRows.length - 1}
+        footer={
+          inspectedMapping ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  const target = inspectedMapping
+                  setInspectId('')
+                  openEditor(target)
+                }}
+              >
+                <Edit3 size={14} />
+                <span>编辑映射</span>
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => void toggleMapping(inspectedMapping)}>
+                <Power size={14} />
+                <span>{inspectedMapping.enabled ? '停用' : '启用'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger-ghost"
+                onClick={() => {
+                  const target = inspectedMapping
+                  setInspectId('')
+                  setDeleteTarget(target)
+                }}
+              >
+                <Trash2 size={14} />
+                <span>删除</span>
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {inspectedMapping && (() => {
+          const st = tunnelState(inspectedMapping)
+          const rawSt = mappingStatuses[inspectedMapping.id]
+          const tRow = trafficMap.get(inspectedMapping.id)
+          const { entry } = resolveMappingTunnel(inspectedMapping)
+          const conns = connectionOptions(inspectedMapping.server_id, inspectedMapping.tunnel_id)
+          const pinned = inspectedMapping.connect_endpoint_id
+            ? conns.find((c) => c.id === inspectedMapping.connect_endpoint_id)
+            : conns[0] || null
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
+                  <Badge text={(inspectedMapping.network || 'tcp').toUpperCase()} tone="neutral" />
+                  <Badge text={`Pool ${inspectedMapping.pool || 1}`} tone="neutral" />
+                </div>
+                <code className="cell-sub ltr-force">{inspectedMapping.id}</code>
+              </div>
+
+              <div className="inspector-card" style={{ padding: 14 }}>
+                <div className="kv-list">
+                  <div className="kv-row">
+                    <span className="cell-sub">公网网关</span>
+                    <span>{nodeName(nodes, inspectedMapping.server_id)}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">内网节点</span>
+                    <span>{nodeName(nodes, inspectedMapping.client_id)}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">公网监听入口</span>
+                    <code className="ltr-force tabular">{endpoint(inspectedMapping.listen_host, inspectedMapping.listen_port)}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">内网转发目标</span>
+                    <code className="ltr-force tabular">{endpoint(inspectedMapping.target_host, inspectedMapping.target_port)}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">连接入口</span>
+                    <code className="ltr-force tabular">{pinned ? `${pinned.name} · ${endpoint(pinned.host, pinned.port)}` : '默认入口'}</code>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">并发 / 多路复用</span>
+                    <span className="tabular">
+                      Pool {inspectedMapping.pool || 1} · {inspectedMapping.network === 'udp' ? 'XUDP' : inspectedMapping.mux ? inspectedMapping.mux_type || 'smux' : '直通'}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">带宽上限</span>
+                    <span className="tabular ltr-force">{inspectedMapping.bandwidth_limit || '不限速'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {entry && (
+                <div className="inspector-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <span className="form-section-title">隧道协议栈</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {tunnelConfigBadges(entry.tunnel).map((b) => (
+                      <Badge key={b.text} text={b.text} tone={b.tone} />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="inspector-card" style={{ padding: 14 }}>
+                <div className="kv-list">
+                  <div className="kv-row">
+                    <span className="cell-sub">服务端确认状态</span>
+                    <span className="cell-sub mono ltr-force">{rawSt?.server?.reason || '—'}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">客户端确认状态</span>
+                    <span className="cell-sub mono ltr-force">{rawSt?.client?.reason || '—'}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">累计吞吐</span>
+                    <span className="tabular ltr-force">
+                      {tRow?.reported_at ? `↑ ${formatBytes(tRow.up_bytes)} / ↓ ${formatBytes(tRow.down_bytes)}` : '尚无上报'}
+                    </span>
+                  </div>
+                  {tRow?.reported_at && (
+                    <div className="kv-row">
+                      <span className="cell-sub">最近上报</span>
+                      <span className="cell-sub tabular ltr-force">{formatTime(tRow.reported_at)}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        })()}
+      </InspectorDrawer>
+
+      {/* Mapping Editor Centered Modal (md: 680px, Checkbox instead of Switch, numeric/decimal inputMode) */}
       <Modal
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
         isForm
-        size="lg"
+        dirty={isDirty}
+        size="md"
         title={draft.id ? `编辑映射 · ${draft.name}` : '新建端口映射'}
         saveLabel={draft.id ? '保存' : '创建'}
         disabled={!servers.length || !clients.length}
@@ -850,7 +1126,6 @@ export function ProxiesView() {
             />
           </div>
 
-          {/* Spec 3.2: >10 options (1-32) uses searchable Select with max-height 264px */}
           <div className="field">
             <span className="field-label">隧道连接池（Pool 1–32）</span>
             <Select
@@ -885,13 +1160,11 @@ export function ProxiesView() {
           <input
             id="map-bw"
             className="tabular ltr-force"
-            type="number"
-            min={0}
-            max={100000}
-            step="0.000001"
+            type="text"
+            inputMode="decimal"
             placeholder="0 不限速"
             value={draft.bandwidthLimit}
-            onChange={(e) => setDraft((p) => ({ ...p, bandwidthLimit: e.target.value }))}
+            onChange={(e) => setDraft((p) => ({ ...p, bandwidthLimit: e.target.value.replace(/[^0-9.]/g, '') }))}
           />
         </div>
 
@@ -902,7 +1175,16 @@ export function ProxiesView() {
           </div>
           <div className="field">
             <label className="field-label" htmlFor="map-lport">公网监听端口</label>
-            <input id="map-lport" className="mono tabular ltr-force" type="number" min={1} max={65535} required value={draft.listenPort} onChange={(e) => setDraft((p) => ({ ...p, listenPort: e.target.value }))} />
+            <input
+              id="map-lport"
+              className="mono tabular ltr-force"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              required
+              value={draft.listenPort}
+              onChange={(e) => setDraft((p) => ({ ...p, listenPort: e.target.value.replace(/[^\d]/g, '') }))}
+            />
           </div>
           <div className="field">
             <label className="field-label" htmlFor="map-thost">内网目标地址</label>
@@ -910,11 +1192,20 @@ export function ProxiesView() {
           </div>
           <div className="field">
             <label className="field-label" htmlFor="map-tport">内网目标端口</label>
-            <input id="map-tport" className="mono tabular ltr-force" type="number" min={1} max={65535} required value={draft.targetPort} onChange={(e) => setDraft((p) => ({ ...p, targetPort: e.target.value }))} />
+            <input
+              id="map-tport"
+              className="mono tabular ltr-force"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              required
+              value={draft.targetPort}
+              onChange={(e) => setDraft((p) => ({ ...p, targetPort: e.target.value.replace(/[^\d]/g, '') }))}
+            />
           </div>
         </div>
 
-        <Switch checked={draft.enabled} label="保存后立即启用此映射" onChange={(enabled) => setDraft((p) => ({ ...p, enabled }))} />
+        <Checkbox checked={draft.enabled} label="保存后立即启用此映射" onChange={(enabled) => setDraft((p) => ({ ...p, enabled }))} />
       </Modal>
 
       <ActionSheet
@@ -924,6 +1215,7 @@ export function ProxiesView() {
         options={
           mobileSheet
             ? [
+                { label: '查看映射详情', icon: <ArrowLeftRight size={16} />, onSelect: () => setInspectId(mobileSheet.id) },
                 { label: '编辑映射规则', icon: <Edit3 size={16} />, onSelect: () => openEditor(mobileSheet) },
                 { label: mobileSheet.enabled ? '停用映射（可撤销）' : '启用映射', icon: <Power size={16} />, onSelect: () => void toggleMapping(mobileSheet) },
                 { label: '永久删除映射', icon: <Trash2 size={16} />, danger: true, onSelect: () => setDeleteTarget(mobileSheet) },

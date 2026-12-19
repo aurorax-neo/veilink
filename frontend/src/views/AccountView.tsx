@@ -5,25 +5,24 @@ import { useConsole } from '../context/ConsoleContext'
 import { evaluatePasswordStrength, formatTime, validateEmailAddress } from '../format'
 import { registerPageRefresh } from '../pageRefresh'
 import { Badge, InlineAlert } from '../components/ui/Badge'
-import { Switch } from '../components/ui/Controls'
-import { Popconfirm } from '../components/ui/Overlays'
+import { Checkbox } from '../components/ui/Controls'
+import { Modal } from '../components/ui/Overlays'
 
 export function AccountView() {
   const { currentUser, refreshAccount, requestLogout, toast, dict } = useConsole()
 
-  // Email change state
   const [emailCurrentPw, setEmailCurrentPw] = useState('')
   const [newEmail, setNewEmail] = useState('')
   const [savingEmail, setSavingEmail] = useState(false)
   const [emailErr, setEmailErr] = useState('')
 
-  // Password change state
   const [pwCurrent, setPwCurrent] = useState('')
   const [pwNext, setPwNext] = useState('')
   const [pwConfirm, setPwConfirm] = useState('')
   const [revokeOthersOnPw, setRevokeOthersOnPw] = useState(true)
   const [savingPw, setSavingPw] = useState(false)
   const [pwErr, setPwErr] = useState('')
+  const [revokeConfirmOpen, setRevokeConfirmOpen] = useState(false)
 
   useEffect(() => {
     void refreshAccount()
@@ -96,14 +95,11 @@ export function AccountView() {
     }
   }
 
-  const handleRevokeOthers = async () => {
-    try {
-      const res = await api<{ ok: boolean; revoked_sessions: number }>('/auth/sessions/revoke-others', 'POST', {})
-      await refreshAccount()
-      toast(`已注销 ${res.revoked_sessions || 0} 个其它设备的会话。`)
-    } catch (err) {
-      toast(err instanceof Error ? err.message : '操作失败', true)
-    }
+  const handleRevokeOthers = async (): Promise<boolean> => {
+    const res = await api<{ ok: boolean; revoked_sessions: number }>('/auth/sessions/revoke-others', 'POST', {})
+    await refreshAccount()
+    toast(`已注销 ${res.revoked_sessions || 0} 个其它设备的会话。`)
+    return true
   }
 
   return (
@@ -115,17 +111,9 @@ export function AccountView() {
             <h2>{dict.settings.accountTitle}</h2>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <Popconfirm
-              title="注销除当前设备外的所有已登录会话？"
-              confirmLabel="确认注销其它会话"
-              onConfirm={handleRevokeOthers}
-            >
-              {(toggle) => (
-                <button type="button" className="btn btn-sm" onClick={toggle}>
-                  注销其它会话
-                </button>
-              )}
-            </Popconfirm>
+            <button type="button" className="btn btn-sm" onClick={() => setRevokeConfirmOpen(true)}>
+              注销其它会话
+            </button>
             <button type="button" className="btn btn-sm btn-danger-ghost" onClick={requestLogout}>
               <LogOut size={14} />
               <span>{dict.common.signOut}</span>
@@ -138,19 +126,19 @@ export function AccountView() {
             <div style={{ padding: 12, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)' }}>
               <div className="cell-sub">管理员邮箱</div>
               <div style={{ marginBlockStart: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <strong className="ltr-force" style={{ fontSize: 14 }}>{currentUser?.email || '—'}</strong>
+                <strong className="ltr-force">{currentUser?.email || '—'}</strong>
                 <Badge text="唯一管理员" tone="accent" />
               </div>
             </div>
             <div style={{ padding: 12, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)' }}>
               <div className="cell-sub">活跃会话</div>
-              <div className="tabular" style={{ marginBlockStart: 6, fontWeight: 'var(--fw-semibold)', fontSize: 15 }}>
+              <div className="tabular" style={{ marginBlockStart: 6, fontWeight: 'var(--fw-semibold)' }}>
                 {currentUser?.active_sessions ?? 1}
               </div>
             </div>
             <div style={{ padding: 12, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)' }}>
               <div className="cell-sub">最近登录</div>
-              <div className="tabular" style={{ marginBlockStart: 6, fontWeight: 'var(--fw-medium)', fontSize: 13.5 }}>
+              <div className="tabular ltr-force" style={{ marginBlockStart: 6, fontWeight: 'var(--fw-medium)' }}>
                 {currentUser?.last_login ? formatTime(currentUser.last_login) : '—'}
               </div>
             </div>
@@ -162,7 +150,7 @@ export function AccountView() {
               onSubmit={handleChangeEmail}
               style={{ padding: 16, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)', display: 'flex', flexDirection: 'column', gap: 12 }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 'var(--fw-semibold)', fontSize: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 'var(--fw-semibold)' }}>
                 <Mail size={15} style={{ color: 'var(--accent-strong)' }} />
                 <span>修改管理员邮箱</span>
               </div>
@@ -172,6 +160,10 @@ export function AccountView() {
                   id="chg-email-new"
                   className="ltr-force"
                   type="email"
+                  inputMode="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="next"
                   placeholder="new-admin@example.com"
                   value={newEmail}
                   onChange={(e) => {
@@ -185,6 +177,8 @@ export function AccountView() {
                 <input
                   id="chg-email-pw"
                   type="password"
+                  autoCapitalize="none"
+                  enterKeyHint="done"
                   autoComplete="current-password"
                   value={emailCurrentPw}
                   onChange={(e) => {
@@ -195,7 +189,7 @@ export function AccountView() {
               </div>
               <InlineAlert message={emailErr} />
               <div style={{ marginBlockStart: 'auto', paddingBlockStart: 4 }}>
-                <button type="submit" className="btn btn-sm btn-primary" disabled={savingEmail}>
+                <button type="submit" className={`btn btn-sm btn-primary ${savingEmail ? 'is-loading' : ''}`.trim()} disabled={savingEmail}>
                   <Save size={14} />
                   <span>{savingEmail ? '正在更新…' : '保存新邮箱'}</span>
                 </button>
@@ -207,7 +201,7 @@ export function AccountView() {
               onSubmit={handleChangePassword}
               style={{ padding: 16, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)', display: 'flex', flexDirection: 'column', gap: 12 }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 'var(--fw-semibold)', fontSize: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 'var(--fw-semibold)' }}>
                 <Lock size={15} style={{ color: 'var(--accent-strong)' }} />
                 <span>修改登录密码</span>
               </div>
@@ -216,6 +210,8 @@ export function AccountView() {
                 <input
                   id="chg-pw-cur"
                   type="password"
+                  autoCapitalize="none"
+                  enterKeyHint="next"
                   autoComplete="current-password"
                   value={pwCurrent}
                   onChange={(e) => {
@@ -229,6 +225,8 @@ export function AccountView() {
                 <input
                   id="chg-pw-new"
                   type="password"
+                  autoCapitalize="none"
+                  enterKeyHint="next"
                   autoComplete="new-password"
                   value={pwNext}
                   onChange={(e) => {
@@ -249,6 +247,8 @@ export function AccountView() {
                 <input
                   id="chg-pw-confirm"
                   type="password"
+                  autoCapitalize="none"
+                  enterKeyHint="done"
                   autoComplete="new-password"
                   value={pwConfirm}
                   onChange={(e) => {
@@ -257,10 +257,14 @@ export function AccountView() {
                   }}
                 />
               </div>
-              <Switch checked={revokeOthersOnPw} label="修改密码后同时注销其它设备会话" onChange={setRevokeOthersOnPw} />
+              <Checkbox
+                checked={revokeOthersOnPw}
+                label="修改密码后同时注销其它设备会话"
+                onChange={setRevokeOthersOnPw}
+              />
               <InlineAlert message={pwErr} />
               <div>
-                <button type="submit" className="btn btn-sm btn-primary" disabled={savingPw}>
+                <button type="submit" className={`btn btn-sm btn-primary ${savingPw ? 'is-loading' : ''}`.trim()} disabled={savingPw}>
                   <Save size={14} />
                   <span>{savingPw ? '正在更新…' : '更新登录密码'}</span>
                 </button>
@@ -269,6 +273,21 @@ export function AccountView() {
           </div>
         </div>
       </section>
+
+      <Modal
+        open={revokeConfirmOpen}
+        onClose={() => setRevokeConfirmOpen(false)}
+        size="sm"
+        danger
+        title="注销其它设备会话"
+        saveLabel="确认注销其它会话"
+        cancelLabel={dict.common.cancel}
+        onSubmit={handleRevokeOthers}
+      >
+        <p style={{ color: 'var(--text-secondary)' }}>
+          除当前浏览器外，所有其它已登录设备将立即下线并需要重新验证密码。
+        </p>
+      </Modal>
     </div>
   )
 }

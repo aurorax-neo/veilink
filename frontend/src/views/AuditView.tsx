@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, Copy, FileClock, RotateCcw, Search } from 'lucide-react'
+import { Calendar, Check, Copy, FileClock, RotateCcw, Search } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
 import { actionLabel, actionTone, copyText, formatTime, relativeAge, serverNowMs, triggerHaptic } from '../format'
+import { computeAuditRange, type AuditTimePreset } from '../lib/auditTime'
 import type { Audit, PageId } from '../types'
 import { Badge, EmptyState } from '../components/ui/Badge'
 import { PageHeaderActions, Segmented } from '../components/ui/Controls'
+import { Pagination } from '../components/ui/Pagination'
+import { SkeletonTable } from '../components/ui/Skeleton'
 
 type AuditCategory = 'all' | 'node' | 'mapping'
-const PAGE_STEP = 100
 
 export function AuditView() {
   const { audit, nodes, mappings, loaded, loading, error, navigate, toast, dict } = useConsole()
@@ -18,8 +20,10 @@ export function AuditView() {
     } catch { /* ignore */ }
     return 'all'
   })
+  const [timePreset, setTimePreset] = useState<AuditTimePreset>('all')
   const [query, setQuery] = useState('')
-  const [visibleLimit, setVisibleLimit] = useState(PAGE_STEP)
+  const [pageIndex, setPageIndex] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [now, setNow] = useState(() => serverNowMs())
   const [copiedKey, setCopiedKey] = useState('')
 
@@ -28,11 +32,15 @@ export function AuditView() {
     return () => window.clearInterval(timer)
   }, [])
 
+  useEffect(() => {
+    setPageIndex(1)
+  }, [category, timePreset, query, pageSize])
+
   const renderNow = Math.max(now, serverNowMs())
+  const rangeInfo = useMemo(() => computeAuditRange(timePreset, renderNow), [timePreset, renderNow])
 
   const changeCategory = (next: AuditCategory) => {
     setCategory(next)
-    setVisibleLimit(PAGE_STEP)
     try {
       globalThis.sessionStorage?.setItem('veilink_audit_category', next)
       globalThis.localStorage?.setItem('veilink_audit_category', next)
@@ -74,14 +82,20 @@ export function AuditView() {
     return audit.filter((item) => {
       if (category === 'node' && !item.action.startsWith('node.')) return false
       if (category === 'mapping' && !item.action.startsWith('mapping.')) return false
+      if (rangeInfo.fromSec !== null && item.at < rangeInfo.fromSec) return false
       if (!q) return true
       const target = resolveTarget(item)
       return [item.action, actionLabel(item.action), item.object, target.name, target.kind].join(' ').toLowerCase().includes(q)
     })
-  }, [audit, category, query, nodes, mappings])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audit, category, rangeInfo.fromSec, query, nodes, mappings])
 
-  const visibleRows = rows.slice(0, visibleLimit)
-  const remaining = Math.max(0, rows.length - visibleRows.length)
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize))
+  const safePage = Math.min(pageIndex, totalPages)
+  const pageRows = useMemo(
+    () => rows.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [rows, safePage, pageSize],
+  )
 
   const handleCopyId = async (id: string, key: string) => {
     try {
@@ -94,12 +108,14 @@ export function AuditView() {
     }
   }
 
-  if (!loaded && loading) return <div className="panel"><EmptyState title="正在加载审计轨迹…" /></div>
+  if (!loaded && loading) return <div className="panel"><SkeletonTable rows={6} cols={3} /></div>
   if (!loaded) return <div className="panel"><EmptyState title="加载失败" description={error} /></div>
+
+  const hasActiveFilters = Boolean(query.trim() || category !== 'all' || timePreset !== 'all')
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {(query.trim() || category !== 'all') && (
+      {hasActiveFilters && (
         <PageHeaderActions>
           <button
             type="button"
@@ -107,6 +123,7 @@ export function AuditView() {
             onClick={() => {
               setQuery('')
               changeCategory('all')
+              setTimePreset('all')
             }}
           >
             <RotateCcw size={13} />
@@ -126,6 +143,19 @@ export function AuditView() {
             { value: 'mapping', label: `${dict.audit.catMapping} (${counts.mapping})` },
           ]}
         />
+
+        <Segmented<AuditTimePreset>
+          ariaLabel="审计时间区间"
+          value={timePreset}
+          onChange={setTimePreset}
+          options={[
+            { value: 'all', label: dict.audit.rangeAll },
+            { value: 'today', label: dict.audit.rangeToday },
+            { value: '7d', label: dict.audit.rangeLast7 },
+            { value: '30d', label: dict.audit.rangeLast30 },
+          ]}
+        />
+
         <div className="toolbar-search">
           <Search size={15} className="toolbar-search-icon" />
           <input
@@ -133,13 +163,17 @@ export function AuditView() {
             value={query}
             aria-label="搜索审计"
             placeholder={dict.audit.searchPlaceholder}
-            onChange={(e) => {
-              setQuery(e.target.value)
-              setVisibleLimit(PAGE_STEP)
-            }}
+            onChange={(e) => setQuery(e.target.value)}
           />
         </div>
       </div>
+
+      {rangeInfo.label && (
+        <div className="cell-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <Calendar size={13} />
+          <span className="tabular">{rangeInfo.label}（Asia/Shanghai）</span>
+        </div>
+      )}
 
       <section className="panel">
         <header className="panel-head">
@@ -157,63 +191,69 @@ export function AuditView() {
         ) : (
           <>
             <ol className="audit-list">
-              {visibleRows.map((item, idx) => {
-                const target = resolveTarget(item)
-                const copyKey = `${item.at}-${idx}`
-                return (
-                  <li key={`${item.at}-${item.action}-${item.object}-${idx}`} className="audit-item">
-                    <div>
-                      <time className="tabular ltr-force" style={{ fontSize: 12.5, display: 'block' }}>
-                        {formatTime(item.at * 1000)}
-                      </time>
-                      <span className="cell-sub tabular">{relativeAge(item.at, renderNow)}</span>
-                    </div>
+              {(() => {
+                const seen = new Map<string, number>()
+                return pageRows.map((item) => {
+                  const target = resolveTarget(item)
+                  const sig = `${item.at}-${item.action}-${item.object}`
+                  const occ = (seen.get(sig) || 0) + 1
+                  seen.set(sig, occ)
+                  const itemKey = `${sig}#${occ}`
+                  return (
+                    <li key={itemKey} className="audit-item">
+                      <div>
+                        <time className="tabular ltr-force" style={{ fontSize: 'var(--fs-caption)', display: 'block' }}>
+                          {formatTime(item.at * 1000)}
+                        </time>
+                        <span className="cell-sub tabular">{relativeAge(item.at, renderNow)}</span>
+                      </div>
 
-                    <div className="cell-inline-nowrap" style={{ gap: 6 }}>
-                      <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} className="badge-sm" />
-                      <Badge text={target.kind} className="badge-sm" />
-                    </div>
+                      <div className="cell-inline-nowrap" style={{ gap: 6 }}>
+                        <Badge text={actionLabel(item.action)} tone={actionTone(item.action)} className="badge-sm" />
+                        <Badge text={target.kind} className="badge-sm" />
+                      </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, width: '100%' }}>
-                      {target.name && target.page && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          style={{ minHeight: 28, padding: '0 8px', color: 'var(--accent-strong)' }}
-                          onClick={() => navigate(target.page!)}
-                        >
-                          {target.name}
-                        </button>
-                      )}
-                      {item.object && (
-                        <>
-                          <code className="cell-sub ltr-force" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.object}>
-                            {item.object}
-                          </code>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, width: '100%' }}>
+                        {target.name && target.page && (
                           <button
                             type="button"
-                            className={`btn btn-sm btn-ghost ${copiedKey === copyKey ? 'copy-bounce' : ''}`}
-                            style={{ minHeight: 28, padding: '0 8px', flexShrink: 0 }}
-                            onClick={() => void handleCopyId(item.object, copyKey)}
+                            className="btn btn-sm btn-ghost"
+                            style={{ minHeight: 28, padding: '0 8px', color: 'var(--accent-strong)' }}
+                            onClick={() => navigate(target.page!, { inspect: item.object })}
                           >
-                            {copiedKey === copyKey ? <Check size={12} style={{ color: 'var(--good)' }} /> : <Copy size={12} />}
-                            <span>{copiedKey === copyKey ? dict.common.copied : dict.common.copy}</span>
+                            {target.name}
                           </button>
-                        </>
-                      )}
-                    </div>
-                  </li>
-                )
-              })}
+                        )}
+                        {item.object && (
+                          <>
+                            <code className="cell-sub ltr-force" style={{ fontSize: 'var(--fs-caption)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.object}>
+                              {item.object}
+                            </code>
+                            <button
+                              type="button"
+                              className={`btn btn-sm btn-ghost ${copiedKey === itemKey ? 'copy-bounce' : ''}`}
+                              style={{ minHeight: 28, padding: '0 8px', flexShrink: 0 }}
+                              onClick={() => void handleCopyId(item.object, itemKey)}
+                            >
+                              {copiedKey === itemKey ? <Check size={12} style={{ color: 'var(--good)' }} /> : <Copy size={12} />}
+                              <span>{copiedKey === itemKey ? dict.common.copied : dict.common.copy}</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })
+              })()}
             </ol>
 
-            {remaining > 0 && (
-              <div style={{ padding: 14, display: 'flex', justifyContent: 'center', borderBlockStart: 'var(--hairline-width) solid var(--line-hairline)' }}>
-                <button type="button" className="btn btn-sm" onClick={() => setVisibleLimit((v) => v + PAGE_STEP)}>
-                  {dict.audit.loadMore}（剩余 {remaining} 条）
-                </button>
-              </div>
-            )}
+            <Pagination
+              total={rows.length}
+              page={safePage}
+              pageSize={pageSize}
+              onPageChange={setPageIndex}
+              onPageSizeChange={setPageSize}
+            />
           </>
         )}
       </section>

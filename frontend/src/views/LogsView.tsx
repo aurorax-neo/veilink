@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUp, Pause, Play, Search, Terminal } from 'lucide-react'
+import { ArrowUp, Download, FileJson, FileSpreadsheet, FileText, Pause, Play, Search, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import { byNameAndId, formatTime, isOfflineNode, logLevelTone, nodeName } from '../format'
+import { formatLogsCsv, formatLogsJson, formatLogsPlain, triggerTextDownload } from '../lib/logExport'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import { stream } from '../stream'
 import type { LogEntry } from '../types'
 import { Alert, Badge, EmptyState } from '../components/ui/Badge'
-import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
+import { Dropdown, PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
+import { Pagination } from '../components/ui/Pagination'
+import { SkeletonTable } from '../components/ui/Skeleton'
 
 type LogSource = 'all' | 'master' | 'node'
 type LogLevel = '' | 'INFO' | 'WARN' | 'ERROR'
 
+function logEntryKey(e: LogEntry): string {
+  return `${e.at}|${e.source}|${e.node_id || ''}|${e.level}|${e.message}`
+}
+
 export function LogsView() {
-  const { nodes, reloadNode, streamState, dict } = useConsole()
+  const { nodes, reloadNode, streamState, toast, dict } = useConsole()
 
   const [source, setSource] = useState<LogSource>(() => {
     try {
@@ -32,6 +39,10 @@ export function LogsView() {
   })
   const [query, setQuery] = useState('')
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [pendingLogs, setPendingLogs] = useState<LogEntry[] | null>(null)
+  const [pendingNewCount, setPendingNewCount] = useState(0)
+  const [pageIndex, setPageIndex] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(false)
@@ -42,10 +53,12 @@ export function LogsView() {
   const seenKeysRef = useRef<Set<string>>(new Set())
   const initializedRef = useRef(false)
   const scrolledAwayRef = useRef(false)
+  const pageIndexRef = useRef(pageIndex)
   const reqIdRef = useRef(0)
   const activeRef = useRef(true)
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
+  pageIndexRef.current = pageIndex
 
   const sortedNodes = useMemo(() => [...nodes].sort(byNameAndId), [nodes])
 
@@ -73,21 +86,33 @@ export function LogsView() {
         const res = await api<LogEntry[]>(`/logs?${params.toString()}`)
         if (ticket === reqIdRef.current && activeRef.current) {
           const next = res || []
-          const entryKey = (e: LogEntry) => `${e.at}|${e.source}|${e.node_id || ''}|${e.level}|${e.message}`
-          if (initializedRef.current && opts?.silent) {
-            const newlyArrived = new Set<string>()
+          const newlyArrived = new Set<string>()
+          if (initializedRef.current) {
             for (const e of next) {
-              const k = entryKey(e)
+              const k = logEntryKey(e)
               if (!seenKeysRef.current.has(k)) newlyArrived.add(k)
             }
+          }
+
+          // Review Focus #4: buffer incoming SSE logs when on Page 2+ or scrolled away from top
+          if (initializedRef.current && opts?.silent && (pageIndexRef.current > 1 || scrolledAwayRef.current)) {
+            if (newlyArrived.size > 0) {
+              setPendingLogs(next)
+              setPendingNewCount(newlyArrived.size)
+            }
+            return
+          }
+
+          if (initializedRef.current && opts?.silent) {
             setFreshKeys(newlyArrived)
           } else {
             setFreshKeys(new Set())
             initializedRef.current = true
           }
-          seenKeysRef.current = new Set(next.map(entryKey))
+          seenKeysRef.current = new Set(next.map(logEntryKey))
+          setPendingLogs(null)
+          setPendingNewCount(0)
           setLogs(next)
-          // Spec 7.2: Only auto-follow when user hasn't scrolled away into history
           if (!scrolledAwayRef.current && listRef.current) {
             listRef.current.scrollTop = 0
           }
@@ -102,6 +127,10 @@ export function LogsView() {
     },
     [source, nodeId, level],
   )
+
+  useEffect(() => {
+    setPageIndex(1)
+  }, [source, nodeId, level, query, pageSize])
 
   useEffect(() => {
     activeRef.current = true
@@ -165,7 +194,6 @@ export function LogsView() {
     } catch { /* ignore */ }
   }
 
-  // Spec 7.2: <= 1 line (~32px) stays pinned; scrolling away yields; > 3 lines (~96px) shows "跳至最新"
   const handleScroll = () => {
     const el = listRef.current
     if (!el) return
@@ -181,6 +209,19 @@ export function LogsView() {
   const jumpLatest = () => {
     scrolledAwayRef.current = false
     setShowJumpLatest(false)
+    if (pendingLogs) {
+      const newlyArrived = new Set<string>()
+      for (const e of pendingLogs) {
+        const k = logEntryKey(e)
+        if (!seenKeysRef.current.has(k)) newlyArrived.add(k)
+      }
+      seenKeysRef.current = new Set(pendingLogs.map(logEntryKey))
+      setFreshKeys(newlyArrived)
+      setLogs(pendingLogs)
+      setPendingLogs(null)
+      setPendingNewCount(0)
+    }
+    setPageIndex(1)
     if (listRef.current) listRef.current.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
@@ -190,9 +231,61 @@ export function LogsView() {
     return logs.filter((entry) => [entry.message, entry.level, entry.source, sourceLabel(entry)].join(' ').toLowerCase().includes(q))
   }, [logs, query, sourceLabel])
 
+  const totalPages = Math.max(1, Math.ceil(filteredLogs.length / pageSize))
+  const safePage = Math.min(pageIndex, totalPages)
+  const pageLogs = useMemo(
+    () => filteredLogs.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredLogs, safePage, pageSize],
+  )
+
+  const handleExport = (kind: 'log' | 'json' | 'csv') => {
+    if (filteredLogs.length === 0) {
+      toast('当前筛选结果为空，无可导出日志。', true)
+      return
+    }
+    const stamp = formatTime(Date.now()).replace(/[/:\s]/g, '-')
+    if (kind === 'log') {
+      triggerTextDownload(`veilink-logs-${stamp}.log`, formatLogsPlain(filteredLogs, sourceLabel), 'text/plain;charset=utf-8')
+    } else if (kind === 'json') {
+      triggerTextDownload(`veilink-logs-${stamp}.json`, formatLogsJson(filteredLogs), 'application/json;charset=utf-8')
+    } else {
+      triggerTextDownload(`veilink-logs-${stamp}.csv`, formatLogsCsv(filteredLogs, sourceLabel), 'text/csv;charset=utf-8')
+    }
+    toast(`已导出 ${filteredLogs.length} 条日志（.${kind}）。`)
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <PageHeaderActions>
+        <Dropdown
+          menuLabel={dict.logs.exportLogs}
+          trigger={(_open, toggle) => (
+            <button type="button" className="btn btn-sm" disabled={filteredLogs.length === 0} onClick={toggle}>
+              <Download size={14} />
+              <span>{dict.logs.exportLogs}</span>
+            </button>
+          )}
+          items={[
+            {
+              id: 'exp-log',
+              label: '导出纯文本（.log）',
+              icon: <FileText size={14} />,
+              onSelect: () => handleExport('log'),
+            },
+            {
+              id: 'exp-json',
+              label: '导出结构化 JSON（.json）',
+              icon: <FileJson size={14} />,
+              onSelect: () => handleExport('json'),
+            },
+            {
+              id: 'exp-csv',
+              label: '导出表格 CSV（.csv）',
+              icon: <FileSpreadsheet size={14} />,
+              onSelect: () => handleExport('csv'),
+            },
+          ]}
+        />
         <button
           type="button"
           className={`btn btn-sm ${autoRefresh ? 'btn-soft' : ''}`}
@@ -264,53 +357,78 @@ export function LogsView() {
         </header>
 
         {loading && logs.length === 0 ? (
-          <EmptyState title="加载中…" />
+          <SkeletonTable rows={8} cols={4} />
         ) : filteredLogs.length === 0 ? (
           <EmptyState icon={<Terminal size={20} />} title={dict.logs.emptyTitle} />
         ) : (
-          <div ref={listRef} className="log-viewport" onScroll={handleScroll}>
-            {(() => {
-              const dupCounts = new Map<string, number>()
-              return filteredLogs.map((entry, idx) => {
-                const sig = `${entry.at}|${entry.source}|${entry.node_id || ''}|${entry.level}|${entry.message}`
-                const occ = (dupCounts.get(sig) || 0) + 1
-                dupCounts.set(sig, occ)
-                const animateNew = freshKeys.has(sig) && idx < 6
-                return (
-                  <div
-                    key={`${sig}#${occ}`}
-                    className={`log-row ${animateNew ? 'stream-reveal' : ''}`}
-                    style={animateNew ? ({ '--stagger-index': idx } as React.CSSProperties) : undefined}
-                  >
-                    <time
-                      className="cell-sub tabular ltr-force"
-                      dateTime={entry.at ? new Date(entry.at * 1000).toISOString() : undefined}
+          <>
+            <div ref={listRef} className="log-viewport" onScroll={handleScroll}>
+              {(() => {
+                const dupCounts = new Map<string, number>()
+                return pageLogs.map((entry, idx) => {
+                  const sig = logEntryKey(entry)
+                  const occ = (dupCounts.get(sig) || 0) + 1
+                  dupCounts.set(sig, occ)
+                  const animateNew = safePage === 1 && freshKeys.has(sig) && idx < 6
+                  return (
+                    <div
+                      key={`${sig}#${occ}`}
+                      className={`log-row ${animateNew ? 'stream-reveal' : ''}`.trim()}
+                      style={animateNew ? ({ '--stagger-index': idx } as React.CSSProperties) : undefined}
                     >
-                      {entry.at ? formatTime(entry.at * 1000) : '时间未知'}
-                    </time>
-                    <div className="log-badges">
-                      <Badge text={entry.level || 'INFO'} tone={logLevelTone(entry.level)} className="badge-sm" />
-                      {entry.source && (
-                        <Badge
-                          text={sourceLabel(entry)}
-                          title={sourceLabel(entry)}
-                          className="badge-sm badge-truncate"
-                        />
-                      )}
+                      <time
+                        className="cell-sub tabular ltr-force"
+                        dateTime={entry.at ? new Date(entry.at * 1000).toISOString() : undefined}
+                      >
+                        {entry.at ? formatTime(entry.at * 1000) : '时间未知'}
+                      </time>
+                      <div>
+                        <Badge text={entry.level || 'INFO'} tone={logLevelTone(entry.level)} className="badge-sm" />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        {entry.source && (
+                          <Badge
+                            text={sourceLabel(entry)}
+                            title={sourceLabel(entry)}
+                            className="badge-sm badge-truncate"
+                          />
+                        )}
+                      </div>
+                      <span className="log-msg">{entry.message}</span>
                     </div>
-                    <span className="log-msg">{entry.message}</span>
-                  </div>
-                )
-              })
-            })()}
+                  )
+                })
+              })()}
 
-            {showJumpLatest && (
-              <button type="button" className="btn btn-sm btn-primary jump-latest-fab" onClick={jumpLatest}>
-                <ArrowUp size={14} />
-                <span>{dict.common.jumpToLatest}</span>
-              </button>
-            )}
-          </div>
+              {(pendingNewCount > 0 || showJumpLatest) && (
+                <button type="button" className="btn btn-sm btn-primary log-pending-pill" onClick={jumpLatest}>
+                  <ArrowUp size={14} />
+                  <span>
+                    {pendingNewCount > 0
+                      ? dict.logs.pendingNew.replace('{n}', String(pendingNewCount))
+                      : dict.common.jumpToLatest}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <Pagination
+              total={filteredLogs.length}
+              page={safePage}
+              pageSize={pageSize}
+              onPageChange={(next) => {
+                setPageIndex(next)
+                if (next === 1 && pendingLogs) {
+                  seenKeysRef.current = new Set(pendingLogs.map(logEntryKey))
+                  setLogs(pendingLogs)
+                  setPendingLogs(null)
+                  setPendingNewCount(0)
+                }
+              }}
+              onPageSizeChange={setPageSize}
+              scrollTargetRef={listRef}
+            />
+          </>
         )}
       </section>
     </div>
