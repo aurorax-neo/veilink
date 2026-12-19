@@ -1,30 +1,83 @@
-import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown, Copy, Eye, EyeOff, PanelRightOpen, Search } from 'lucide-react'
+import { Check, ChevronDown, Copy, Eye, EyeOff, Minus, PanelRightOpen, Search } from 'lucide-react'
 import { copyText, triggerHaptic } from '../../format'
 
-/* ============================================================================
-   Segmented Control (2–4 options — Spec 3.2: never dropdown for 2 options)
-   ============================================================================ */
 export interface OptionItem<T extends string = string> {
   value: T
   label: string
   disabled?: boolean
 }
 
+export interface PageTabItem<T extends string = string> {
+  value: T
+  label: string
+  count?: number
+  disabled?: boolean
+}
+
+function preventMultiClickSelect(e: ReactMouseEvent) {
+  if (e.detail > 1) e.preventDefault()
+}
+
+/* ============================================================================
+   PageHeaderActions — Zero-CLS Portal into #page-header-slot via useLayoutEffect
+   ============================================================================ */
 export function PageHeaderActions({ children }: { children: ReactNode }) {
   const [slot, setSlot] = useState<HTMLElement | null>(() =>
     typeof document !== 'undefined' ? document.getElementById('page-header-slot') : null,
   )
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!slot && typeof document !== 'undefined') {
-      setSlot(document.getElementById('page-header-slot'))
+      const target = document.getElementById('page-header-slot')
+      if (target) setSlot(target)
     }
   }, [slot])
-  if (!slot) return <>{children}</>
+  if (!slot) return null
   return createPortal(children, slot)
 }
 
+/* ============================================================================
+   PageTabBar — Underline tabs for page-level views or 5+ status segments
+   ============================================================================ */
+export function PageTabBar<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+}: {
+  value: T
+  options: readonly PageTabItem<T>[]
+  onChange: (next: T) => void
+  ariaLabel: string
+}) {
+  return (
+    <div className="page-tab-bar" role="tablist" aria-label={ariaLabel}>
+      {options.map((opt) => (
+        <button
+          key={opt.value}
+          type="button"
+          role="tab"
+          className="page-tab-btn"
+          aria-selected={value === opt.value}
+          disabled={opt.disabled}
+          onMouseDown={preventMultiClickSelect}
+          onClick={() => {
+            triggerHaptic(8)
+            onChange(opt.value)
+          }}
+        >
+          <span>{opt.label}</span>
+          {typeof opt.count === 'number' && <span className="page-tab-count">{opt.count}</span>}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/* ============================================================================
+   Segmented Control — Strictly for 2–4 mutually exclusive options
+   ============================================================================ */
 export function Segmented<T extends string>({
   value,
   options,
@@ -47,6 +100,7 @@ export function Segmented<T extends string>({
           className="segmented-btn"
           aria-pressed={value === opt.value}
           disabled={disabled || opt.disabled}
+          onMouseDown={preventMultiClickSelect}
           onClick={() => {
             triggerHaptic(8)
             onChange(opt.value)
@@ -60,7 +114,7 @@ export function Segmented<T extends string>({
 }
 
 /* ============================================================================
-   Switch (boolean 2-state option — Spec 3.2)
+   Switch — Immediate-effect boolean toggle (NEVER inside save-button forms)
    ============================================================================ */
 export function Switch({
   checked,
@@ -89,16 +143,69 @@ export function Switch({
       >
         <span className="switch-thumb" />
       </button>
-      <span style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>{label}</span>
+      {label && <span style={{ fontSize: 'var(--fs-body)', color: 'var(--text-primary)' }}>{label}</span>}
     </label>
   )
 }
 
 /* ============================================================================
-   Select (Spec 3.1 & 3.2):
-   - Always has visible input border (distinguished from Dropdown)
-   - >10 options automatically enables search input
-   - Popover list max-height 264px, auto-flips upward near viewport bottom
+   Checkbox — Form-bound boolean & multi-select (supports indeterminate)
+   ============================================================================ */
+export function Checkbox({
+  checked,
+  indeterminate = false,
+  onChange,
+  label,
+  disabled = false,
+  id,
+}: {
+  checked: boolean
+  indeterminate?: boolean
+  onChange: (next: boolean) => void
+  label: ReactNode
+  disabled?: boolean
+  id?: string
+}) {
+  const autoId = useId()
+  const inputId = id || autoId
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (inputRef.current) {
+      inputRef.current.indeterminate = Boolean(indeterminate)
+    }
+  }, [indeterminate])
+
+  const state = indeterminate ? 'indeterminate' : checked ? 'checked' : 'unchecked'
+
+  return (
+    <label
+      htmlFor={inputId}
+      className={`checkbox-row ${disabled ? 'is-disabled' : ''}`.trim()}
+      onMouseDown={preventMultiClickSelect}
+    >
+      <input
+        ref={inputRef}
+        id={inputId}
+        type="checkbox"
+        className="checkbox-native"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => {
+          triggerHaptic(8)
+          onChange(e.target.checked)
+        }}
+      />
+      <span className="checkbox-box" data-state={state} aria-hidden="true">
+        {indeterminate ? <Minus size={12} strokeWidth={2.6} /> : checked ? <Check size={12} strokeWidth={2.6} /> : null}
+      </span>
+      <span>{label}</span>
+    </label>
+  )
+}
+
+/* ============================================================================
+   Select — Visible input border, >8 options auto-search, full keyboard nav
    ============================================================================ */
 export function Select<T extends string>({
   id,
@@ -124,20 +231,60 @@ export function Select<T extends string>({
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number; width: number; openUp: boolean } | null>(null)
   const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
-  const autoSearch = searchable ?? options.length > 10
+  const listRef = useRef<HTMLDivElement>(null)
+  const autoSearch = searchable ?? options.length > 8
+
+  const selected = options.find((opt) => opt.value === value)
+  const filtered = query.trim()
+    ? options.filter((opt) => opt.label.toLowerCase().includes(query.trim().toLowerCase()))
+    : options
+
+  const findNextEnabled = (start: number, step: 1 | -1): number => {
+    if (filtered.length === 0) return -1
+    let idx = start
+    for (let i = 0; i < filtered.length; i++) {
+      idx = (idx + step + filtered.length) % filtered.length
+      if (!filtered[idx]?.disabled) return idx
+    }
+    return -1
+  }
+
+  const findFirstEnabled = (): number => filtered.findIndex((o) => !o.disabled)
+  const findLastEnabled = (): number => {
+    for (let i = filtered.length - 1; i >= 0; i--) {
+      if (!filtered[i]?.disabled) return i
+    }
+    return -1
+  }
 
   useEffect(() => {
     if (!open) {
       setQuery('')
       setPos(null)
+      setActiveIndex(-1)
       return
     }
+    const selIdx = filtered.findIndex((o) => o.value === value && !o.disabled)
+    setActiveIndex(selIdx >= 0 ? selIdx : findFirstEnabled())
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, query])
+
+  useEffect(() => {
+    if (!open || activeIndex < 0 || !listRef.current) return
+    const item = listRef.current.children[activeIndex] as HTMLElement | undefined
+    item?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, activeIndex])
+
+  useEffect(() => {
+    if (!open) return
     const updatePos = () => {
       const rect = rootRef.current?.getBoundingClientRect()
       if (!rect) return
-      const popWidth = Math.min(Math.max(rect.width, 200), Math.min(360, window.innerWidth - 24))
+      const popWidth = Math.min(Math.max(rect.width, 180), Math.min(360, window.innerWidth - 24))
       const openUp = window.innerHeight - rect.bottom < 300
       const top = openUp ? rect.top - 6 : rect.bottom + 6
       const left = Math.min(window.innerWidth - popWidth - 12, Math.max(12, rect.left))
@@ -149,29 +296,61 @@ export function Select<T extends string>({
       if (rootRef.current?.contains(target) || popRef.current?.contains(target)) return
       setOpen(false)
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
     document.addEventListener('mousedown', onDocDown)
-    window.addEventListener('keydown', onKey)
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
     return () => {
       document.removeEventListener('mousedown', onDocDown)
-      window.removeEventListener('keydown', onKey)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
   }, [open])
 
-  const selected = options.find((opt) => opt.value === value)
-  const filtered = query.trim()
-    ? options.filter((opt) => opt.label.toLowerCase().includes(query.trim().toLowerCase()))
-    : options
+  const commitActive = () => {
+    const item = filtered[activeIndex]
+    if (item && !item.disabled) {
+      onChange(item.value)
+      setOpen(false)
+      triggerRef.current?.focus()
+    }
+  }
+
+  const handleNavKeyDown = (e: ReactKeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      setOpen(false)
+      triggerRef.current?.focus()
+      return
+    }
+    if (!open) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        setOpen(true)
+      }
+      return
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setActiveIndex((cur) => findNextEnabled(cur < 0 ? -1 : cur, 1))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActiveIndex((cur) => findNextEnabled(cur < 0 ? 0 : cur, -1))
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      setActiveIndex(findFirstEnabled())
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      setActiveIndex(findLastEnabled())
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      commitActive()
+    }
+  }
 
   return (
     <div ref={rootRef} className="select-root">
       <button
+        ref={triggerRef}
         id={id}
         type="button"
         className="select-trigger"
@@ -179,6 +358,7 @@ export function Select<T extends string>({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
+        onKeyDown={handleNavKeyDown}
         onClick={() => setOpen((v) => !v)}
       >
         <span className="select-trigger-text" style={{ color: selected ? 'var(--text-primary)' : 'var(--text-muted)' }}>
@@ -193,6 +373,7 @@ export function Select<T extends string>({
           <div
             ref={popRef}
             className="select-popover"
+            onKeyDown={handleNavKeyDown}
             style={{
               position: 'fixed',
               inset: 'auto',
@@ -220,23 +401,25 @@ export function Select<T extends string>({
                 />
               </div>
             )}
-            <div className="select-list" role="listbox" aria-label={ariaLabel || placeholder}>
+            <div ref={listRef} className="select-list" role="listbox" aria-label={ariaLabel || placeholder}>
               {filtered.length === 0 ? (
-                <div style={{ padding: '12px 10px', fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
+                <div style={{ padding: '12px 10px', fontSize: 'var(--fs-caption)', color: 'var(--text-muted)', textAlign: 'center' }}>
                   无匹配项
                 </div>
               ) : (
-                filtered.map((opt) => (
+                filtered.map((opt, idx) => (
                   <button
                     key={opt.value}
                     type="button"
                     role="option"
-                    className="select-option"
+                    className={`select-option ${idx === activeIndex ? 'is-active' : ''}`.trim()}
                     disabled={opt.disabled}
                     aria-selected={opt.value === value}
+                    onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => {
                       onChange(opt.value)
                       setOpen(false)
+                      triggerRef.current?.focus()
                     }}
                   >
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{opt.label}</span>
@@ -253,10 +436,7 @@ export function Select<T extends string>({
 }
 
 /* ============================================================================
-   Dropdown (Spec 3.1 & 3.3):
-   - Portal-rendered so table overflow-x containers NEVER clip menu items!
-   - Command collection (no input border), executes immediately, never writes back value
-   - Auto-flips upward when triggered near bottom of viewport
+   Dropdown — Portal-rendered command menu with keyboard navigation
    ============================================================================ */
 export interface DropdownItem {
   id: string
@@ -281,14 +461,27 @@ export function Dropdown({
 }) {
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState<{ top: number; left: number; openUp: boolean } | null>(null)
+  const [activeIndex, setActiveIndex] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+
+  const findNext = (start: number, step: 1 | -1): number => {
+    if (items.length === 0) return -1
+    let idx = start
+    for (let i = 0; i < items.length; i++) {
+      idx = (idx + step + items.length) % items.length
+      if (!items[idx]?.disabled) return idx
+    }
+    return -1
+  }
 
   useEffect(() => {
     if (!open) {
       setPos(null)
+      setActiveIndex(-1)
       return
     }
+    setActiveIndex(items.findIndex((item) => !item.disabled))
     const updatePos = () => {
       const rect = rootRef.current?.getBoundingClientRect()
       if (!rect) return
@@ -308,7 +501,37 @@ export function Dropdown({
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setOpen(false)
+        const triggerBtn = rootRef.current?.querySelector('button')
+        triggerBtn?.focus()
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setActiveIndex((cur) => findNext(cur < 0 ? -1 : cur, 1))
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setActiveIndex((cur) => findNext(cur < 0 ? 0 : cur, -1))
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        setActiveIndex(items.findIndex((i) => !i.disabled))
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (!items[i]?.disabled) {
+            setActiveIndex(i)
+            break
+          }
+        }
+      } else if (e.key === 'Enter' && activeIndex >= 0) {
+        const chosen = items[activeIndex]
+        if (chosen && !chosen.disabled) {
+          e.preventDefault()
+          triggerHaptic(10)
+          setOpen(false)
+          chosen.onSelect()
+        }
+      }
     }
     document.addEventListener('mousedown', onDocDown)
     window.addEventListener('keydown', onKey)
@@ -320,7 +543,8 @@ export function Dropdown({
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
-  }, [open, align])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, align, activeIndex, items])
 
   return (
     <div ref={rootRef} className="dropdown-root">
@@ -342,14 +566,15 @@ export function Dropdown({
             role="menu"
             aria-label={menuLabel}
           >
-            {items.map((item) => (
+            {items.map((item, idx) => (
               <div key={item.id}>
                 {item.separatorBefore && <div className="dropdown-sep" role="separator" />}
                 <button
                   type="button"
                   role="menuitem"
-                  className={`dropdown-item ${item.danger ? 'is-danger' : ''}`}
+                  className={`dropdown-item ${item.danger ? 'is-danger' : ''} ${idx === activeIndex ? 'is-active' : ''}`.trim()}
                   disabled={item.disabled}
+                  onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => {
                     triggerHaptic(10)
                     setOpen(false)
@@ -369,7 +594,7 @@ export function Dropdown({
 }
 
 /* ============================================================================
-   Collapsible — Spec 6.7 pure CSS Grid 0fr -> 1fr (zero JS height calculation)
+   Collapsible — Pure CSS Grid 0fr -> 1fr
    ============================================================================ */
 export function Collapsible({
   title,
@@ -407,7 +632,7 @@ export function Collapsible({
 }
 
 /* ============================================================================
-   SecretField — Masked input/textarea + Spec 6.8 bounce copy (2.5s auto-fade)
+   SecretField — Masked input/textarea + bounce copy (2.5s auto-fade)
    ============================================================================ */
 export function SecretField({
   id,
@@ -448,7 +673,6 @@ export function SecretField({
       setCopied(true)
       setCopyMsg('已复制，请妥善保管剪贴板内容。')
       if (timerRef.current) clearTimeout(timerRef.current)
-      // Spec 6.8: copy checkmark auto-fades after 2.5s
       timerRef.current = setTimeout(() => {
         setCopied(false)
         setCopyMsg('')
@@ -523,11 +747,7 @@ export function SecretField({
 }
 
 /* ============================================================================
-   SplitPane — Spec 7.5 exact mechanics:
-   - Transparent drag shield prevents inner content from stealing pointer
-   - Esc restores pre-drag ratio
-   - Double-click divider resets to 50% / 50%
-   - Dragging either side past 80% auto-collapses the opposite side
+   SplitPane — Transparent drag shield, Esc restore, 50/50 double-click, 80% collapse
    ============================================================================ */
 export function SplitPane({
   start,

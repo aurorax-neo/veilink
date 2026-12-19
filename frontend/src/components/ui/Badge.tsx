@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { AlertCircle, AlertTriangle, Info } from 'lucide-react'
 import type { Tone } from '../../format'
 
@@ -26,12 +27,68 @@ export function Badge({
 }
 
 export function Tooltip({ content, children }: { content: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ top: number; left: number; placeBelow: boolean } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const tipId = useId()
+
+  useEffect(() => {
+    if (!open || !content) {
+      setPos(null)
+      return
+    }
+    const update = () => {
+      const rect = wrapRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const vw = window.innerWidth
+      const placeBelow = rect.top < 56
+      const center = rect.left + rect.width / 2
+      const halfEst = Math.min(140, (vw - 24) / 2)
+      const left = Math.min(vw - halfEst - 12, Math.max(halfEst + 12, center))
+      const top = placeBelow ? rect.bottom + 8 : rect.top - 8
+      setPos({ top, left, placeBelow })
+    }
+    update()
+    const dismiss = () => setOpen(false)
+    window.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+    }
+  }, [open, content])
+
+  if (!content) return <>{children}</>
+
   return (
-    <span className="tooltip-wrap">
+    <span
+      ref={wrapRef}
+      className="tooltip-wrap"
+      aria-describedby={open ? tipId : undefined}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={() => setOpen(false)}
+    >
       {children}
-      <span className="tooltip-bubble" role="tooltip">
-        {content}
-      </span>
+      {open &&
+        pos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <span
+            id={tipId}
+            role="tooltip"
+            className="tooltip-portal"
+            style={{
+              top: pos.top,
+              left: pos.left,
+              transform: pos.placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+            }}
+          >
+            {content}
+          </span>,
+          document.body,
+        )}
     </span>
   )
 }
@@ -93,7 +150,7 @@ export function EmptyState({
     <div className="empty-state">
       {icon && <div className="empty-state-icon" aria-hidden="true">{icon}</div>}
       <h3>{title}</h3>
-      {description && <p style={{ maxWidth: 440, fontSize: 13 }}>{description}</p>}
+      {description && <p style={{ maxWidth: 440, fontSize: 'var(--fs-caption)' }}>{description}</p>}
       {action && <div style={{ marginBlockStart: 8 }}>{action}</div>}
     </div>
   )

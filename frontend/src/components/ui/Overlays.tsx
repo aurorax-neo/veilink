@@ -1,11 +1,44 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, X } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { isImeComposingEnter, triggerHaptic } from '../../format'
 import { InlineAlert } from './Badge'
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+let activeModalLocks = 0
+
+function acquireModalLock(): () => void {
+  if (typeof document === 'undefined') return () => {}
+  activeModalLocks += 1
+  document.documentElement.dataset.modalOpen = 'true'
+  return () => {
+    activeModalLocks = Math.max(0, activeModalLocks - 1)
+    if (activeModalLocks === 0) {
+      delete document.documentElement.dataset.modalOpen
+    }
+  }
+}
+
+function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return []
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.offsetParent !== null || el === document.activeElement,
+  )
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
 /* ============================================================================
-   1. Modal — Spec 2.3 exact 400 / 520 / 720px widths; form modals block backdrop close
+   1. Modal — Centered viewport overlay (480 / 680 / min(92vw, 880px))
+      - Tab/Shift+Tab focus trap + opener focus restore
+      - data-modal-open scroll lock + pulse-pause
+      - Form modals block backdrop click and guard dirty Esc dismissal
    ============================================================================ */
 export function Modal({
   open,
@@ -14,6 +47,7 @@ export function Modal({
   kicker,
   size = 'md',
   isForm = false,
+  dirty = false,
   danger = false,
   saveLabel = '保存',
   cancelLabel = '取消',
@@ -29,6 +63,7 @@ export function Modal({
   kicker?: string
   size?: 'sm' | 'md' | 'lg'
   isForm?: boolean
+  dirty?: boolean
   danger?: boolean
   saveLabel?: string
   cancelLabel?: string
@@ -41,25 +76,84 @@ export function Modal({
   const titleId = useId()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const composingRef = useRef(false)
   const compEndRef = useRef(0)
   const onCloseRef = useRef(onClose)
+  const dirtyRef = useRef(dirty)
+  const isFormRef = useRef(isForm)
   onCloseRef.current = onClose
+  dirtyRef.current = dirty
+  isFormRef.current = isForm
+
+  const requestClose = () => {
+    if (busy) return
+    if (isFormRef.current && dirtyRef.current) {
+      setConfirmDiscard(true)
+      return
+    }
+    onCloseRef.current()
+  }
 
   useEffect(() => {
     if (!open) {
       setError('')
       setBusy(false)
+      setConfirmDiscard(false)
       return
     }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+
+    // Focus panel for immediate keyboard accessibility without hijacking mobile keyboards
+    const rafId = window.requestAnimationFrame(() => {
+      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+        panelRef.current.focus({ preventScroll: true })
+      }
+    })
+
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault()
-        onCloseRef.current()
+        if (isFormRef.current && dirtyRef.current) {
+          setConfirmDiscard((curr) => !curr)
+        } else {
+          onCloseRef.current()
+        }
+        return
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusableElements(panelRef.current)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (e.shiftKey) {
+          if (!active || active === first || !panelRef.current?.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !panelRef.current?.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
+
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKey)
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
   }, [open, busy])
 
   if (!open) return null
@@ -70,6 +164,7 @@ export function Modal({
     if (composingRef.current || (compEndRef.current > 0 && Date.now() - compEndRef.current < 500)) return
     setBusy(true)
     setError('')
+    setConfirmDiscard(false)
     try {
       const shouldClose = await onSubmit()
       if (shouldClose) {
@@ -93,11 +188,12 @@ export function Modal({
     <div
       className="overlay-backdrop"
       onMouseDown={(e) => {
-        // Spec 2.5: Form modals NEVER close on backdrop click
         if (e.target === e.currentTarget && !isForm && !busy) onClose()
       }}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         className={`modal-panel modal-${size}`}
         role="dialog"
         aria-modal="true"
@@ -114,14 +210,35 @@ export function Modal({
           style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, width: '100%', overflow: 'hidden' }}
         >
           <header className="overlay-head">
-            <div>
+            <div style={{ minWidth: 0 }}>
               {kicker && <p className="overlay-kicker">{kicker}</p>}
-              <h2 id={titleId} style={{ fontSize: 16.5 }}>{title}</h2>
+              <h2 id={titleId}>{title}</h2>
             </div>
-            <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}>
+            <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={requestClose}>
               <X size={16} />
             </button>
           </header>
+
+          {confirmDiscard && (
+            <div className="modal-discard-bar" role="alert">
+              <span>有未保存的更改，确定放弃并关闭吗？</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDiscard(false)}>
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger-solid"
+                  onClick={() => {
+                    setConfirmDiscard(false)
+                    onClose()
+                  }}
+                >
+                  放弃更改
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="overlay-body">
             <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, display: 'flex', flexDirection: 'column', flexShrink: 0, gap: 16, minWidth: 0 }}>
@@ -136,14 +253,14 @@ export function Modal({
                 type="button"
                 className={`btn ${hideSave ? 'primary-action' : 'aux-action'}`}
                 disabled={busy}
-                onClick={onClose}
+                onClick={requestClose}
               >
                 {hideSave ? '关闭' : cancelLabel}
               </button>
               {!hideSave && (
                 <button
                   type="submit"
-                  className={`btn ${danger ? 'btn-danger-solid' : 'btn-primary'} primary-action`}
+                  className={`btn ${danger ? 'btn-danger-solid' : 'btn-primary'} primary-action ${busy ? 'is-loading' : ''}`.trim()}
                   disabled={busy || disabled}
                 >
                   {busy ? '处理中…' : saveLabel}
@@ -159,19 +276,22 @@ export function Modal({
 }
 
 /* ============================================================================
-   2. Drawer (Desktop) + BottomSheet (Mobile 30% / 60% / 80% dvh) — Spec 2.3 & 2.6
+   2. InspectorDrawer — Strictly read-only inspection side drawer (desktop)
+      + velocity-aware 30%/60%/80% dvh BottomSheet (mobile <=768px)
+      + keyboard ArrowUp / ArrowDown stepping
    ============================================================================ */
-export function Drawer({
+export function InspectorDrawer({
   open,
   onClose,
   title,
   kicker,
   wide = false,
-  saveLabel = '保存更改',
-  cancelLabel = '取消',
-  hideSave = false,
-  disabled = false,
-  onSubmit,
+  resetScrollKey,
+  headerActions,
+  footer,
+  onStep,
+  canStepPrev = true,
+  canStepNext = true,
   children,
 }: {
   open: boolean
@@ -179,92 +299,104 @@ export function Drawer({
   title: string
   kicker?: string
   wide?: boolean
-  saveLabel?: string
-  cancelLabel?: string
-  hideSave?: boolean
-  disabled?: boolean
-  onSubmit?: () => Promise<boolean> | boolean
+  resetScrollKey?: string
+  headerActions?: ReactNode
+  footer?: ReactNode
+  onStep?: (delta: -1 | 1) => void
+  canStepPrev?: boolean
+  canStepNext?: boolean
   children: ReactNode
 }) {
   const titleId = useId()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [snap, setSnap] = useState<'30' | '60' | '80'>('80')
+  const [snap, setSnap] = useState<'30' | '60' | '80'>('60')
   const [dragY, setDragY] = useState(0)
   const [dragging, setDragging] = useState(false)
   const dragStartRef = useRef(0)
-  const composingRef = useRef(false)
-  const compEndRef = useRef(0)
+  const dragTimeRef = useRef(0)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const onCloseRef = useRef(onClose)
+  const onStepRef = useRef(onStep)
   onCloseRef.current = onClose
+  onStepRef.current = onStep
+
+  useEffect(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0
+    }
+  }, [resetScrollKey])
 
   useEffect(() => {
     if (!open) {
-      setError('')
-      setBusy(false)
-      setSnap('80')
+      setSnap('60')
       setDragY(0)
       setDragging(false)
       return
     }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key === 'Escape') {
         e.preventDefault()
         onCloseRef.current()
+        return
+      }
+      if (!onStepRef.current || isEditableTarget(e.target)) return
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        onStepRef.current(-1)
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        onStepRef.current(1)
       }
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, busy])
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
+  }, [open])
 
   if (!open) return null
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    // Allow snap pill buttons inside the handle bar to receive normal click events.
     if ((e.target as HTMLElement | null)?.closest('button')) return
     setDragging(true)
     dragStartRef.current = e.clientY
+    dragTimeRef.current = Date.now()
     setDragY(0)
     e.currentTarget.setPointerCapture?.(e.pointerId)
   }
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     if (!dragging) return
     const delta = e.clientY - dragStartRef.current
-    // Spec 6.8 over-damped drag resistance
     setDragY(delta > 0 ? delta * 0.65 : delta * 0.25)
   }
   const onPointerUp = () => {
     if (!dragging) return
     const delta = dragY
+    const elapsed = Math.max(16, Date.now() - dragTimeRef.current)
+    const velocity = delta / elapsed
     setDragging(false)
     setDragY(0)
     const order: Array<'30' | '60' | '80'> = ['30', '60', '80']
     const idx = order.indexOf(snap)
-    if (delta > 40 && idx > 0) {
+    if (snap === '30' && (delta > 56 || velocity > 0.55)) {
+      triggerHaptic(10)
+      onClose()
+      return
+    }
+    if ((delta > 36 || velocity > 0.45) && idx > 0) {
       setSnap(order[idx - 1])
       triggerHaptic(10)
-    } else if (delta < -40 && idx < order.length - 1) {
+    } else if ((delta < -36 || velocity < -0.45) && idx < order.length - 1) {
       setSnap(order[idx + 1])
       triggerHaptic(10)
-    }
-  }
-
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!onSubmit || busy || disabled || hideSave) return
-    if (composingRef.current || (compEndRef.current > 0 && Date.now() - compEndRef.current < 500)) return
-    setBusy(true)
-    setError('')
-    try {
-      const ok = await onSubmit()
-      if (ok) {
-        setBusy(false)
-        onClose()
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失败')
-    } finally {
-      setBusy(false)
     }
   }
 
@@ -272,11 +404,12 @@ export function Drawer({
     <div
       className="overlay-backdrop is-drawer"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && hideSave && !busy) onClose()
+        if (e.target === e.currentTarget) onClose()
       }}
     >
       <div
-        className={`drawer-panel ${wide ? 'drawer-wide' : ''} snap-${snap} ${dragging ? 'sheet-dragging' : ''}`}
+        ref={panelRef}
+        className={`inspector-drawer ${wide ? 'drawer-wide' : ''} snap-${snap} ${dragging ? 'sheet-dragging' : ''}`.trim()}
         style={dragY ? { transform: `translateY(${Math.round(dragY)}px)` } : undefined}
         role="dialog"
         aria-modal="true"
@@ -306,55 +439,48 @@ export function Drawer({
           </div>
         </div>
 
-        <form
-          onSubmit={handleSubmit}
-          onCompositionStart={() => { composingRef.current = true }}
-          onCompositionEnd={() => {
-            composingRef.current = false
-            compEndRef.current = Date.now()
-          }}
-          onKeyDown={(e) => {
-            if (composingRef.current || isImeComposingEnter(e.nativeEvent, compEndRef.current)) e.preventDefault()
-          }}
-          style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
-        >
-          <header className="overlay-head">
-            <div>
-              {kicker && <p className="overlay-kicker">{kicker}</p>}
-              <h2 id={titleId} style={{ fontSize: 17 }}>{title}</h2>
-            </div>
-            <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}>
+        <header className="overlay-head">
+          <div style={{ minWidth: 0 }}>
+            {kicker && <p className="overlay-kicker">{kicker}</p>}
+            <h2 id={titleId} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</h2>
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            {onStep && (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-compact"
+                  aria-label="上一条（↑）"
+                  title="上一条（↑）"
+                  disabled={!canStepPrev}
+                  onClick={() => onStep(-1)}
+                >
+                  <ChevronUp size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-compact"
+                  aria-label="下一条（↓）"
+                  title="下一条（↓）"
+                  disabled={!canStepNext}
+                  onClick={() => onStep(1)}
+                >
+                  <ChevronDown size={15} />
+                </button>
+              </>
+            )}
+            {headerActions}
+            <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
               <X size={16} />
             </button>
-          </header>
-
-          <div className="overlay-body">
-            <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 18, minWidth: 0 }}>
-              {children}
-            </fieldset>
-            <InlineAlert message={error} />
           </div>
+        </header>
 
-          <footer className={`overlay-foot ${hideSave ? 'single-action' : 'elastic-bar'}`}>
-            <button
-              type="button"
-              className={`btn ${hideSave ? 'primary-action' : 'aux-action'}`}
-              disabled={busy}
-              onClick={onClose}
-            >
-              {hideSave ? '关闭' : cancelLabel}
-            </button>
-            {!hideSave && (
-              <button
-                type="submit"
-                className="btn btn-primary primary-action"
-                disabled={busy || disabled}
-              >
-                {busy ? '正在保存…' : saveLabel}
-              </button>
-            )}
-          </footer>
-        </form>
+        <div ref={bodyRef} className="overlay-body">
+          {children}
+        </div>
+
+        {footer && <footer className="overlay-foot">{footer}</footer>}
       </div>
     </div>,
     document.body,
@@ -362,11 +488,7 @@ export function Drawer({
 }
 
 /* ============================================================================
-   3. AlertDialog — Spec 2.4 irreversible destructive ops:
-      - Shows concrete quantified loss
-      - Blocks backdrop click
-      - Disables Esc key
-      - Explicit consequence button copy (NEVER "是/否")
+   3. AlertDialog — Irreversible destructive ops (blocks Esc & backdrop click)
    ============================================================================ */
 export function AlertDialog({
   open,
@@ -390,6 +512,7 @@ export function AlertDialog({
   const titleId = useId()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const openerRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!open) {
@@ -397,7 +520,8 @@ export function AlertDialog({
       setError('')
       return
     }
-    // Spec 2.4: Explicitly intercept & disable Escape key for irreversible AlertDialog
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
     const blockEsc = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
@@ -405,7 +529,13 @@ export function AlertDialog({
       }
     }
     window.addEventListener('keydown', blockEsc, true)
-    return () => window.removeEventListener('keydown', blockEsc, true)
+    return () => {
+      window.removeEventListener('keydown', blockEsc, true)
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
   }, [open])
 
   if (!open) return null
@@ -441,7 +571,7 @@ export function AlertDialog({
               </span>
               不可逆高危操作
             </p>
-            <h2 id={titleId} style={{ fontSize: 16.5 }}>{title}</h2>
+            <h2 id={titleId}>{title}</h2>
           </div>
         </header>
 
@@ -449,7 +579,7 @@ export function AlertDialog({
           <div className="page-banner-alert tone-bad" style={{ padding: '10px 12px' }}>
             <span style={{ fontWeight: 'var(--fw-medium)' }}>{lossSummary}</span>
           </div>
-          {description && <p style={{ fontSize: 13.5, color: 'var(--text-secondary)' }}>{description}</p>}
+          {description && <p style={{ fontSize: 'var(--fs-body)', color: 'var(--text-secondary)' }}>{description}</p>}
           <InlineAlert message={error} />
         </div>
 
@@ -468,7 +598,7 @@ export function AlertDialog({
 }
 
 /* ============================================================================
-   4. Popconfirm — Spec 2.2 anchored to trigger button with explicit action verbs
+   4. Popconfirm — Anchored low-risk quick confirmation
    ============================================================================ */
 export function Popconfirm({
   title,
@@ -556,7 +686,7 @@ export function Popconfirm({
             role="dialog"
             aria-label={title}
           >
-            <p style={{ fontSize: 13, fontWeight: 'var(--fw-medium)' }}>{title}</p>
+            <p style={{ fontSize: 'var(--fs-body)', fontWeight: 'var(--fw-medium)' }}>{title}</p>
             <div className="popconfirm-actions">
               <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setOpen(false)}>
                 {cancelLabel}
@@ -578,7 +708,7 @@ export function Popconfirm({
 }
 
 /* ============================================================================
-   5. ActionSheet (Mobile) — Spec 2.6 separated Cancel + red danger options
+   5. ActionSheet (Mobile) — Separated Cancel + red danger options
    ============================================================================ */
 export interface ActionSheetOption {
   label: string
@@ -601,6 +731,11 @@ export function ActionSheet({
   cancelLabel?: string
   onClose: () => void
 }) {
+  useEffect(() => {
+    if (!open) return
+    return acquireModalLock()
+  }, [open])
+
   if (!open) return null
   return createPortal(
     <div

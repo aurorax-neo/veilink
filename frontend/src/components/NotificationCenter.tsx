@@ -27,6 +27,7 @@ interface NoticeEntry {
   subtitle: string
   reasons: string[]
   targetPage: PageId
+  inspectId?: string
   actionLabel: string
 }
 
@@ -79,6 +80,7 @@ export function NotificationCenter() {
         subtitle,
         reasons,
         targetPage: node.role === 'server' ? 'servers' : 'clients',
+        inspectId: node.id,
         actionLabel: offline ? '去导出' : '排查',
       })
     }
@@ -117,8 +119,8 @@ export function NotificationCenter() {
         title: '版本兼容性提示',
         subtitle: versionWarning,
         reasons: ['版本告警'],
-        targetPage: 'settings',
-        actionLabel: '查看设置',
+        targetPage: 'about',
+        actionLabel: '查看版本',
       })
     }
 
@@ -248,7 +250,7 @@ export function NotificationCenter() {
           >
             <header className="notif-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <h2 style={{ fontSize: 14, fontWeight: 'var(--fw-semibold)' }}>{dict.common.notifications}</h2>
+                <h2 style={{ fontSize: 'var(--fs-body)', fontWeight: 'var(--fw-semibold)' }}>{dict.common.notifications}</h2>
                 {badgeCount > 0 ? (
                   <Badge text={`${badgeCount} 项待处理`} tone={hasError ? 'bad' : 'warn'} />
                 ) : (
@@ -316,7 +318,7 @@ export function NotificationCenter() {
                               type="button"
                               className="notif-action-link"
                               onClick={() => {
-                                navigate(item.targetPage)
+                                navigate(item.targetPage, item.inspectId ? { inspect: item.inspectId } : undefined)
                                 setNotificationsOpen(false)
                               }}
                             >

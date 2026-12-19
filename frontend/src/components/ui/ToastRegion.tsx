@@ -37,11 +37,11 @@ export function ToastRegion({
             <span
               className="inline-icon"
               aria-hidden="true"
-              style={{ color: item.bad ? 'var(--bad)' : 'var(--good)' }}
+              style={{ color: item.bad ? 'var(--bad)' : 'var(--good)', marginBlockStart: 2 }}
             >
               {item.bad ? <AlertCircle size={16} /> : <Check size={16} />}
             </span>
-            <span style={{ flex: 1 }}>{item.text}</span>
+            <span className="toast-pill-text">{item.text}</span>
             <button
               type="button"
               className="icon-btn icon-btn-compact"
@@ -57,7 +57,7 @@ export function ToastRegion({
       {snackbar && (
         <div className="snackbar-host" role="status" aria-live="polite">
           <div key={snackbar.id} className="snackbar-bar">
-            <span>{snackbar.text}</span>
+            <span className="toast-pill-text">{snackbar.text}</span>
             <button
               type="button"
               className="btn btn-sm btn-soft"
