@@ -10,6 +10,14 @@ import { Modal } from './ui/Overlays'
 type OnlineTab = 'docker' | 'binary' | 'prepare'
 type OfflineTab = 'docker' | 'docker-file' | 'binary' | 'json'
 
+function stripShellComments(raw: string): string {
+  return raw
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n')
+    .trim()
+}
+
 export function NodeOnboardingModal({
   node,
   onClose,
@@ -19,6 +27,19 @@ export function NodeOnboardingModal({
   onClose: () => void
   onExported?: (nodeId: string) => void
 }) {
+  const openSnapshotRef = useRef<{ id: string; name: string; exportedRevision: number } | null>(null)
+  if (!node) {
+    openSnapshotRef.current = null
+  } else if (!openSnapshotRef.current || openSnapshotRef.current.id !== node.id) {
+    openSnapshotRef.current = {
+      id: node.id,
+      name: node.name,
+      exportedRevision: node.exported_revision || 0,
+    }
+  }
+  const displayName = openSnapshotRef.current?.name || node?.name || ''
+  const initialExportedRev = openSnapshotRef.current?.exportedRevision || 0
+
   const nodeId = node?.id || ''
   const nodeEmbedded = Boolean(node?.embedded)
   const offlineMode = isOfflineNode(node)
@@ -111,7 +132,7 @@ export function NodeOnboardingModal({
     }
   }, [])
 
-  // Keyed strictly on primitive [nodeId, offlineMode, nodeEmbedded] — immune to parent 2s clock & SSE re-renders!
+  // Keyed strictly on primitive [nodeId, offlineMode, nodeEmbedded] — immune to parent 2s clock & SSE re-renders
   useEffect(() => {
     reqSeqRef.current += 1
     setOnlineResult(null)
@@ -141,19 +162,28 @@ export function NodeOnboardingModal({
     ? !offlineResult
       ? ''
       : offlineTab === 'docker-file'
-        ? `${offlineResult.prepare}\n# 将导出的 JSON 保存至 ${offlineResult.config_path} 后执行：\n${offlineResult.file_command}`
+        ? stripShellComments(`${offlineResult.prepare}\n${offlineResult.file_command}`)
         : offlineTab === 'binary'
-          ? `# 将导出的 JSON 保存至 /etc/veilink/offline-state.json 后执行：\n${offlineResult.binary_command}`
+          ? stripShellComments(offlineResult.binary_command)
           : offlineTab === 'json'
             ? offlineResult.state_json
-            : `${offlineResult.prepare}\n${offlineResult.command}`
+            : stripShellComments(`${offlineResult.prepare}\n${offlineResult.command}`)
     : !onlineResult
       ? ''
       : onlineTab === 'binary'
-        ? onlineResult.binary_command || onlineResult.offline_binary_command || ''
+        ? stripShellComments(onlineResult.binary_command || onlineResult.offline_binary_command || '')
         : onlineTab === 'prepare'
-          ? onlineResult.prepare || ''
-          : onlineResult.command
+          ? stripShellComments(onlineResult.prepare || '')
+          : stripShellComments(onlineResult.command)
+
+  const offlineHint =
+    offlineMode && offlineResult
+      ? offlineTab === 'docker-file'
+        ? `请先下载 JSON 配置文件并保存至 ${offlineResult.config_path}，再执行下方纯命令：`
+        : offlineTab === 'binary'
+          ? '请先下载 JSON 配置文件并保存至 /etc/veilink/offline-state.json，再执行下方纯命令：'
+          : ''
+      : ''
 
   const handleCopy = async () => {
     if (!activeCommand) return
@@ -182,12 +212,14 @@ export function NodeOnboardingModal({
     URL.revokeObjectURL(url)
   }
 
+  const shownRevision = offlineResult?.revision || initialExportedRev
+
   return (
     <Modal
       open={!!node}
       onClose={onClose}
       size="lg"
-      title={`${offlineMode ? '脱机独立部署' : '在线受控接入'} · ${node?.name || ''}`}
+      title={`${offlineMode ? '脱机独立部署' : '在线受控接入'} · ${displayName}`}
       hideSave
     >
       {offlineMode ? (
@@ -195,8 +227,8 @@ export function NodeOnboardingModal({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <Badge text="脱机独立模式" tone="info" dot />
-              {(offlineResult?.revision || node?.exported_revision) ? (
-                <Badge text={`已导出修订 r${offlineResult?.revision || node?.exported_revision}`} tone="good" />
+              {shownRevision ? (
+                <Badge text={`已导出修订 r${shownRevision}`} tone="good" />
               ) : null}
               <span className="cell-sub">不连接 Hub · 不轮询心跳</span>
             </div>
@@ -253,6 +285,8 @@ export function NodeOnboardingModal({
               </button>
             </div>
 
+            {offlineHint && <span className="field-help">{offlineHint}</span>}
+
             <textarea
               className="mono ltr-force"
               value={activeCommand}
@@ -260,7 +294,7 @@ export function NodeOnboardingModal({
               readOnly
               rows={7}
               spellCheck={false}
-              style={{ fontSize: 12.5, lineHeight: 1.5 }}
+              style={{ fontSize: 'var(--fs-caption)', lineHeight: 1.5 }}
               onClick={(e) => e.currentTarget.select()}
             />
           </div>
@@ -345,7 +379,7 @@ export function NodeOnboardingModal({
               readOnly
               rows={6}
               spellCheck={false}
-              style={{ fontSize: 12.5, lineHeight: 1.5 }}
+              style={{ fontSize: 'var(--fs-caption)', lineHeight: 1.5 }}
               onClick={(e) => e.currentTarget.select()}
             />
           </div>

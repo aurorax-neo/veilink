@@ -39,25 +39,56 @@ import {
   tunnelEntryLabel,
   tunnelSummaryText,
 } from '../format'
+import { cycleSort, sortRows, type SortState } from '../lib/tableSort'
 import { registerPageRefresh } from '../pageRefresh'
 import { stream } from '../stream'
 import type { Node } from '../types'
-import { NodeEditorDrawer } from '../components/NodeEditorDrawer'
+import { NodeEditorModal } from '../components/NodeEditorModal'
 import { NodeOnboardingModal } from '../components/NodeOnboardingModal'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { Dropdown, PageHeaderActions, Segmented } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, Modal, Popconfirm } from '../components/ui/Overlays'
+import { Dropdown, PageHeaderActions, PageTabBar } from '../components/ui/Controls'
+import { ActionSheet, AlertDialog, InspectorDrawer, Modal, Popconfirm } from '../components/ui/Overlays'
+import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
+import { SkeletonTable } from '../components/ui/Skeleton'
 
 type NodeFilter = 'all' | 'online' | 'offline' | 'attention' | 'disabled'
+type NodeSortKey = 'name' | 'status' | 'mappings' | 'revision'
+
+function statusRank(node: Node, nowMs: number): number {
+  if (node.revoked) return 0
+  if (node.disabled) return 1
+  if (node.error && !isOfflineNode(node)) return 2
+  if (needsAttention(node, nowMs)) return 3
+  if (isOfflineNode(node)) return 4
+  if (heartbeatOnline(node, nowMs)) return 5
+  return 2
+}
 
 export function NodesView({ role }: { role: 'server' | 'client' }) {
-  const { nodes, mappings, loaded, loading, error, reload, reloadNode, upsertNode, removeNodeLocal, toast, showSnackbar, dict } = useConsole()
+  const {
+    nodes,
+    mappings,
+    loaded,
+    loading,
+    error,
+    reload,
+    reloadNode,
+    upsertNode,
+    removeNodeLocal,
+    inspectId,
+    setInspectId,
+    toast,
+    showSnackbar,
+    dict,
+  } = useConsole()
   const isServer = role === 'server'
   const roleLabel = isServer ? '公网网关' : '内网节点'
 
   const [filter, setFilter] = useState<NodeFilter>('all')
   const [query, setQuery] = useState('')
-  const [selectedId, setSelectedId] = useState('')
+  const [sort, setSort] = useState<SortState<NodeSortKey>>({ key: null, dir: null })
+  const [pageIndex, setPageIndex] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [now, setNow] = useState(() => serverNowMs())
 
   const [editorOpen, setEditorOpen] = useState(false)
@@ -78,10 +109,15 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
   editorOpenRef.current = editorOpen
 
   useEffect(() => {
-    setSelectedId('')
     setFilter('all')
     setQuery('')
+    setSort({ key: null, dir: null })
+    setPageIndex(1)
   }, [role])
+
+  useEffect(() => {
+    setPageIndex(1)
+  }, [filter, query, sort.key, sort.dir, pageSize])
 
   useEffect(() => {
     activeRef.current = true
@@ -163,22 +199,84 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
     return String(num)
   }, [roleNodes])
 
-  const rows = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    const currentNow = Math.max(now, serverNowMs())
-    return roleNodes
-      .filter((n) => {
-        if (filter === 'online' && (n.disabled || isOfflineNode(n) || !heartbeatOnline(n, currentNow))) return false
-        if (filter === 'offline' && !isOfflineNode(n)) return false
-        if (filter === 'attention' && !needsAttention(n, currentNow)) return false
-        if (filter === 'disabled' && !n.disabled && !n.revoked) return false
-        if (!q) return true
-        return [n.name, n.id, n.address, n.error, isOfflineNode(n) ? 'offline 脱机' : 'online 在线', tunnelSummaryText(n)].join(' ').toLowerCase().includes(q)
-      })
-      .sort((a, b) => Number(needsAttention(b, currentNow)) - Number(needsAttention(a, currentNow)) || byNameAndId(a, b))
-  }, [roleNodes, filter, query, now])
+  const renderNow = Math.max(now, serverNowMs())
 
-  const selectedNode = useMemo(() => roleNodes.find((n) => n.id === selectedId) || null, [roleNodes, selectedId])
+  const mappingCountByNode = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const m of mappings) {
+      const nid = isServer ? m.server_id : m.client_id
+      map.set(nid, (map.get(nid) || 0) + 1)
+    }
+    return map
+  }, [mappings, isServer])
+
+  const tabCounts = useMemo(() => {
+    let online = 0
+    let offline = 0
+    let attention = 0
+    let disabled = 0
+    for (const n of roleNodes) {
+      if (!n.disabled && !isOfflineNode(n) && heartbeatOnline(n, renderNow)) online += 1
+      if (isOfflineNode(n)) offline += 1
+      if (needsAttention(n, renderNow)) attention += 1
+      if (n.disabled || n.revoked) disabled += 1
+    }
+    return { all: roleNodes.length, online, offline, attention, disabled }
+  }, [roleNodes, renderNow])
+
+  const filteredRows = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    const filtered = roleNodes.filter((n) => {
+      if (filter === 'online' && (n.disabled || isOfflineNode(n) || !heartbeatOnline(n, renderNow))) return false
+      if (filter === 'offline' && !isOfflineNode(n)) return false
+      if (filter === 'attention' && !needsAttention(n, renderNow)) return false
+      if (filter === 'disabled' && !n.disabled && !n.revoked) return false
+      if (!q) return true
+      return [n.name, n.id, n.address, n.error, isOfflineNode(n) ? 'offline 脱机' : 'online 在线', tunnelSummaryText(n)]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    })
+
+    const fallback = (a: Node, b: Node) => Number(needsAttention(b, renderNow)) - Number(needsAttention(a, renderNow)) || byNameAndId(a, b)
+    return sortRows(
+      filtered,
+      sort,
+      {
+        name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+        status: (a, b) => statusRank(a, renderNow) - statusRank(b, renderNow),
+        mappings: (a, b) => (mappingCountByNode.get(a.id) || 0) - (mappingCountByNode.get(b.id) || 0),
+        revision: (a, b) => (a.desired_revision || 0) - (b.desired_revision || 0),
+      },
+      fallback,
+    )
+  }, [roleNodes, filter, query, renderNow, sort, mappingCountByNode])
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize))
+  const safePage = Math.min(pageIndex, totalPages)
+  const pageRows = useMemo(
+    () => filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredRows, safePage, pageSize],
+  )
+
+  // Gracefully ignore unknown ?inspect= IDs (Review Focus #1)
+  const selectedNode = useMemo(
+    () => (inspectId ? roleNodes.find((n) => n.id === inspectId) || null : null),
+    [roleNodes, inspectId],
+  )
+  const selectedPageIndex = useMemo(
+    () => (selectedNode ? pageRows.findIndex((n) => n.id === selectedNode.id) : -1),
+    [pageRows, selectedNode],
+  )
+
+  const stepInspect = useCallback(
+    (delta: -1 | 1) => {
+      if (selectedPageIndex < 0) return
+      const next = pageRows[selectedPageIndex + delta]
+      if (next) setInspectId(next.id)
+    },
+    [pageRows, selectedPageIndex, setInspectId],
+  )
 
   const nodeMappings = useCallback(
     (id: string) => mappings.filter((m) => (isServer ? m.server_id === id : m.client_id === id)),
@@ -194,7 +292,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
     [mappings, nodes],
   )
 
-  // Spec 2.4: Reversible enable/disable executes directly + shows bottom Undo Snackbar!
   const toggleDisabled = async (node: Node) => {
     if (node.revoked) return
     const nextDisabled = !node.disabled
@@ -253,7 +350,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
     } else {
       await api(path, 'DELETE')
       removeNodeLocal(node.id)
-      if (selectedId === node.id) setSelectedId('')
+      if (inspectId === node.id) setInspectId('')
       toast(`已永久删除「${node.name}」。`)
     }
     void reload({ silent: true }).catch(() => {})
@@ -285,7 +382,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
   if (!loaded && loading) {
     return (
       <div className="panel">
-        <EmptyState title="正在加载节点列表…" />
+        <SkeletonTable rows={6} cols={isServer ? 6 : 5} />
       </div>
     )
   }
@@ -298,11 +395,9 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
     )
   }
 
-  const renderNow = Math.max(now, serverNowMs())
-
   const tablePane = (
     <div>
-      {rows.length === 0 ? (
+      {filteredRows.length === 0 ? (
         <EmptyState
           icon={isServer ? <Server size={20} /> : <Laptop size={20} />}
           title={dict.nodes.noNodes}
@@ -326,32 +421,55 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>{roleLabel}</th>
-                  <th>在线状态</th>
+                  <th>
+                    <SortHeaderButton
+                      label={roleLabel}
+                      activeDir={sort.key === 'name' ? sort.dir : null}
+                      onClick={() => setSort((s) => cycleSort(s, 'name'))}
+                    />
+                  </th>
+                  <th>
+                    <SortHeaderButton
+                      label="在线状态"
+                      activeDir={sort.key === 'status' ? sort.dir : null}
+                      onClick={() => setSort((s) => cycleSort(s, 'status'))}
+                    />
+                  </th>
                   {isServer && <th>隧道协议栈</th>}
-                  <th>映射</th>
-                  <th>配置同步</th>
-                  <th style={{ textAlign: 'end' }}>操作</th>
+                  <th>
+                    <SortHeaderButton
+                      label="映射"
+                      activeDir={sort.key === 'mappings' ? sort.dir : null}
+                      onClick={() => setSort((s) => cycleSort(s, 'mappings'))}
+                    />
+                  </th>
+                  <th>
+                    <SortHeaderButton
+                      label="配置同步"
+                      activeDir={sort.key === 'revision' ? sort.dir : null}
+                      onClick={() => setSort((s) => cycleSort(s, 'revision'))}
+                    />
+                  </th>
+                  <th className="sticky-col-end" style={{ textAlign: 'end' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((node) => {
+                {pageRows.map((node) => {
                   const offline = isOfflineNode(node)
                   const st = presence(node, renderNow)
                   const rev = revisionState(node)
-                  const mCount = nodeMappings(node.id).length
+                  const mCount = mappingCountByNode.get(node.id) || 0
                   const fb = feedbackMap[node.id]
-                  const isSelected = selectedId === node.id
+                  const isSelected = selectedNode?.id === node.id
                   const isBusyRefresh = refreshingIds.has(node.id)
                   return (
-                    <tr key={node.id} className={isSelected ? 'is-selected' : ''}>
+                    <tr
+                      key={node.id}
+                      className={`is-clickable ${isSelected ? 'is-selected' : ''}`.trim()}
+                      onClick={() => setInspectId(isSelected ? '' : node.id)}
+                    >
                       <td className="cell-nowrap">
-                        <button
-                          type="button"
-                          className="node-cell-trigger"
-                          aria-expanded={isSelected}
-                          onClick={() => setSelectedId((curr) => (curr === node.id ? '' : node.id))}
-                        >
+                        <div className="node-cell-trigger">
                           <span className="cell-inline-nowrap">
                             <span className="node-name">{node.name}</span>
                             {node.embedded && <Badge text="内置" tone="accent" className="badge-sm" />}
@@ -360,12 +478,12 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                           <span className="cell-sub mono ltr-force tabular cell-nowrap">
                             {offline ? '独立运行' : node.software_version || '未上报版本'} · {node.id.slice(0, 12)}
                           </span>
-                        </button>
+                        </div>
                       </td>
 
                       <td className="cell-nowrap">
                         <div className="status-cell">
-                          <div className="status-inline-row">
+                          <div className="status-inline-row" onClick={(e) => e.stopPropagation()}>
                             <Tooltip
                               content={
                                 offline
@@ -443,7 +561,10 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                                   <button
                                     type="button"
                                     className="protocol-stack-more"
-                                    onClick={() => setSelectedId(node.id)}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setInspectId(node.id)
+                                    }}
                                   >
                                     +{hiddenCount} 个协议入口 · 点击查看全部
                                   </button>
@@ -468,7 +589,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                         </Tooltip>
                       </td>
 
-                      <td>
+                      <td className="sticky-col-end" onClick={(e) => e.stopPropagation()}>
                         <div className="row-actions">
                           {!node.embedded && (
                             <button
@@ -514,7 +635,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                                 id: 'inspect',
                                 label: '查看节点详情',
                                 icon: <Server size={14} />,
-                                onSelect: () => setSelectedId(node.id),
+                                onSelect: () => setInspectId(node.id),
                               },
                               ...(role === 'client'
                                 ? [
@@ -570,24 +691,24 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
             </table>
           </div>
 
-          {/* Dedicated Touch-Friendly Mobile Cards (<= 640px) */}
+          {/* Mobile Card List (<= 640px) */}
           <div className="mobile-cards" role="list" aria-label={`${roleLabel}卡片列表`}>
-            {rows.map((node) => {
+            {pageRows.map((node) => {
               const offline = isOfflineNode(node)
               const st = presence(node, renderNow)
               const rev = revisionState(node)
-              const mCount = nodeMappings(node.id).length
-              const isSelected = selectedId === node.id
+              const mCount = mappingCountByNode.get(node.id) || 0
+              const isSelected = selectedNode?.id === node.id
               return (
                 <article key={node.id} className={`mobile-card ${isSelected ? 'is-selected' : ''}`} role="listitem">
                   <div className="mobile-card-head">
                     <button
                       type="button"
                       className="node-cell-trigger"
-                      onClick={() => setSelectedId((curr) => (curr === node.id ? '' : node.id))}
+                      onClick={() => setInspectId(isSelected ? '' : node.id)}
                     >
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="node-name" style={{ fontSize: 15 }}>{node.name}</span>
+                        <span className="node-name">{node.name}</span>
                         {node.embedded && <Badge text="内置" tone="accent" />}
                         {offline && <Badge text="脱机模式" tone="info" />}
                       </span>
@@ -600,36 +721,34 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
                   <div className="mobile-card-meta">
                     {isServer && (
-                      <>
-                        {(() => {
-                          const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
-                          const isMulti = activeEntries.length > 1
-                          return (
-                            <div className="protocol-stack-list">
-                              {activeEntries.map((entry) => {
-                                const ep = tunnelEntryEndpoints(node, entry).find((x) => x.enabled)
-                                const epText = ep
-                                  ? endpoint(ep.host, ep.port)
-                                  : node.address
-                                    ? endpoint(node.address, entry.tunnel?.listen_port || node.port)
-                                    : ''
-                                const label = entry.name?.trim()
-                                return (
-                                  <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
-                                    <div className="protocol-stack-main">
-                                      {tunnelCompactBadges(entry.tunnel).map((b) => (
-                                        <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
-                                      ))}
-                                      {label && <span className="protocol-stack-name">{label}</span>}
-                                    </div>
-                                    {epText && <code className="protocol-stack-ep ltr-force tabular">{epText}</code>}
+                      (() => {
+                        const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+                        const isMulti = activeEntries.length > 1
+                        return (
+                          <div className="protocol-stack-list">
+                            {activeEntries.map((entry) => {
+                              const ep = tunnelEntryEndpoints(node, entry).find((x) => x.enabled)
+                              const epText = ep
+                                ? endpoint(ep.host, ep.port)
+                                : node.address
+                                  ? endpoint(node.address, entry.tunnel?.listen_port || node.port)
+                                  : ''
+                              const label = entry.name?.trim()
+                              return (
+                                <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
+                                  <div className="protocol-stack-main">
+                                    {tunnelCompactBadges(entry.tunnel).map((b) => (
+                                      <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
+                                    ))}
+                                    {label && <span className="protocol-stack-name">{label}</span>}
                                   </div>
-                                )
-                              })}
-                            </div>
-                          )
-                        })()}
-                      </>
+                                  {epText && <code className="protocol-stack-ep ltr-force tabular">{epText}</code>}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )
+                      })()
                     )}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                       <span className="cell-sub tabular">关联映射 {mCount} 条</span>
@@ -674,6 +793,14 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
               )
             })}
           </div>
+
+          <Pagination
+            total={filteredRows.length}
+            page={safePage}
+            pageSize={pageSize}
+            onPageChange={setPageIndex}
+            onPageSizeChange={setPageSize}
+          />
         </>
       )}
     </div>
@@ -748,7 +875,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 13 }}>{tunnelEntryLabel(entry, selectedNode.port)}</strong>
+                    <strong style={{ fontSize: 'var(--fs-body)' }}>{tunnelEntryLabel(entry, selectedNode.port)}</strong>
                     {tunnelConfigBadges(entry.tunnel).map((b) => (
                       <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
                     ))}
@@ -759,7 +886,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                   本地监听：{endpoint(entry.tunnel?.listen_host || '127.0.0.1', entry.tunnel?.listen_port || 0)}
                 </div>
                 {eps.map((ep) => (
-                  <div key={ep.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+                  <div key={ep.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 'var(--fs-caption)' }}>
                     <span>{ep.name}</span>
                     <code className="ltr-force tabular">{endpoint(ep.host, ep.port)}</code>
                   </div>
@@ -778,7 +905,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
               disabled={selectedNode.revoked || selectedNode.disabled || !effectiveSources(selectedNode).length}
               onClick={() => {
                 const target = selectedNode
-                setSelectedId('')
+                setInspectId('')
                 setConfigNode(target)
               }}
             >
@@ -790,7 +917,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
             <span className="cell-sub">当前未通过端口映射关联可用公网网关。</span>
           ) : (
             effectiveSources(selectedNode).map((srv) => (
-              <div key={srv.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 13 }}>
+              <div key={srv.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 'var(--fs-body)' }}>
                 <span>{srv.name}</span>
                 <code className="cell-sub ltr-force">{endpoint(srv.address, srv.port)}</code>
               </div>
@@ -798,62 +925,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
           )}
         </div>
       )}
-
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          disabled={selectedNode.revoked}
-          onClick={() => {
-            const target = selectedNode
-            setSelectedId('')
-            setEditingNode(target)
-            setEditorOpen(true)
-          }}
-        >
-          <Edit3 size={14} />
-          <span>编辑配置</span>
-        </button>
-        {!selectedNode.embedded && (
-          <button
-            type="button"
-            className="btn btn-sm btn-soft"
-            disabled={selectedNode.revoked}
-            onClick={() => {
-              const target = selectedNode
-              setSelectedId('')
-              setOnboardingNode(target)
-            }}
-          >
-            {isOfflineNode(selectedNode) ? <Download size={14} /> : <QrCode size={14} />}
-            <span>{isOfflineNode(selectedNode) ? '导出脱机配置' : '快捷接入'}</span>
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={selectedNode.revoked}
-          onClick={() => void toggleDisabled(selectedNode)}
-        >
-          <Power size={14} />
-          <span>{selectedNode.disabled ? '启用' : '停用'}</span>
-        </button>
-        {!selectedNode.embedded && !isOfflineNode(selectedNode) && (
-          <button
-            type="button"
-            className="btn btn-sm btn-danger-ghost"
-            disabled={selectedNode.revoked}
-            onClick={() => {
-              const target = selectedNode
-              setSelectedId('')
-              setDangerAction({ node: target, kind: 'revoke' })
-            }}
-          >
-            <ShieldOff size={14} />
-            <span>吊销凭据</span>
-          </button>
-        )}
-      </div>
     </div>
   ) : null
 
@@ -873,20 +944,20 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         </button>
       </PageHeaderActions>
 
-      <div className="toolbar">
-        <Segmented<NodeFilter>
-          ariaLabel="节点状态筛选"
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { value: 'all', label: `${dict.common.all} (${roleNodes.length})` },
-            { value: 'online', label: dict.common.online },
-            { value: 'offline', label: '脱机独立' },
-            { value: 'attention', label: dict.common.attention },
-            { value: 'disabled', label: dict.common.disabled },
-          ]}
-        />
+      <PageTabBar<NodeFilter>
+        ariaLabel="节点状态筛选"
+        value={filter}
+        onChange={setFilter}
+        options={[
+          { value: 'all', label: dict.common.all, count: tabCounts.all },
+          { value: 'online', label: dict.common.online, count: tabCounts.online },
+          { value: 'offline', label: '脱机独立', count: tabCounts.offline },
+          { value: 'attention', label: dict.common.attention, count: tabCounts.attention },
+          { value: 'disabled', label: dict.common.disabled, count: tabCounts.disabled },
+        ]}
+      />
 
+      <div className="toolbar">
         <div className="toolbar-search">
           <Search size={15} className="toolbar-search-icon" />
           <input
@@ -901,17 +972,79 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
 
       <div className="panel">{tablePane}</div>
 
-      <Modal
+      <InspectorDrawer
         open={!!selectedNode}
-        onClose={() => setSelectedId('')}
-        size="md"
-        title={selectedNode ? `${roleLabel}详情 · ${selectedNode.name}` : ''}
-        hideSave
+        onClose={() => setInspectId('')}
+        kicker={roleLabel}
+        title={selectedNode?.name || ''}
+        resetScrollKey={selectedNode?.id}
+        onStep={selectedPageIndex >= 0 ? stepInspect : undefined}
+        canStepPrev={selectedPageIndex > 0}
+        canStepNext={selectedPageIndex >= 0 && selectedPageIndex < pageRows.length - 1}
+        footer={
+          selectedNode ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={selectedNode.revoked}
+                onClick={() => {
+                  const target = selectedNode
+                  setInspectId('')
+                  setEditingNode(target)
+                  setEditorOpen(true)
+                }}
+              >
+                <Edit3 size={14} />
+                <span>编辑配置</span>
+              </button>
+              {!selectedNode.embedded && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-soft"
+                  disabled={selectedNode.revoked}
+                  onClick={() => {
+                    const target = selectedNode
+                    setInspectId('')
+                    setOnboardingNode(target)
+                  }}
+                >
+                  {isOfflineNode(selectedNode) ? <Download size={14} /> : <QrCode size={14} />}
+                  <span>{isOfflineNode(selectedNode) ? '导出脱机配置' : '快捷接入'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={selectedNode.revoked}
+                onClick={() => void toggleDisabled(selectedNode)}
+              >
+                <Power size={14} />
+                <span>{selectedNode.disabled ? '启用' : '停用'}</span>
+              </button>
+              {!selectedNode.embedded && !isOfflineNode(selectedNode) && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger-ghost"
+                  disabled={selectedNode.revoked}
+                  onClick={() => {
+                    const target = selectedNode
+                    setInspectId('')
+                    setDangerAction({ node: target, kind: 'revoke' })
+                  }}
+                >
+                  <ShieldOff size={14} />
+                  <span>吊销凭据</span>
+                </button>
+              )}
+            </div>
+          ) : undefined
+        }
       >
         {inspectorContent}
-      </Modal>
+      </InspectorDrawer>
 
-      <NodeEditorDrawer
+      <NodeEditorModal
         open={editorOpen}
         role={role}
         node={editingNode}
@@ -926,7 +1059,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         onExported={handleOnboardingExported}
       />
 
-      {/* Mobile ActionSheet (Spec 2.6) */}
       <ActionSheet
         open={!!mobileSheetNode}
         title={mobileSheetNode ? `${roleLabel} · ${mobileSheetNode.name}` : undefined}
@@ -937,7 +1069,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                 {
                   label: '查看详情与遥测',
                   icon: <Server size={16} />,
-                  onSelect: () => setSelectedId(mobileSheetNode.id),
+                  onSelect: () => setInspectId(mobileSheetNode.id),
                 },
                 {
                   label: '编辑配置',
@@ -990,7 +1122,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         }
       />
 
-      {/* Irreversible AlertDialog (Spec 2.4 — blocks backdrop & Esc, quantifies loss) */}
       <AlertDialog
         open={!!dangerAction}
         onClose={() => setDangerAction(null)}
@@ -1000,15 +1131,10 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
             ? `吊销后「${dangerAction.node.name}」将失去控制面认证权限。`
             : `将删除「${dangerAction?.node.name || ''}」及关联的 ${dangerAction ? nodeMappings(dangerAction.node.id).length : 0} 条映射。`
         }
-        confirmLabel={
-          dangerAction?.kind === 'revoke'
-            ? '确认吊销'
-            : `确认删除`
-        }
+        confirmLabel={dangerAction?.kind === 'revoke' ? '确认吊销' : '确认删除'}
         onConfirm={commitDanger}
       />
 
-      {/* Client Effective Derived Config Modal (lg: 720px) */}
       <Modal
         open={!!configNode}
         onClose={() => setConfigNode(null)}

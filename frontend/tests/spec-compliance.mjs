@@ -269,7 +269,7 @@ test('Transport badges avoid neutral surface collision and offline nodes suppres
   const tokens = read('../src/styles/tokens.css')
   const css = read('../src/styles/app.css')
   const onboarding = read('../src/components/NodeOnboardingModal.tsx')
-  const editor = read('../src/components/NodeEditorDrawer.tsx')
+  const editor = read('../src/components/NodeEditorModal.tsx')
 
   assert.match(tokens, /--info-soft:/)
   assert.match(tokens, /--badge-neutral-bg:/)
@@ -331,7 +331,7 @@ test('Transport badges avoid neutral surface collision and offline nodes suppres
 
 test('Modals and Drawers stay flicker-free under 2s clock ticks and SSE node updates', () => {
   const onboarding = read('../src/components/NodeOnboardingModal.tsx')
-  const editor = read('../src/components/NodeEditorDrawer.tsx')
+  const editor = read('../src/components/NodeEditorModal.tsx')
   const overlays = read('../src/components/ui/Overlays.tsx')
   const cmdk = read('../src/components/ui/CommandPalette.tsx')
   const tour = read('../src/components/ui/Tour.tsx')
@@ -355,7 +355,7 @@ test('Modals and Drawers stay flicker-free under 2s clock ticks and SSE node upd
 })
 
 test('Server clock calibration eliminates false clock-ahead warnings and all edit dialogs use centered Modal', () => {
-  const editor = read('../src/components/NodeEditorDrawer.tsx')
+  const editor = read('../src/components/NodeEditorModal.tsx')
   const proxies = read('../src/views/ProxiesView.tsx')
   const nodesView = read('../src/views/NodesView.tsx')
 
@@ -474,8 +474,8 @@ test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients a
   assert.doesNotMatch(proxiesView, /saveMapping[\s\S]*?await reload\(\)/)
   assert.doesNotMatch(proxiesView, /kpi-bar/)
 
-  const nodeEditor = read('../src/components/NodeEditorDrawer.tsx')
-  assert.match(nodeEditor, /export const NodeEditorDrawer = memo\(/)
+  const nodeEditor = read('../src/components/NodeEditorModal.tsx')
+  assert.match(nodeEditor, /export const NodeEditorModal = memo\(/)
 
   const css = read('../src/styles/app.css')
   assert.doesNotMatch(css, /\.overlay-backdrop::before\s*\{[\s\S]*?backdrop-filter:/)
@@ -546,4 +546,31 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(topo, /<InspectorDrawer\b/)
   assert.match(topo, /max-width:\s*768px/)
   assert.match(topo, />\s*8/, 'TopologyCanvas must collapse healthy node groups when count > 8')
+})
+
+test('NodesView uses PageTabBar, 3-state sort, Pagination, SkeletonTable, InspectorDrawer, centered NodeEditorModal with Checkbox/numeric ports, and pure-copy Onboarding', () => {
+  const nodesView = read('../src/views/NodesView.tsx')
+  const editor = read('../src/components/NodeEditorModal.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+
+  assert.throws(() => read('../src/components/NodeEditorDrawer.tsx'), /ENOENT/, 'Legacy NodeEditorDrawer.tsx must be removed after rename to NodeEditorModal.tsx')
+  assert.match(editor, /<Modal[\s\S]*isForm[\s\S]*dirty=/)
+  assert.doesNotMatch(editor, /<Drawer\b/)
+  assert.doesNotMatch(editor, /<Switch\b/, 'NodeEditorModal save-button form must use Checkbox instead of Switch')
+  assert.match(editor, /<Checkbox\b/)
+  assert.match(editor, /inputMode="numeric"/)
+
+  assert.match(nodesView, /<PageTabBar/)
+  assert.doesNotMatch(nodesView, /<Segmented<NodeFilter>/)
+  assert.match(nodesView, /<Pagination\b/)
+  assert.match(nodesView, /sortRows/)
+  assert.match(nodesView, /cycleSort/)
+  assert.match(nodesView, /<SkeletonTable/)
+  assert.match(nodesView, /<InspectorDrawer\b/)
+  assert.match(nodesView, /inspectId/)
+  assert.match(nodesView, /setInspectId/)
+  assert.match(nodesView, /sticky-col-end/)
+
+  assert.match(onboarding, /openSnapshotRef/)
+  assert.doesNotMatch(onboarding, /# 将导出的 JSON/, 'Copied onboarding commands must never embed # comment lines')
 })

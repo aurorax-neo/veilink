@@ -22,7 +22,7 @@ import {
 } from '../lib/nodePayload'
 import type { ConnectEndpoint, Node } from '../types'
 import { Badge, InlineAlert } from './ui/Badge'
-import { Collapsible, SecretField, Segmented, Select, Switch } from './ui/Controls'
+import { Checkbox, Collapsible, SecretField, Segmented, Select } from './ui/Controls'
 import { Modal } from './ui/Overlays'
 
 type PEMField = 'cert' | 'key' | 'ca'
@@ -39,7 +39,7 @@ function emptyUploadState(): UploadStateMap {
   }
 }
 
-export const NodeEditorDrawer = memo(function NodeEditorDrawer({
+export const NodeEditorModal = memo(function NodeEditorModal({
   open,
   role,
   node,
@@ -70,6 +70,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   const [uploadsById, setUploadsById] = useState<Record<string, UploadStateMap>>({})
 
   const genRevRef = useRef(0)
+  const initialSnapshotRef = useRef('')
   const nodeRef = useRef(node)
   nodeRef.current = node
   const defaultNameRef = useRef(defaultName)
@@ -80,6 +81,11 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
     if (!sessionKey) return
     const targetNode = nodeRef.current
     const fresh = nodeToMultiDraft(targetNode || undefined, defaultNameRef.current)
+    initialSnapshotRef.current = JSON.stringify({
+      meta: fresh.meta,
+      sharedEndpoints: fresh.sharedEndpoints,
+      tunnels: fresh.tunnels,
+    })
     setMeta(fresh.meta)
     setSharedEndpoints(fresh.sharedEndpoints)
     setTunnels(fresh.tunnels)
@@ -373,12 +379,17 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
   }
 
   const enabledTunnelCount = tunnels.filter((t) => t.enabled).length
+  const isDirty = useMemo(() => {
+    if (!open || !initialSnapshotRef.current) return false
+    return JSON.stringify({ meta, sharedEndpoints, tunnels }) !== initialSnapshotRef.current
+  }, [open, meta, sharedEndpoints, tunnels])
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       isForm
+      dirty={isDirty}
       size={isServer ? 'lg' : 'md'}
       title={`${meta.id ? '编辑' : '新建'}${isServer ? '公网网关' : '内网节点'}`}
       saveLabel={meta.id ? '保存' : '创建'}
@@ -503,7 +514,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                 </div>
                 {sharedEndpoints.length > 1 && (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <Switch
+                    <Checkbox
                       checked={ep.enabled}
                       label="启用此公网地址"
                       onChange={(checked) =>
@@ -589,7 +600,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                   </div>
                   {tunnels.length > 1 && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingBottom: 4 }}>
-                      <Switch
+                      <Checkbox
                         checked={activeEntry.enabled}
                         disabled={activeEntry.enabled && enabledTunnelCount <= 1}
                         label="启用此协议"
@@ -623,17 +634,17 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                 <div className="field">
                   <label className="field-label" htmlFor="node-listen-port">
                     <span>本地监听端口</span>
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>{tunnelDraftNet(draft).toUpperCase()}</span>
+                    <span className="mono" style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-muted)' }}>{tunnelDraftNet(draft).toUpperCase()}</span>
                   </label>
                   <input
                     id="node-listen-port"
                     className="mono tabular ltr-force"
-                    type="number"
-                    min={1}
-                    max={65535}
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
                     required
                     value={draft.listenPort}
-                    onChange={(e) => updateDraft('listenPort', e.target.value)}
+                    onChange={(e) => updateDraft('listenPort', e.target.value.replace(/[^\d]/g, ''))}
                   />
                 </div>
               </div>
@@ -738,16 +749,18 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                           <label className="field-label">外部连接端口</label>
                           <input
                             className="mono tabular ltr-force"
-                            type="number"
-                            min={1}
-                            max={65535}
-                            value={ep.port}
-                            onChange={(e) =>
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={ep.port || ''}
+                            onChange={(e) => {
+                              const digits = e.target.value.replace(/[^\d]/g, '')
+                              const nextPort = digits ? Number(digits) : 0
                               updateActiveEntry((item) => ({
                                 ...item,
-                                customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, port: Number(e.target.value) } : ce)),
+                                customEndpoints: item.customEndpoints.map((ce, i) => (i === idx ? { ...ce, port: nextPort } : ce)),
                               }))
-                            }
+                            }}
                           />
                         </div>
                       </div>
@@ -767,7 +780,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <Switch
+                        <Checkbox
                           checked={ep.enabled}
                           label="启用此入口"
                           onChange={(checked) =>
@@ -1187,7 +1200,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                   </div>
                 </div>
 
-                <Switch
+                <Checkbox
                   checked={draft.xhttpTLS}
                   disabled={draft.security === 'reality'}
                   label="Client 连接地址使用 HTTPS"
@@ -1245,7 +1258,7 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                     </div>
                   </div>
 
-                  <Switch checked={draft.xhttpPaddingObfs} label="自定义填充位置与方法" onChange={(v) => updateDraft('xhttpPaddingObfs', v)} />
+                  <Checkbox checked={draft.xhttpPaddingObfs} label="自定义填充位置与方法" onChange={(v) => updateDraft('xhttpPaddingObfs', v)} />
                   {draft.xhttpPaddingObfs && (
                     <div className="form-grid-2">
                       <div className="field">
@@ -1460,9 +1473,9 @@ export const NodeEditorDrawer = memo(function NodeEditorDrawer({
                   </div>
 
                   {(effXhttpMode === 'stream-up' || effXhttpMode === 'stream-one') && (
-                    <Switch checked={draft.xhttpNoGRPCHeader} label="流式上行不发送 application/grpc 头" onChange={(v) => updateDraft('xhttpNoGRPCHeader', v)} />
+                    <Checkbox checked={draft.xhttpNoGRPCHeader} label="流式上行不发送 application/grpc 头" onChange={(v) => updateDraft('xhttpNoGRPCHeader', v)} />
                   )}
-                  <Switch checked={draft.xhttpNoSSEHeader} label="下行不发送 text/event-stream 头" onChange={(v) => updateDraft('xhttpNoSSEHeader', v)} />
+                  <Checkbox checked={draft.xhttpNoSSEHeader} label="下行不发送 text/event-stream 头" onChange={(v) => updateDraft('xhttpNoSSEHeader', v)} />
                 </Collapsible>
               </div>
             )}
