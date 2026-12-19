@@ -1,0 +1,11 @@
+---
+description: Hard UI rule forbidding all side slide-over pages and drawers (both edit and read-only detail views)
+alwaysApply: true
+---
+
+# No Side Drawers or Slide-Over Pages
+
+- **NEVER** create or use right-side or left-side slide-over pages, drawers, or side inspector panels (`Drawer`, `InspectorDrawer`, slide-over detail sheets) for **any** business view — neither edit/create forms nor read-only detail inspection.
+- Every detail view, inspector, create/edit/config form, onboarding dialog, and confirmation dialog MUST open in a **centered viewport `Modal`** (`sm: 480px`, `md: 680px`, `lg: min(92vw, 880px)`, `max-height: min(88vh, 88dvh)`, fixed header/footer, single scrolling body).
+- High-density or wide visual tools (such as the Network Topology map) MUST live on their own **dedicated full page** instead of being cramped into a dashboard card or side drawer.
+- The only permitted slide-in navigation element is the mobile narrow-screen hamburger main menu; zero business drawers anywhere.
