@@ -4,6 +4,7 @@ import { SkeletonKpiGrid, SkeletonTable } from './components/ui/Skeleton'
 import { SetupView } from './views/SetupView'
 import { LoginView } from './views/LoginView'
 import { DashboardView } from './views/DashboardView'
+import { TopologyView } from './views/TopologyView'
 import { NodesView } from './views/NodesView'
 import { ProxiesView } from './views/ProxiesView'
 import { LogsView } from './views/LogsView'
@@ -51,6 +52,7 @@ function RouterView() {
       ) : (
         <AppShell>
           {page === 'dashboard' && <DashboardView />}
+          {page === 'topology' && <TopologyView />}
           {page === 'servers' && <NodesView role="server" />}
           {page === 'clients' && <NodesView role="client" />}
           {page === 'proxies' && <ProxiesView />}

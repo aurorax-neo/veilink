@@ -174,7 +174,7 @@ test('Email/password validation, Setup Wizard anti-visitor flow, and multi-resol
   assert.doesNotMatch(setupView, /login-showcase|setup-stepper|PBKDF2/)
   assert.doesNotMatch(onboardingModal, /<Collapsible|result\?\.warning/)
   assert.match(topologyCanvas, /ResizeObserver/)
-  assert.match(topologyCanvas, /const nodeH = 38/)
+  assert.match(topologyCanvas, /buildTopologyLayout/)
 
   // Sign-out secondary confirmation across AppShell and AccountView (SettingsView stays purely system-focused)
   const settingsView = read('../src/views/SettingsView.tsx')
@@ -446,11 +446,9 @@ test('Server clock calibration eliminates false clock-ahead warnings and all edi
 
 test('TopologyCanvas renders horizontal SVG edges via userSpaceOnUse gradients and mutations return without multi-roundtrip reload blocking', () => {
   const topo = read('../src/components/TopologyCanvas.tsx')
-  assert.match(topo, /id="edgeLinked"\s+gradientUnits="userSpaceOnUse"/)
-  assert.match(topo, /id="edgePending"\s+gradientUnits="userSpaceOnUse"/)
-  assert.match(topo, /cx=\{nodeW - 13\}/)
-  assert.match(topo, /maxCorridor/)
-  assert.match(topo, /ctrlOffset = Math\.round\(spanX \* 0\.52\)/)
+  assert.match(topo, /id="topo-edge-normal"[\s\S]*?gradientUnits="userSpaceOnUse"/)
+  assert.match(topo, /id="topo-edge-warn"[\s\S]*?gradientUnits="userSpaceOnUse"/)
+  assert.match(topo, /computeFitTransform/)
 
   const cssFull = read('../src/styles/app.css')
   assert.match(cssFull, /\.segmented\s*\{[\s\S]*?flex-wrap:\s*nowrap/)
@@ -523,9 +521,10 @@ test('Flattened 48px AppShell uses real <a href> nav, removes duplicate topbar v
   assert.doesNotMatch(setupView, /\bautoFocus\b/)
 })
 
-test('Dashboard renders 4 equal-height KPI cards without progress bars, timestamp+help, skeletons, and dual-mode linked Topology', () => {
+test('Dashboard renders 4 equal-height KPI cards without progress bars, timestamp+help, skeletons, and links cleanly to standalone /topology', () => {
   const dash = read('../src/views/DashboardView.tsx')
   const topo = read('../src/components/TopologyCanvas.tsx')
+  const topoView = read('../src/views/TopologyView.tsx')
 
   const kpiCards = dash.match(/className="kpi-card"/g) || []
   assert.equal(kpiCards.length, 4, `DashboardView must render exactly 4 KPI cards, found ${kpiCards.length}`)
@@ -533,17 +532,17 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(dash, /dict\.dashboard\.updatedAt/)
   assert.match(dash, /dict\.dashboard\.metricHelp/)
   assert.match(dash, /<SkeletonKpiGrid/)
-  assert.match(dash, /<SkeletonTopology/)
-  assert.match(dash, /TopologySelection/)
-  assert.match(dash, /topology-filter-strip/)
-  assert.match(dash, /matchedMappings/)
+  assert.doesNotMatch(dash, /<TopologyCanvas\b/, 'DashboardView must not embed cramped TopologyCanvas')
+  assert.match(dash, /topology-entry-bar/)
   assert.doesNotMatch(dash, /key=\{`\$\{item\.at\}-\$\{item\.action\}-\$\{idx\}`\}/, 'Recent audit keys must not rely on array index')
 
   assert.match(topo, /export interface TopologySelection\b/)
   assert.match(topo, /topology-mobile-list/)
   assert.match(topo, /<DetailModal\b/)
   assert.match(topo, /max-width:\s*768px/)
-  assert.match(topo, />\s*8/, 'TopologyCanvas must collapse healthy node groups when count > 8')
+  assert.match(topo, /buildTopologyLayout/)
+  assert.match(topoView, /topology-selection-bar/)
+  assert.match(topoView, /<DetailModal\b/)
 })
 
 test('NodesView uses PageTabBar, 3-state sort, Pagination, SkeletonTable, InspectorDrawer, centered NodeEditorModal with Checkbox/numeric ports, and pure-copy Onboarding', () => {

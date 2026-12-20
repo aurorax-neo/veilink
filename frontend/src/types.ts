@@ -246,12 +246,13 @@ export interface OfflineExportResult {
   state_json: string
 }
 
-export type PageId = 'dashboard' | 'servers' | 'clients' | 'proxies' | 'logs' | 'audit' | 'settings' | 'account' | 'about'
+export type PageId = 'dashboard' | 'topology' | 'servers' | 'clients' | 'proxies' | 'logs' | 'audit' | 'settings' | 'account' | 'about'
 export type LocaleCode = 'zh-CN' | 'en' | 'de' | 'id' | 'th' | 'vi' | 'ar'
 export type ThemeMode = 'dark' | 'light'
 
 export const PAGE_IDS: readonly PageId[] = [
   'dashboard',
+  'topology',
   'servers',
   'clients',
   'proxies',

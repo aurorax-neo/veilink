@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeftRight, ArrowRight, HelpCircle, Laptop, Network, Server, X } from 'lucide-react'
+import { Activity, ArrowLeftRight, ArrowRight, HelpCircle, Laptop, Network, Server } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
 import {
   actionLabel,
@@ -19,10 +19,10 @@ import {
   serverNowMs,
   tunnelCompactBadges,
 } from '../format'
+import { buildRouteUrl } from '../lib/router'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import { Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { SkeletonKpiGrid, SkeletonTable, SkeletonTopology } from '../components/ui/Skeleton'
-import { TopologyCanvas, type TopologySelection } from '../components/TopologyCanvas'
+import { SkeletonKpiGrid, SkeletonTable } from '../components/ui/Skeleton'
 
 export function DashboardView() {
   const {
@@ -43,7 +43,6 @@ export function DashboardView() {
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
   const [now, setNow] = useState(() => serverNowMs())
-  const [topoSelection, setTopoSelection] = useState<TopologySelection | null>(null)
 
   useEffect(() => {
     activeRef.current = true
@@ -90,46 +89,18 @@ export function DashboardView() {
     return { up, down, total: up + down }
   }, [traffic])
 
-  const filteredServers = useMemo(() => {
-    if (!topoSelection) return servers
-    if (topoSelection.kind === 'edge' && topoSelection.serverId) {
-      return servers.filter((s) => s.id === topoSelection.serverId)
+  const activePairCount = useMemo(() => {
+    const pairs = new Set<string>()
+    for (const m of mappings) {
+      if (m.server_id && m.client_id) pairs.add(`${m.server_id}->${m.client_id}`)
     }
-    if (topoSelection.kind === 'node' && topoSelection.nodeId) {
-      const targetId = topoSelection.nodeId
-      if (servers.some((s) => s.id === targetId)) return servers.filter((s) => s.id === targetId)
-      const linkedServerIds = new Set(mappings.filter((m) => m.client_id === targetId).map((m) => m.server_id))
-      return servers.filter((s) => linkedServerIds.has(s.id))
-    }
-    return servers
-  }, [mappings, servers, topoSelection])
-
-  const filteredClients = useMemo(() => {
-    if (!topoSelection) return clients
-    if (topoSelection.kind === 'edge' && topoSelection.clientId) {
-      return clients.filter((c) => c.id === topoSelection.clientId)
-    }
-    if (topoSelection.kind === 'node' && topoSelection.nodeId) {
-      const targetId = topoSelection.nodeId
-      if (clients.some((c) => c.id === targetId)) return clients.filter((c) => c.id === targetId)
-      const linkedClientIds = new Set(mappings.filter((m) => m.server_id === targetId).map((m) => m.client_id))
-      return clients.filter((c) => linkedClientIds.has(c.id))
-    }
-    return clients
-  }, [clients, mappings, topoSelection])
-
-  const edgeMatchedMappings = useMemo(() => {
-    if (topoSelection?.kind !== 'edge' || !topoSelection.serverId || !topoSelection.clientId) return []
-    return mappings.filter(
-      (m) => m.server_id === topoSelection.serverId && m.client_id === topoSelection.clientId,
-    )
-  }, [mappings, topoSelection])
+    return pairs.size
+  }, [mappings])
 
   if (!loaded && loading) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <SkeletonKpiGrid count={4} />
-        <SkeletonTopology />
         <div className="bento-2">
           <div className="panel"><SkeletonTable rows={4} cols={4} /></div>
           <div className="panel"><SkeletonTable rows={4} cols={4} /></div>
@@ -223,102 +194,51 @@ export function DashboardView() {
         </button>
       </section>
 
-      <section className="panel">
-        <header className="panel-head" style={{ padding: '10px 16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <Network size={15} style={{ color: 'var(--accent-strong)' }} />
-            <h2>{dict.dashboard.topologyTitle}</h2>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Badge text="正常" tone="neutral" dot />
-            <Badge text="异常 / 待建连" tone="bad" dot />
-            <button type="button" className="btn btn-sm btn-ghost" style={{ minHeight: 28 }} onClick={() => navigate('proxies')}>
-              <span>{dict.pages.proxies.title}</span>
-              <ArrowRight size={13} className="rtl-flip" />
-            </button>
-          </div>
-        </header>
-        {servers.length > 0 || clients.length > 0 ? (
-          <TopologyCanvas
-            nodes={nodes}
-            mappings={mappings}
-            statuses={mappingStatuses}
-            now={renderNow}
-            selection={topoSelection}
-            onSelect={setTopoSelection}
-            onNavigate={navigate}
-          />
-        ) : (
-          <EmptyState
-            icon={<Network size={18} />}
-            title="暂无拓扑"
-            action={
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('servers')}>
-                {dict.nodes.newServer}
-              </button>
-            }
-          />
-        )}
-      </section>
-
-      {topoSelection && (
-        <div className="topology-filter-strip" role="status">
-          <span>
-            拓扑联动筛选：<strong>{topoSelection.label}</strong>
+      <section className="panel topology-entry-bar">
+        <div className="topology-entry-main">
+          <span className="topology-entry-icon" aria-hidden="true">
+            <Network size={16} />
           </span>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setTopoSelection(null)}>
-            <X size={13} />
-            <span>{dict.dashboard.clearFilter}</span>
-          </button>
-        </div>
-      )}
-
-      {topoSelection?.kind === 'edge' && edgeMatchedMappings.length > 0 && (
-        <section className="panel">
-          <header className="panel-head" style={{ padding: '10px 16px' }}>
-            <h2>{dict.dashboard.matchedMappings} ({edgeMatchedMappings.length})</h2>
-            <button type="button" className="btn btn-sm btn-ghost" style={{ minHeight: 28 }} onClick={() => navigate('proxies')}>
-              <span>{dict.dashboard.manageAll}</span>
-              <ArrowRight size={13} className="rtl-flip" />
-            </button>
-          </header>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>映射</th>
-                  <th>公网入口</th>
-                  <th>内网目标</th>
-                  <th>状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {edgeMatchedMappings.map((m) => {
-                  const linked = m.enabled && mappingLinked(mappingStatuses[m.id])
-                  return (
-                    <tr
-                      key={m.id}
-                      className="is-clickable"
-                      onClick={() => navigate('proxies', { inspect: m.id })}
-                    >
-                      <td className="cell-nowrap" style={{ fontWeight: 'var(--fw-medium)' }}>{m.name}</td>
-                      <td className="mono tabular ltr-force cell-nowrap">{`${m.listen_host || '0.0.0.0'}:${m.listen_port}`}</td>
-                      <td className="mono tabular ltr-force cell-nowrap">{`${m.target_host}:${m.target_port}`}</td>
-                      <td className="cell-nowrap">
-                        <Badge
-                          text={!m.enabled ? '已停用' : linked ? '已连通' : '待建连'}
-                          tone={!m.enabled ? 'neutral' : linked ? 'good' : 'warn'}
-                          dot
-                        />
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 'var(--fs-body)', fontWeight: 'var(--fw-semibold)' }}>
+                {dict.pages.topology.title}
+              </strong>
+              <Badge
+                text={`${activePairCount} 条链路`}
+                tone="neutral"
+                className="badge-sm tabular"
+              />
+              {attentionServers + attentionClients > 0 ? (
+                <Badge
+                  text={`${attentionServers + attentionClients} 台需关注`}
+                  tone="warn"
+                  dot
+                  className="badge-sm tabular"
+                />
+              ) : (
+                <Badge text="全网正常" tone="good" dot className="badge-sm" />
+              )}
+            </div>
+            <p className="cell-sub" style={{ marginBlockStart: 2 }}>
+              {dict.pages.topology.subtitle}
+            </p>
           </div>
-        </section>
-      )}
+        </div>
+        <a
+          href={buildRouteUrl('topology')}
+          className="btn btn-sm btn-soft"
+          onClick={(e) => {
+            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+              e.preventDefault()
+              navigate('topology')
+            }
+          }}
+        >
+          <span>查看完整拓扑</span>
+          <ArrowRight size={14} className="rtl-flip" />
+        </a>
+      </section>
 
       <div className="bento-2">
         <section className="panel">
@@ -329,7 +249,7 @@ export function DashboardView() {
               <ArrowRight size={13} className="rtl-flip" />
             </button>
           </header>
-          {filteredServers.length === 0 ? (
+          {servers.length === 0 ? (
             <EmptyState icon={<Server size={18} />} title="暂无网关" />
           ) : (
             <div className="table-scroll">
@@ -343,7 +263,7 @@ export function DashboardView() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredServers.slice(0, 6).map((node) => {
+                  {servers.slice(0, 6).map((node) => {
                     const st = presence(node, renderNow)
                     const rev = revisionState(node)
                     return (
@@ -392,7 +312,7 @@ export function DashboardView() {
               <ArrowRight size={13} className="rtl-flip" />
             </button>
           </header>
-          {filteredClients.length === 0 ? (
+          {clients.length === 0 ? (
             <EmptyState icon={<Laptop size={18} />} title="暂无节点" />
           ) : (
             <div className="table-scroll">
@@ -406,7 +326,7 @@ export function DashboardView() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredClients.slice(0, 6).map((node) => {
+                  {clients.slice(0, 6).map((node) => {
                     const st = presence(node, renderNow)
                     const rev = revisionState(node)
                     return (

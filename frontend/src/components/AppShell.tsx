@@ -12,6 +12,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -39,7 +40,7 @@ const NAV_GROUPS: Array<{
   items: PageId[]
 }> = [
   { key: 'overview', items: ['dashboard'] },
-  { key: 'network', items: ['servers', 'clients', 'proxies'] },
+  { key: 'network', items: ['topology', 'servers', 'clients', 'proxies'] },
   { key: 'observability', items: ['logs', 'audit'] },
   { key: 'system', items: ['settings', 'about'] },
 ]
@@ -71,6 +72,8 @@ function navIcon(id: PageId) {
   switch (id) {
     case 'dashboard':
       return <LayoutDashboard size={17} />
+    case 'topology':
+      return <Network size={17} />
     case 'servers':
       return <Server size={17} />
     case 'clients':
@@ -185,7 +188,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const showBackToDashboard = page === 'settings' || page === 'account' || page === 'about'
 
   const commands = useMemo<CommandEntry[]>(() => {
-    const navCmds: CommandEntry[] = (['dashboard', 'servers', 'clients', 'proxies', 'logs', 'audit', 'settings', 'account', 'about'] as PageId[]).map(
+    const navCmds: CommandEntry[] = (['dashboard', 'topology', 'servers', 'clients', 'proxies', 'logs', 'audit', 'settings', 'account', 'about'] as PageId[]).map(
       (id) => ({
         id: `nav-${id}`,
         group: '页面导航',

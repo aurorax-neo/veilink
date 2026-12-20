@@ -204,7 +204,8 @@ const zhCN: Dict = {
   controlPlane: '控制平面',
   navGroups: { overview: '概览', network: '网络拓扑', observability: '可观测性', system: '系统' },
   pages: {
-    dashboard: { title: '总览仪表盘', subtitle: '实时隧道拓扑、节点健康度与全局吞吐视图' },
+    dashboard: { title: '总览仪表盘', subtitle: '节点健康度、活跃映射与全局吞吐概览' },
+    topology: { title: '网络拓扑', subtitle: '全屏实时反向隧道连接图，支持缩放平移、协议筛选与链路排查' },
     servers: { title: '公网网关', subtitle: '承载反向隧道加密入口、证书与公网监听的 Server 节点' },
     clients: { title: '内网节点', subtitle: '主动连出至网关并将加密流量转发至内网服务的 Client 节点' },
     proxies: { title: '端口映射', subtitle: '公网监听端口到内网目标服务的 TCP / UDP 隧道路由表' },
@@ -396,7 +397,8 @@ const en: Dict = {
   controlPlane: 'Control Plane',
   navGroups: { overview: 'Overview', network: 'Mesh Network', observability: 'Observability', system: 'System' },
   pages: {
-    dashboard: { title: 'Dashboard', subtitle: 'Live tunnel topology, node health telemetry, and throughput overview' },
+    dashboard: { title: 'Dashboard', subtitle: 'Node health telemetry, active port mappings, and throughput overview' },
+    topology: { title: 'Topology', subtitle: 'Full-canvas live reverse-tunnel map with zoom, pan, and protocol filtering' },
     servers: { title: 'Public Gateways', subtitle: 'Edge server nodes hosting encrypted reverse-tunnel listeners' },
     clients: { title: 'Intranet Nodes', subtitle: 'Private client agents dialing outbound to forward local targets' },
     proxies: { title: 'Port Mappings', subtitle: 'TCP & UDP ingress-to-target tunnel routing table' },
@@ -588,7 +590,8 @@ const de: Dict = {
   controlPlane: 'Steuerungsebene',
   navGroups: { overview: 'Übersicht', network: 'Tunnel-Netzwerk', observability: 'Beobachtbarkeit', system: 'Systemverwaltung' },
   pages: {
-    dashboard: { title: 'Übersichts-Dashboard', subtitle: 'Echtzeit-Topologie, Knotenstatus und Datenverkehr' },
+    dashboard: { title: 'Übersichts-Dashboard', subtitle: 'Knotenstatus, aktive Weiterleitungen und Datenverkehr' },
+    topology: { title: 'Netzwerktopologie', subtitle: 'Vollbild-Tunnelkarte mit Zoom, Schwenken und Protokollfilter' },
     servers: { title: 'Öffentliche Gateways', subtitle: 'Server-Knoten für verschlüsselte Reverse-Tunnel-Eingänge' },
     clients: { title: 'Intranet-Knoten', subtitle: 'Interne Agenten zur Weiterleitung lokaler Dienste' },
     proxies: { title: 'Portweiterleitungen', subtitle: 'TCP- und UDP-Tunnel-Routing-Konfiguration' },
@@ -743,7 +746,8 @@ const id: Dict = {
   controlPlane: 'Panel Kendali',
   navGroups: { overview: 'Ringkasan', network: 'Jaringan Terowongan', observability: 'Pemantauan', system: 'Pengaturan Sistem' },
   pages: {
-    dashboard: { title: 'Dasbor Ringkasan', subtitle: 'Topologi terowongan waktu nyata dan kesehatan simpul' },
+    dashboard: { title: 'Dasbor Ringkasan', subtitle: 'Kesehatan simpul, pemetaan aktif, dan ringkasan lalu lintas' },
+    topology: { title: 'Topologi', subtitle: 'Peta terowongan layar penuh dengan zoom, geser, dan filter protokol' },
     servers: { title: 'Gerbang Publik', subtitle: 'Simpul server penerima koneksi terowongan terenkripsi' },
     clients: { title: 'Simpul Intranet', subtitle: 'Agen jaringan lokal untuk penerusan layanan internal' },
     proxies: { title: 'Pemetaan Port', subtitle: 'Aturan perutean TCP & UDP dari gerbang ke target internal' },
@@ -875,7 +879,8 @@ const th: Dict = {
   controlPlane: 'ศูนย์ควบคุมระบบ',
   navGroups: { overview: 'ภาพรวม', network: 'โครงข่ายอุโมงค์', observability: 'การเฝ้าระวัง', system: 'ตั้งค่าระบบ' },
   pages: {
-    dashboard: { title: 'แดชบอร์ดภาพรวม', subtitle: 'แผนผังการเชื่อมต่อแบบเรียลไทม์และสถานะสุขภาพโหนด' },
+    dashboard: { title: 'แดชบอร์ดภาพรวม', subtitle: 'สถานะสุขภาพโหนด การแมปพอร์ต และปริมาณข้อมูลรวม' },
+    topology: { title: 'โทโพโลยี', subtitle: 'แผนผังอุโมงค์แบบเต็มหน้าจอ รองรับการซูม เลื่อน และกรองโปรโตคอล' },
     servers: { title: 'เกตเวย์สาธารณะ', subtitle: 'โหนดเซิร์ฟเวอร์ที่รองรับอุโมงค์เข้ารหัสฝั่งขาเข้า' },
     clients: { title: 'โหนดเครือข่ายภายใน', subtitle: 'โหนดไคลเอนต์ที่เชื่อมต่อออกเพื่อส่งต่อบริการภายใน' },
     proxies: { title: 'การจับคู่พอร์ต', subtitle: 'เส้นทางการส่งต่อ TCP และ UDP ผ่านอุโมงค์เข้ารหัส' },
@@ -1007,7 +1012,8 @@ const vi: Dict = {
   controlPlane: 'Trung tâm Điều khiển',
   navGroups: { overview: 'Tổng quan', network: 'Mạng Đường hầm', observability: 'Giám sát', system: 'Hệ thống' },
   pages: {
-    dashboard: { title: 'Bảng điều khiển', subtitle: 'Sơ đồ đường hầm thời gian thực và trạng thái các nút mạng' },
+    dashboard: { title: 'Bảng điều khiển', subtitle: 'Trạng thái các nút mạng, ánh xạ cổng và lưu lượng tổng quan' },
+    topology: { title: 'Sơ đồ mạng', subtitle: 'Bản đồ đường hầm toàn màn hình hỗ trợ thu phóng, kéo và lọc giao thức' },
     servers: { title: 'Cổng Công cộng', subtitle: 'Các nút máy chủ tiếp nhận kết nối đường hầm mã hóa' },
     clients: { title: 'Nút Mạng nội bộ', subtitle: 'Tác nhân kết nối ra ngoài để chuyển tiếp dịch vụ nội bộ' },
     proxies: { title: 'Ánh xạ Cổng', subtitle: 'Bảng định tuyến TCP và UDP từ cổng công cộng vào đích nội bộ' },
@@ -1139,7 +1145,8 @@ const ar: Dict = {
   controlPlane: 'لوحة التحكم',
   navGroups: { overview: 'نظرة عامة', network: 'شبكة الأنفاق', observability: 'المراقبة والسجلات', system: 'النظام' },
   pages: {
-    dashboard: { title: 'لوحة القيادة', subtitle: 'مخطط الأنفاق المباشر وحالة العقد وحركة البيانات' },
+    dashboard: { title: 'لوحة القيادة', subtitle: 'حالة العقد وتوجيه المنافذ وحركة البيانات الإجمالية' },
+    topology: { title: 'طوبولوجيا الشبكة', subtitle: 'خريطة الأنفاق بملء الشاشة مع التكبير والتحريك وتصفية البروتوكولات' },
     servers: { title: 'البوابات العامة', subtitle: 'عقد الخادم المستضيفة لمداخل الأنفاق المشفرة' },
     clients: { title: 'العقد الداخلية', subtitle: 'عقد العملاء المتصلة لإعادة توجيه الخدمات المحلية' },
     proxies: { title: 'توجيه المنافذ', subtitle: 'جدول توجيه حركة TCP و UDP عبر الأنفاق الآمنة' },
