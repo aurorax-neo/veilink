@@ -331,6 +331,54 @@ export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
   return tunnelConfigBadges(primary)
 }
 
+export function nodeMatchesProtocol(node: Node, proto: string): boolean {
+  const target = proto.trim().toLowerCase()
+  if (!target) return true
+  if (node.role !== 'server') return true
+  const entries = effectiveServerTunnels(node).filter((e) => e.enabled)
+  return entries.some((entry) => {
+    const t = entry.tunnel
+    if (!t) return false
+    const protocol = (t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')).toLowerCase()
+    const hasReality = Boolean(t.reality && Object.values(t.reality).some(Boolean))
+    const hasXhttp = Boolean(t.xhttp?.path)
+    if (target === 'hysteria2') return protocol === 'hysteria2'
+    if (target === 'vless') return protocol === 'vless'
+    if (target === 'reality') return protocol === 'vless' && hasReality
+    if (target === 'xhttp') return protocol === 'vless' && hasXhttp
+    if (target === 'tls') {
+      if (protocol === 'hysteria2') return true
+      if (hasReality) return false
+      return t.transport_security === 'tls' || Boolean(t.xhttp?.tls)
+    }
+    return tunnelConfigBadges(t).some((b) => b.text.toLowerCase().includes(target))
+  })
+}
+
+export function visualTextUnits(text: string): number {
+  let units = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0
+    units += cp > 0x2e7f ? 1.9 : 1
+  }
+  return units
+}
+
+export function truncateVisualText(text: string, maxUnits: number): string {
+  if (maxUnits <= 1 || visualTextUnits(text) <= maxUnits) return text
+  let units = 0
+  let out = ''
+  const budget = Math.max(1, maxUnits - 1.2)
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0
+    const w = cp > 0x2e7f ? 1.9 : 1
+    if (units + w > budget && out.length > 0) break
+    out += ch
+    units += w
+  }
+  return `${out}…`
+}
+
 export function tunnelConfigSummaryText(t?: TunnelConfig): string {
   const protocol = t?.protocol || (t?.hysteria2?.password ? 'hysteria2' : 'vless')
   const enc = protocol === 'vless' ? t?.decryption : ''

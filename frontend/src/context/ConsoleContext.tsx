@@ -333,8 +333,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       try {
         if (options?.silent) {
           const curPage = pageRef.current
-          const needStatus = curPage === 'dashboard' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
-          const needTraffic = curPage === 'dashboard' || curPage === 'proxies'
+          const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+          const needTraffic = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies'
           const [fetchedNodes, fetchedMappings] = await Promise.all([
             api<Node[] | null>('/nodes'),
             api<Mapping[] | null>('/mappings'),
@@ -408,7 +408,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const syncPageData = useCallback((next: PageId) => {
     const nowMs = Date.now()
     if (nowMs - pageSyncAtRef.current < 1_000) return
-    if (next === 'dashboard' || next === 'proxies') {
+    if (next === 'dashboard' || next === 'topology' || next === 'proxies') {
       if (nowMs - Math.min(lastNodesSyncAtRef.current, lastTunnelSyncAtRef.current, lastStatsSyncAtRef.current) > 3_000) {
         pageSyncAtRef.current = nowMs
         scheduleLiveRef.current('full', 0)
@@ -421,7 +421,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const applyRouteHistory = useCallback((next: RouteState, replace = false, resetScroll = true) => {
+  const applyRouteHistory = useCallback((next: RouteState, replace = false, resetScroll = true, inspectPushed = false) => {
     const prevPage = routeRef.current.page
     const nextUrl = buildRouteUrl(next.page, { tab: next.tab, inspect: next.inspect })
     const currUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
@@ -438,7 +438,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         if (replace) {
           window.history.replaceState(null, '', nextUrl)
         } else {
-          window.history.pushState(null, '', nextUrl)
+          window.history.pushState(inspectPushed ? { veilinkInspectPush: true } : null, '', nextUrl)
         }
       } catch { /* ignore */ }
     }
@@ -473,8 +473,24 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     const cur = routeRef.current
     const clean = id.trim()
     if (cur.inspect === clean) return
+    if (!clean && cur.inspect && typeof window !== 'undefined' && window.history?.state?.veilinkInspectPush) {
+      const next = { ...cur, inspect: '' }
+      setRoute(next)
+      routeRef.current = next
+      try {
+        window.history.back()
+      } catch {
+        applyRouteHistory(next, true, false)
+      }
+      return
+    }
     const shouldPush = !cur.inspect && Boolean(clean)
     applyRouteHistory({ ...cur, inspect: clean }, !shouldPush, false)
+    if (shouldPush && typeof window !== 'undefined') {
+      try {
+        window.history.replaceState({ veilinkInspectPush: true }, '', buildRouteUrl(cur.page, { tab: cur.tab, inspect: clean }))
+      } catch { /* ignore */ }
+    }
   }, [applyRouteHistory])
 
   const enterApp = useCallback(
@@ -639,8 +655,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       liveBusyRef.current = true
       const ticket = genRef.current
       const curPage = pageRef.current
-      const needStatus = curPage === 'dashboard' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
-      const needTraffic = curPage === 'dashboard' || curPage === 'proxies'
+      const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+      const needTraffic = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies'
       try {
         const tasks: Array<Promise<unknown>> = []
         if (doState) {
@@ -654,6 +670,13 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
             }),
           )
           if (needStatus) {
+            tasks.push(
+              api<Mapping[] | null>('/mappings').then((list) => {
+                if (ticket === genRef.current && phaseRef.current === 'app' && Array.isArray(list)) {
+                  setMappings(list)
+                }
+              }),
+            )
             tasks.push(refreshMappingStatuses())
           }
         }
@@ -730,7 +753,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const nowMs = Date.now()
       const stateIntervalMs = streamStateRef.current === 'connected' ? 18_000 : 10_000
       if (nowMs - lastNodesSyncAtRef.current >= stateIntervalMs - 500) {
-        const wantFull = (pageRef.current === 'dashboard' || pageRef.current === 'proxies') && nowMs - lastStatsSyncAtRef.current >= 25_000
+        const wantFull = (pageRef.current === 'dashboard' || pageRef.current === 'topology' || pageRef.current === 'proxies') && nowMs - lastStatsSyncAtRef.current >= 25_000
         scheduleLive(wantFull ? 'full' : 'state', 0)
       }
     }, 5_000)

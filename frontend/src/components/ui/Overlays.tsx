@@ -8,8 +8,10 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 let activeModalLocks = 0
+let nextOverlayLayerId = 1
+const overlayLayerStack: Array<{ id: number; blocking: boolean }> = []
 
-function acquireModalLock(): () => void {
+export function acquireModalLock(): () => void {
   if (typeof document === 'undefined') return () => {}
   activeModalLocks += 1
   document.documentElement.dataset.modalOpen = 'true'
@@ -18,6 +20,50 @@ function acquireModalLock(): () => void {
     if (activeModalLocks === 0) {
       delete document.documentElement.dataset.modalOpen
     }
+  }
+}
+
+export function pushOverlayLayer(blocking = false): { id: number; release: () => void } {
+  const id = nextOverlayLayerId++
+  overlayLayerStack.push({ id, blocking })
+  return {
+    id,
+    release: () => {
+      const idx = overlayLayerStack.findIndex((item) => item.id === id)
+      if (idx !== -1) overlayLayerStack.splice(idx, 1)
+    },
+  }
+}
+
+export function isTopOverlayLayer(id: number): boolean {
+  return overlayLayerStack.length === 0 || overlayLayerStack[overlayLayerStack.length - 1]?.id === id
+}
+
+export function hasBlockingOverlay(): boolean {
+  return overlayLayerStack.some((item) => item.blocking)
+}
+
+export function trapTabWithinContainer(e: globalThis.KeyboardEvent, container: HTMLElement | null) {
+  const active = document.activeElement as HTMLElement | null
+  // Do not hijack Tab when focus is inside an active portaled Select/Dropdown/Popconfirm
+  if (active && active.closest('.select-popover, .dropdown-menu, .popconfirm-card')) {
+    return
+  }
+  const focusables = getFocusableElements(container)
+  if (focusables.length === 0) {
+    e.preventDefault()
+    return
+  }
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  if (e.shiftKey) {
+    if (!active || active === first || !container?.contains(active)) {
+      e.preventDefault()
+      last.focus()
+    }
+  } else if (!active || active === last || !container?.contains(active)) {
+    e.preventDefault()
+    first.focus()
   }
 }
 
@@ -108,6 +154,7 @@ export function Modal({
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(isFormRef.current)
 
     // Focus panel for immediate keyboard accessibility without hijacking mobile keyboards
     const rafId = window.requestAnimationFrame(() => {
@@ -118,6 +165,7 @@ export function Modal({
 
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented) return
+      if (!isTopOverlayLayer(layer.id)) return
       if (e.key === 'Escape' && !busyRef.current) {
         e.preventDefault()
         if (isFormRef.current && dirtyRef.current) {
@@ -128,23 +176,7 @@ export function Modal({
         return
       }
       if (e.key === 'Tab') {
-        const focusables = getFocusableElements(panelRef.current)
-        if (focusables.length === 0) {
-          e.preventDefault()
-          return
-        }
-        const first = focusables[0]
-        const last = focusables[focusables.length - 1]
-        const active = document.activeElement as HTMLElement | null
-        if (e.shiftKey) {
-          if (!active || active === first || !panelRef.current?.contains(active)) {
-            e.preventDefault()
-            last.focus()
-          }
-        } else if (!active || active === last || !panelRef.current?.contains(active)) {
-          e.preventDefault()
-          first.focus()
-        }
+        trapTabWithinContainer(e, panelRef.current)
       }
     }
 
@@ -152,6 +184,7 @@ export function Modal({
     return () => {
       window.cancelAnimationFrame(rafId)
       window.removeEventListener('keydown', onKey)
+      layer.release()
       releaseLock()
       if (openerRef.current?.isConnected) {
         openerRef.current.focus({ preventScroll: true })
@@ -330,6 +363,7 @@ export function DetailModal({
     if (!open) return
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(false)
 
     const rafId = window.requestAnimationFrame(() => {
       if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
@@ -339,29 +373,14 @@ export function DetailModal({
 
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented) return
+      if (!isTopOverlayLayer(layer.id)) return
       if (e.key === 'Escape') {
         e.preventDefault()
         onCloseRef.current()
         return
       }
       if (e.key === 'Tab') {
-        const focusables = getFocusableElements(panelRef.current)
-        if (focusables.length === 0) {
-          e.preventDefault()
-          return
-        }
-        const first = focusables[0]
-        const last = focusables[focusables.length - 1]
-        const active = document.activeElement as HTMLElement | null
-        if (e.shiftKey) {
-          if (!active || active === first || !panelRef.current?.contains(active)) {
-            e.preventDefault()
-            last.focus()
-          }
-        } else if (!active || active === last || !panelRef.current?.contains(active)) {
-          e.preventDefault()
-          first.focus()
-        }
+        trapTabWithinContainer(e, panelRef.current)
         return
       }
       if (!onStepRef.current || isEditableTarget(e.target)) return
@@ -377,6 +396,7 @@ export function DetailModal({
     return () => {
       window.cancelAnimationFrame(rafId)
       window.removeEventListener('keydown', onKey)
+      layer.release()
       releaseLock()
       if (openerRef.current?.isConnected) {
         openerRef.current.focus({ preventScroll: true })
@@ -474,6 +494,7 @@ export function AlertDialog({
   const titleId = useId()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const panelRef = useRef<HTMLDivElement>(null)
   const openerRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -484,15 +505,32 @@ export function AlertDialog({
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(true)
+    const rafId = window.requestAnimationFrame(() => {
+      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+        panelRef.current.focus({ preventScroll: true })
+      }
+    })
     const blockEsc = (e: globalThis.KeyboardEvent) => {
+      if (!isTopOverlayLayer(layer.id)) return
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
       }
     }
+    const onTab = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || !isTopOverlayLayer(layer.id)) return
+      if (e.key === 'Tab') {
+        trapTabWithinContainer(e, panelRef.current)
+      }
+    }
     window.addEventListener('keydown', blockEsc, true)
+    window.addEventListener('keydown', onTab)
     return () => {
+      window.cancelAnimationFrame(rafId)
       window.removeEventListener('keydown', blockEsc, true)
+      window.removeEventListener('keydown', onTab)
+      layer.release()
       releaseLock()
       if (openerRef.current?.isConnected) {
         openerRef.current.focus({ preventScroll: true })
@@ -520,6 +558,8 @@ export function AlertDialog({
   return createPortal(
     <div className="overlay-backdrop">
       <div
+        ref={panelRef}
+        tabIndex={-1}
         className="modal-panel modal-sm"
         role="alertdialog"
         aria-modal="true"
@@ -604,15 +644,20 @@ export function Popconfirm({
       setOpen(false)
     }
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setOpen(false)
+      }
     }
     document.addEventListener('mousedown', onDocDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
     return () => {
       document.removeEventListener('mousedown', onDocDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
@@ -693,9 +738,41 @@ export function ActionSheet({
   cancelLabel?: string
   onClose: () => void
 }) {
+  const sheetRef = useRef<HTMLDivElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
   useEffect(() => {
     if (!open) return
-    return acquireModalLock()
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(false)
+    const rafId = window.requestAnimationFrame(() => {
+      if (sheetRef.current && !sheetRef.current.contains(document.activeElement)) {
+        sheetRef.current.focus({ preventScroll: true })
+      }
+    })
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (!isTopOverlayLayer(layer.id)) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCloseRef.current()
+      } else if (e.key === 'Tab') {
+        trapTabWithinContainer(e, sheetRef.current)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKey)
+      layer.release()
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
   }, [open])
 
   if (!open) return null
@@ -706,7 +783,7 @@ export function ActionSheet({
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="action-sheet" role="dialog" aria-modal="true" aria-label={title || '操作菜单'}>
+      <div ref={sheetRef} tabIndex={-1} className="action-sheet" role="dialog" aria-modal="true" aria-label={title || '操作菜单'}>
         <div className="action-sheet-group">
           {title && <div className="action-sheet-title">{title}</div>}
           {options.map((opt) => (

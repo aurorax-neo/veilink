@@ -235,7 +235,7 @@ export function DashboardView() {
             }
           }}
         >
-          <span>查看完整拓扑</span>
+          <span>{dict.topology.viewFull}</span>
           <ArrowRight size={14} className="rtl-flip" />
         </a>
       </section>

@@ -263,33 +263,3 @@ export const PAGE_IDS: readonly PageId[] = [
   'about',
 ] as const
 
-export function pageFromHash(hash = typeof location !== 'undefined' ? location.hash : ''): PageId {
-  const id = hash.replace(/^#\/?/, '') as PageId
-  if ((PAGE_IDS as readonly string[]).includes(id)) {
-    try {
-      globalThis.sessionStorage?.setItem('veilink_page', id)
-      globalThis.localStorage?.setItem('veilink_page', id)
-    } catch { /* ignore */ }
-    return id
-  }
-  try {
-    const saved = (globalThis.sessionStorage?.getItem('veilink_page') || globalThis.localStorage?.getItem('veilink_page')) as PageId | null
-    if (saved && (PAGE_IDS as readonly string[]).includes(saved)) return saved
-  } catch { /* ignore */ }
-  return 'dashboard'
-}
-
-export function readStoredTab<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
-  try {
-    const saved = (globalThis.sessionStorage?.getItem(key) ?? globalThis.localStorage?.getItem(key)) as T | null
-    if (saved !== null && allowed.includes(saved)) return saved
-  } catch { /* ignore */ }
-  return fallback
-}
-
-export function writeStoredTab(key: string, value: string): void {
-  try {
-    globalThis.sessionStorage?.setItem(key, value)
-    globalThis.localStorage?.setItem(key, value)
-  } catch { /* ignore */ }
-}

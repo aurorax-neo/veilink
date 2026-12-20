@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -257,6 +257,8 @@ impl StreamTokenStore {
     }
 }
 
+const MAX_FAIL_WINDOW_IPS: usize = 8192;
+
 struct FailWindow {
     limit: usize,
     window: Duration,
@@ -272,6 +274,20 @@ impl FailWindow {
         }
     }
 
+    fn is_limited(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut hits = self.hits.lock();
+        if let Some(entry) = hits.get_mut(key) {
+            entry.retain(|at| now.duration_since(*at) < self.window);
+            let limited = entry.len() >= self.limit;
+            if entry.is_empty() {
+                hits.remove(key);
+            }
+            return limited;
+        }
+        false
+    }
+
     fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut hits = self.hits.lock();
@@ -280,6 +296,15 @@ impl FailWindow {
                 times.retain(|at| now.duration_since(*at) < self.window);
                 !times.is_empty()
             });
+        }
+        if hits.len() >= MAX_FAIL_WINDOW_IPS && !hits.contains_key(key) {
+            if let Some(oldest_key) = hits
+                .iter()
+                .min_by_key(|(_, times)| times.last().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                hits.remove(&oldest_key);
+            }
         }
         let entry = hits.entry(key.to_string()).or_default();
         entry.retain(|at| now.duration_since(*at) < self.window);
@@ -305,6 +330,7 @@ pub struct Api {
     token_store: Arc<StreamTokenStore>,
     web_persist: WebPersistConfig,
     auth_fails: Arc<FailWindow>,
+    auth_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl Api {
@@ -350,7 +376,7 @@ impl Api {
                             "master",
                             "",
                             "INFO",
-                            &format!(
+                            format!(
                                 "first-time setup required; install secret written to {path_text}"
                             ),
                         );
@@ -390,7 +416,31 @@ impl Api {
             token_store: StreamTokenStore::new(),
             web_persist,
             auth_fails: Arc::new(FailWindow::new(30, Duration::from_secs(60))),
+            auth_sem: Arc::new(tokio::sync::Semaphore::new(8)),
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn run_pbkdf2_job<T, F>(&self, job: F) -> Result<T, Response<Body>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.auth_sem.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => return Err(failure_response(StatusCode::TOO_MANY_REQUESTS, true)),
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job()
+        })
+        .await
+        .map_err(|_| failure_response(StatusCode::INTERNAL_SERVER_ERROR, true))
     }
 
     pub fn into_router(self) -> axum::Router {
@@ -416,7 +466,9 @@ impl Api {
         }
 
         // 2. Version contract (unauthenticated)
-        if path == "/api/version" {
+        if (path == "/api/version" || path == "/api/v1/version")
+            && (method == Method::GET || method == Method::HEAD)
+        {
             return json_response(
                 StatusCode::OK,
                 &serde_json::json!({
@@ -576,6 +628,9 @@ impl Api {
         }
 
         // 11. Static frontend assets
+        if method != Method::GET && method != Method::HEAD {
+            return failure_response(StatusCode::METHOD_NOT_ALLOWED, false);
+        }
         if self.web_manager.serving {
             if let Some(bytes) = self.web_manager.read_file(&path) {
                 let ctype = content_type_for_path(&path);
@@ -826,6 +881,9 @@ impl Api {
             if *method != Method::POST {
                 return failure_response(StatusCode::METHOD_NOT_ALLOWED, true);
             }
+            if self.auth_fails.is_limited(&ip) {
+                return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+            }
             if self.auth_store.is_installed() {
                 return json_response(
                     StatusCode::FORBIDDEN,
@@ -844,19 +902,30 @@ impl Api {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match self.auth_store.setup_admin(
-                &self.web_persist.db_path,
-                &body.install_secret,
-                &body.email,
-                &body.password,
-            ) {
+            let auth_store = self.auth_store.clone();
+            let db_path = self.web_persist.db_path.clone();
+            let setup_res = match self
+                .run_pbkdf2_job(move || {
+                    auth_store.setup_admin(
+                        &db_path,
+                        &body.install_secret,
+                        &body.email,
+                        &body.password,
+                    )
+                })
+                .await
+            {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match setup_res {
                 Ok((acc, token)) => {
                     if let Some(ref r) = self.ring {
                         r.push_entry(
                             "master",
                             "",
                             "INFO",
-                            &format!("initial admin registered and setup locked email={}", acc.email),
+                            format!("initial admin registered and setup locked email={}", acc.email),
                         );
                     }
                     let mut resp = json_response(
@@ -921,6 +990,9 @@ impl Api {
             if *method != Method::POST {
                 return failure_response(StatusCode::METHOD_NOT_ALLOWED, true);
             }
+            if self.auth_fails.is_limited(&ip) {
+                return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct LoginReq {
@@ -931,7 +1003,15 @@ impl Api {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match self.auth_store.login(&body.email, &body.password) {
+            let auth_store = self.auth_store.clone();
+            let login_res = match self
+                .run_pbkdf2_job(move || auth_store.login(&body.email, &body.password))
+                .await
+            {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            match login_res {
                 Ok((acc, token)) => {
                     let active_sessions = self
                         .auth_store
@@ -1041,6 +1121,10 @@ impl Api {
         }
 
         if path == "/api/v1/auth/password" && *method == Method::POST {
+            let ip = client_ip(&req);
+            if self.auth_fails.is_limited(&ip) {
+                return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct ChangePasswordReq {
@@ -1053,22 +1137,38 @@ impl Api {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            return match self.auth_store.change_password(
-                &body.current_password,
-                &body.new_password,
-                sess_tok.as_deref(),
-                body.revoke_other_sessions,
-            ) {
+            let auth_store = self.auth_store.clone();
+            let keep_tok = sess_tok.clone();
+            let pw_res = match self
+                .run_pbkdf2_job(move || {
+                    auth_store.change_password(
+                        &body.current_password,
+                        &body.new_password,
+                        keep_tok.as_deref(),
+                        body.revoke_other_sessions,
+                    )
+                })
+                .await
+            {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            return match pw_res {
                 Ok(revoked) => json_response(
                     StatusCode::OK,
                     &serde_json::json!({ "ok": true, "revoked_sessions": revoked }),
                     true,
                 ),
-                Err(AuthError::InvalidCredentials) => json_response(
-                    StatusCode::BAD_REQUEST,
-                    &serde_json::json!({ "error": "当前密码不正确" }),
-                    true,
-                ),
+                Err(AuthError::InvalidCredentials) => {
+                    if !self.auth_fails.allow(&ip) {
+                        return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+                    }
+                    json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({ "error": "当前密码不正确" }),
+                        true,
+                    )
+                }
                 Err(err) => json_response(
                     StatusCode::BAD_REQUEST,
                     &serde_json::json!({ "error": err.to_string() }),
@@ -1078,6 +1178,10 @@ impl Api {
         }
 
         if path == "/api/v1/auth/email" && *method == Method::POST {
+            let ip = client_ip(&req);
+            if self.auth_fails.is_limited(&ip) {
+                return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct ChangeEmailReq {
@@ -1088,10 +1192,17 @@ impl Api {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            return match self
-                .auth_store
-                .change_email(&body.current_password, &body.new_email)
+            let auth_store = self.auth_store.clone();
+            let email_res = match self
+                .run_pbkdf2_job(move || {
+                    auth_store.change_email(&body.current_password, &body.new_email)
+                })
+                .await
             {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            };
+            return match email_res {
                 Ok(acc) => json_response(
                     StatusCode::OK,
                     &serde_json::json!({
@@ -1101,11 +1212,16 @@ impl Api {
                     }),
                     true,
                 ),
-                Err(AuthError::InvalidCredentials) => json_response(
-                    StatusCode::BAD_REQUEST,
-                    &serde_json::json!({ "error": "当前密码不正确" }),
-                    true,
-                ),
+                Err(AuthError::InvalidCredentials) => {
+                    if !self.auth_fails.allow(&ip) {
+                        return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+                    }
+                    json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({ "error": "当前密码不正确" }),
+                        true,
+                    )
+                }
                 Err(err) => json_response(
                     StatusCode::BAD_REQUEST,
                     &serde_json::json!({ "error": err.to_string() }),
@@ -1140,6 +1256,9 @@ impl Api {
             return failure_response(StatusCode::METHOD_NOT_ALLOWED, true);
         }
         let ip = client_ip(&req);
+        if self.auth_fails.is_limited(&ip) {
+            return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
+        }
         let auth_rejected = |fails: &FailWindow, peer_ip: &str| -> Response<Body> {
             if !fails.allow(peer_ip) {
                 return failure_response(StatusCode::TOO_MANY_REQUESTS, true);
@@ -1508,7 +1627,12 @@ impl Api {
         }
         let trimmed = path.strip_prefix("/api/v1/").unwrap_or("");
         let p: Vec<&str> = trimmed.split('/').collect();
-        let id = if p.len() > 1 { p[1] } else { "" };
+        let decoded_id = if p.len() > 1 {
+            percent_decode_segment(p[1])
+        } else {
+            String::new()
+        };
+        let id = decoded_id.as_str();
 
         match p[0] {
             "logs" => {
@@ -1875,9 +1999,10 @@ impl Api {
             .iter()
             .filter(|n| !n.revoked && n.is_offline())
             .count();
+        let active_nodes = nodes.iter().filter(|n| !n.revoked).count();
         let enabled_mappings = mappings.iter().filter(|m| m.enabled).count();
         Ok(serde_json::json!({
-            "total_nodes": nodes.len(),
+            "total_nodes": active_nodes,
             "online_nodes": online,
             "offline_nodes": offline_mode,
             "total_mappings": mappings.len(),
@@ -1909,7 +2034,7 @@ impl Api {
                 "master",
                 "",
                 "INFO",
-                &format!(
+                format!(
                     "management operation completed resource={} method={} id={}",
                     resource, method, id
                 ),
@@ -2081,7 +2206,8 @@ impl Api {
                 cfg_dir
             ));
         }
-        let expires_at = Utc::now().timestamp() + input.ttl_seconds;
+        // Enrollment tokens are persistently valid until revoked or credential-reset (0 = no auto-expiry).
+        let expires_at = 0_i64;
         json_response(
             StatusCode::OK,
             &serde_json::json!({
@@ -2532,13 +2658,12 @@ fn join_address(raw: &str) -> Result<(String, String), &'static str> {
     if host.is_empty() {
         return Err("master_url must be an HTTP or HTTPS origin");
     }
-    if host.parse::<IpAddr>().is_err() {
-        if !host
+    if host.parse::<IpAddr>().is_err()
+        && !host
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
-        {
-            return Err("invalid hostname");
-        }
+    {
+        return Err("invalid hostname");
     }
     let port = match u.port() {
         Some(0) => return Err("invalid port"),
@@ -2647,6 +2772,29 @@ fn is_trusted_proxy_ip(peer: &str) -> bool {
     false
 }
 
+fn percent_decode_segment(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 fn parse_query(raw: &str) -> HashMap<String, String> {
     if raw.is_empty() {
         return HashMap::new();
@@ -2656,6 +2804,7 @@ fn parse_query(raw: &str) -> HashMap<String, String> {
         .collect()
 }
 
+#[allow(clippy::result_large_err)]
 async fn decode_json_body<T: DeserializeOwned>(
     req: Request<Body>,
     limit: usize,
@@ -2738,7 +2887,7 @@ fn failure_response(status: StatusCode, no_store: bool) -> Response<Body> {
     json_response(status, &serde_json::json!({ "error": text }), no_store)
 }
 
-pub fn validate_embedded_web_dir(path: &PathBuf) -> bool {
+pub fn validate_embedded_web_dir(path: &Path) -> bool {
     path.join("index.html").is_file()
 }
 
@@ -3598,5 +3747,92 @@ mod tests {
             "unknown /api/v1/* must never fall back to index.html, got {}",
             missing_api.status()
         );
+
+        let post_spa = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/topology")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(post_spa.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn login_rate_limiter_blocks_valid_password_once_ip_is_limited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("rl.db").to_string_lossy().to_string();
+        let key_path = tmp.path().join("rl.key").to_string_lossy().to_string();
+        let store = Arc::new(Store::open(&db_path, &key_path).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db_path.clone(),
+                html_dir: String::new(),
+            },
+        );
+        let secret = api.auth_store.current_install_secret().unwrap();
+        let setup_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "install_secret": secret,
+                            "email": "admin@example.com",
+                            "password": "CorrectHorseBattery9!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(setup_resp.status(), StatusCode::CREATED);
+
+        // Exhaust 30 wrong login attempts
+        for _ in 0..30 {
+            let resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "email": "admin@example.com",
+                                "password": "wrong-password-guess"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 31st attempt WITH THE REAL PASSWORD must still be rejected with 429 Too Many Requests!
+        let bypass_attempt = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "admin@example.com",
+                            "password": "CorrectHorseBattery9!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bypass_attempt.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

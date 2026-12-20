@@ -648,7 +648,9 @@ textarea:disabled {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 12px 10px 16px;
+  padding-block: 10px;
+  padding-inline-start: 16px;
+  padding-inline-end: 12px;
   border-radius: var(--radius-md);
   corner-shape: squircle;
   background: var(--surface-4);
@@ -671,7 +673,9 @@ textarea:disabled {
   align-items: center;
   gap: 10px;
   max-width: min(440px, calc(100vw - 32px));
-  padding: 10px 12px 10px 14px;
+  padding-block: 10px;
+  padding-inline-start: 14px;
+  padding-inline-end: 12px;
   border-radius: var(--radius-md);
   corner-shape: squircle;
   background: var(--surface-3);
@@ -2117,6 +2121,7 @@ textarea:disabled {
   height: clamp(500px, calc(100dvh - 208px), 900px);
   overflow: hidden;
   overscroll-behavior-x: auto;
+  touch-action: none;
   direction: ltr;
   cursor: grab;
   user-select: none;
@@ -2132,6 +2137,18 @@ textarea:disabled {
   display: block;
   width: 100%;
   height: 100%;
+}
+.topology-svg [role='button']:focus-visible {
+  outline: none;
+}
+.topology-svg [role='button']:focus-visible > rect {
+  stroke: var(--accent-strong);
+  stroke-width: 2px;
+}
+
+textarea.onboarding-cmd-box {
+  font-size: var(--fs-caption);
+  line-height: 1.5;
 }
 
 .topology-selection-bar {
@@ -2557,12 +2574,12 @@ textarea:disabled {
   padding: 12px 16px;
   border-block-end: var(--hairline-width) solid var(--line-hairline);
 }
-.cmdk-input {
+.cmdk-input-wrap input.cmdk-input {
   border: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
   padding: 0 !important;
-  font-size: var(--fs-body) !important;
+  font-size: var(--fs-body);
 }
 .cmdk-results {
   max-height: 360px;
@@ -3023,9 +3040,15 @@ textarea {
   input[type='number'],
   input[type='url'],
   textarea,
+  textarea.onboarding-cmd-box,
+  .cmdk-input-wrap input.cmdk-input,
   .select-search,
   .pagination-jump {
     font-size: 16px;
+    min-height: 44px;
+  }
+
+  .select-trigger {
     min-height: 44px;
   }
 

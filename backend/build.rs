@@ -19,6 +19,21 @@ fn main() {
         let _ = fs::write(&index_path, "<!doctype html><html><body>Veilink</body></html>\n");
     }
 
+    if let Ok(html) = fs::read_to_string(&index_path) {
+        if html.contains("/assets/") && !dist_dir.join("assets").is_dir() {
+            println!(
+                "cargo:warning=internal/webui/dist/index.html references /assets/* but internal/webui/dist/assets is missing; run `npm --prefix ../frontend run build` before release builds"
+            );
+            if std::env::var("PROFILE").ok().as_deref() == Some("release")
+                && std::env::var("VEILINK_ALLOW_EMPTY_WEBUI").ok().as_deref() != Some("1")
+            {
+                panic!(
+                    "Release build aborted: frontend assets missing under backend/internal/webui/dist/assets. Run `npm --prefix frontend run build` first (or set VEILINK_ALLOW_EMPTY_WEBUI=1 to override)."
+                );
+            }
+        }
+    }
+
     let version = std::env::var("VEILINK_VERSION")
         .ok()
         .filter(|s| !s.trim().is_empty())

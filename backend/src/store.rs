@@ -248,6 +248,8 @@ impl Drop for Subscription {
     }
 }
 
+type TxExtraHook<'a> = Box<dyn FnOnce(&Transaction) -> Result<(), StoreError> + 'a>;
+
 impl Store {
     pub fn open(path: &str, key_path: &str) -> Result<Self, StoreError> {
         if let Some(dir) = Path::new(path).parent() {
@@ -275,10 +277,14 @@ impl Store {
                 }
                 let mut new_key = vec![0u8; 32];
                 rand::rng().fill_bytes(&mut new_key);
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(key_path)?;
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(key_path)?;
                 use std::io::Write;
                 f.write_all(&new_key)?;
                 f.sync_all()?;
@@ -293,11 +299,14 @@ impl Store {
         }
         set_file_perm_0600(Path::new(key_path))?;
         {
-            let _f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(path)?;
+            let mut db_opts = OpenOptions::new();
+            db_opts.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                db_opts.mode(0o600);
+            }
+            let _f = db_opts.open(path)?;
         }
         set_file_perm_0600(Path::new(path))?;
 
@@ -527,6 +536,8 @@ impl Store {
     fn save_node_internal(&self, mut n: Node, embedded: bool) -> Result<Node, StoreError> {
         if n.id.is_empty() {
             n.id = auth::token();
+        } else if !tunnel::identifier_ok(&n.id) {
+            return Err(StoreError::Invalid(String::new()));
         }
         let action_id = n.id.clone();
         let mut saved_node = n.clone();
@@ -1263,7 +1274,7 @@ impl Store {
             .nodes
             .get(id)
             .cloned()
-            .ok_or_else(|| StoreError::Auth)?;
+            .ok_or(StoreError::Auth)?;
         if applied < 0 || applied > n.desired_revision {
             return Err(StoreError::Invalid(String::new()));
         }
@@ -1652,6 +1663,8 @@ impl Store {
         }
         if m.id.is_empty() {
             m.id = auth::token();
+        } else if !tunnel::identifier_ok(&m.id) {
+            return Err(StoreError::Invalid(String::new()));
         }
         let action_id = m.id.clone();
         let mut saved = m.clone();
@@ -1748,7 +1761,7 @@ impl Store {
         action: &str,
         id: &str,
         f: F,
-        extra: Option<Box<dyn FnOnce(&Transaction) -> Result<(), StoreError> + '_>>,
+        extra: Option<TxExtraHook<'_>>,
     ) -> Result<(), StoreError>
     where
         F: FnOnce(&mut State, &[u8]) -> Result<(), StoreError>,

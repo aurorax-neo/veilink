@@ -5,6 +5,8 @@ export type StreamState = 'disconnected' | 'connecting' | 'connected' | 'reconne
 type EventHandler = (data: unknown) => void
 type StateHandler = (state: StreamState) => void
 
+const RECONNECT_DELAYS_MS = [1500, 3000, 6000, 12000, 15000]
+
 export class VeilinkStream {
   private es: EventSource | null = null
   private handlers = new Map<string, Set<EventHandler>>()
@@ -12,6 +14,7 @@ export class VeilinkStream {
   private state: StreamState = 'disconnected'
   private types?: string[]
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
   private active = false
   private generation = 0
 
@@ -33,6 +36,19 @@ export class VeilinkStream {
     return () => { this.stateHandlers.delete(fn) }
   }
 
+  private scheduleReconnect(gen: number) {
+    if (!this.active || gen !== this.generation || this.reconnectTimer !== null) return
+    this.setState('reconnecting')
+    const idx = Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+    const delay = RECONNECT_DELAYS_MS[idx]
+    this.reconnectAttempt += 1
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      if (!this.active || gen !== this.generation) return
+      void this.connect(this.types)
+    }, delay)
+  }
+
   async connect(types?: string[]) {
     this.clearReconnect()
     this.es?.close()
@@ -42,7 +58,16 @@ export class VeilinkStream {
     const gen = ++this.generation
     this.setState(this.state === 'reconnecting' ? 'reconnecting' : 'connecting')
 
-    const { token } = await api<{ token: string }>('/stream/token', 'POST')
+    let token = ''
+    try {
+      const res = await api<{ token: string }>('/stream/token', 'POST')
+      token = res.token
+    } catch {
+      if (this.active && gen === this.generation) {
+        this.scheduleReconnect(gen)
+      }
+      return
+    }
     if (!this.active || gen !== this.generation) return
 
     const params = new URLSearchParams({ token })
@@ -51,13 +76,15 @@ export class VeilinkStream {
     const es = new EventSource(url)
     this.es = es
 
-    es.addEventListener('hello', () => {
-      if (this.es === es && this.active) this.setState('connected')
-    })
-
-    es.onopen = () => {
-      if (this.es === es && this.active) this.setState('connected')
+    const markConnected = () => {
+      if (this.es === es && this.active) {
+        this.reconnectAttempt = 0
+        this.setState('connected')
+      }
     }
+
+    es.addEventListener('hello', markConnected)
+    es.onopen = markConnected
 
     es.onmessage = (e) => this.dispatch('message', e.data)
     for (const type of ['log', 'node', 'tunnel', 'stats']) {
@@ -73,20 +100,7 @@ export class VeilinkStream {
         es.close()
         this.es = null
       }
-      if (!this.active || gen !== this.generation || this.reconnectTimer !== null) return
-      this.setState('reconnecting')
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null
-        if (!this.active || gen !== this.generation) return
-        void this.connect(this.types).catch(() => {
-          if (this.active && gen === this.generation && this.reconnectTimer === null) {
-            this.reconnectTimer = setTimeout(() => {
-              this.reconnectTimer = null
-              if (this.active && gen === this.generation) void this.connect(this.types).catch(() => {})
-            }, 3000)
-          }
-        })
-      }, 1500)
+      this.scheduleReconnect(gen)
     }
   }
 
@@ -112,6 +126,7 @@ export class VeilinkStream {
   disconnect() {
     this.active = false
     this.generation++
+    this.reconnectAttempt = 0
     this.clearReconnect()
     this.es?.close()
     this.es = null

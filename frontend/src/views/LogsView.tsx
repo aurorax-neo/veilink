@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, Download, FileJson, FileSpreadsheet, FileText, Pause, Play, Search, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
-import { byNameAndId, formatTime, isOfflineNode, logLevelTone, nodeName } from '../format'
+import { byNameAndId, formatTime, isOfflineNode, logLevelTone, nodeName, serverNowMs } from '../format'
 import { formatLogsCsv, formatLogsJson, formatLogsPlain, triggerTextDownload } from '../lib/logExport'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import { stream } from '../stream'
@@ -243,7 +243,7 @@ export function LogsView() {
       toast('当前筛选结果为空，无可导出日志。', true)
       return
     }
-    const stamp = formatTime(Date.now()).replace(/[/:\s]/g, '-')
+    const stamp = formatTime(serverNowMs()).replace(/[/:\s]/g, '-')
     if (kind === 'log') {
       triggerTextDownload(`veilink-logs-${stamp}.log`, formatLogsPlain(filteredLogs, sourceLabel), 'text/plain;charset=utf-8')
     } else if (kind === 'json') {

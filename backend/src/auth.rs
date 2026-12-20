@@ -297,8 +297,12 @@ const PBKDF2_ITERATIONS: u32 = 210_000;
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const INSTALL_SECRET_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 // Static dummy hash used for constant-time timing mitigation when email does not exist.
+#[cfg(test)]
 const DUMMY_PASSWORD_HASH: &str =
     "pbkdf2_sha256$10000$00112233445566778899aabbccddeeff$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+#[cfg(not(test))]
+const DUMMY_PASSWORD_HASH: &str =
+    "pbkdf2_sha256$210000$00112233445566778899aabbccddeeff$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminAccount {
@@ -350,7 +354,10 @@ pub fn validate_email(raw: &str) -> Result<String, AuthError> {
     if normalized.is_empty() || normalized.len() > 254 {
         return Err(AuthError::InvalidEmail("请输入有效的管理员邮箱地址".into()));
     }
-    if normalized.bytes().any(|b| b.is_ascii_whitespace() || b < 0x21 || b > 0x7e) {
+    if normalized
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || !(0x21..=0x7e).contains(&b))
+    {
         return Err(AuthError::InvalidEmail("邮箱地址不能包含空格或非法字符".into()));
     }
     let Some((local, domain)) = normalized.split_once('@') else {
@@ -443,7 +450,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     let Ok(iters) = parts[1].parse::<u32>() else {
         return false;
     };
-    if iters < 1_000 || iters > 2_000_000 {
+    if !(1_000..=2_000_000).contains(&iters) {
         return false;
     }
     let (Ok(salt), Ok(expected)) = (hex::decode(parts[2]), hex::decode(parts[3])) else {
@@ -505,11 +512,14 @@ fn write_secret_file(path: &Path, secret: &str) -> anyhow::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

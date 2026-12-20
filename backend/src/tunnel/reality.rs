@@ -69,6 +69,12 @@ pub struct RealityReplayCache {
     dest_flights: Mutex<HashMap<(String, bool), (MirroredDestFlight, Instant)>>,
 }
 
+impl Default for RealityReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RealityReplayCache {
     pub fn new() -> Self {
         Self {
@@ -259,10 +265,7 @@ impl TrafficCipher {
 
     fn next_nonce(&mut self) -> io::Result<[u8; 12]> {
         if self.seq == u64::MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "TLS record sequence overflow",
-            ));
+            return Err(io::Error::other("TLS record sequence overflow"));
         }
         let mut nonce = self.iv;
         let seq_bytes = self.seq.to_be_bytes();
@@ -517,7 +520,7 @@ fn derive_reality_auth_key(shared: &[u8; 32], salt20: &[u8]) -> io::Result<[u8; 
     let hk = Hkdf::<Sha256>::new(Some(salt20), shared);
     let mut auth_key = [0u8; 32];
     hk.expand(b"REALITY", &mut auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "HKDF expand failed"))?;
+        .map_err(|_| io::Error::other("HKDF expand failed"))?;
     Ok(auth_key)
 }
 
@@ -528,7 +531,7 @@ fn encrypt_reality_session_id(
     aad: &[u8],
 ) -> io::Result<[u8; 32]> {
     let unbound = UnboundKey::new(&AES_256_GCM, auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM key failed"))?;
+        .map_err(|_| io::Error::other("AES-GCM key failed"))?;
     let cipher = LessSafeKey::new(unbound);
     let mut n = [0u8; 12];
     n.copy_from_slice(&nonce12[..12]);
@@ -539,7 +542,7 @@ fn encrypt_reality_session_id(
             RingAad::from(aad),
             &mut buf,
         )
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM encrypt failed"))?;
+        .map_err(|_| io::Error::other("AES-GCM encrypt failed"))?;
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&buf);
     out[16..].copy_from_slice(tag.as_ref());
@@ -553,7 +556,7 @@ fn decrypt_reality_session_id(
     aad: &[u8],
 ) -> io::Result<[u8; 16]> {
     let unbound = UnboundKey::new(&AES_256_GCM, auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "AES-GCM key failed"))?;
+        .map_err(|_| io::Error::other("AES-GCM key failed"))?;
     let cipher = LessSafeKey::new(unbound);
     let mut n = [0u8; 12];
     n.copy_from_slice(&nonce12[..12]);
@@ -1075,7 +1078,7 @@ pub async fn reality_accept_stream(
             }
         }
         let rec_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
-        if raw[0] != 0x16 || rec_len > MAX_TLS_CIPHERTEXT_LEN || rec_len < 44 {
+        if raw[0] != 0x16 || !(44..=MAX_TLS_CIPHERTEXT_LEN).contains(&rec_len) {
             break 'read_ch Err(raw);
         }
         let need_total = 5 + rec_len;
@@ -1291,7 +1294,7 @@ pub async fn reality_accept_stream(
     let ed_pub = ed_signing.verifying_key().to_bytes();
 
     let mut mac = <HmacSha512 as Mac>::new_from_slice(&auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "HMAC key"))?;
+        .map_err(|_| io::Error::other("HMAC key"))?;
     mac.update(&ed_pub);
     let hmac_bytes = mac.clone().finalize().into_bytes();
     let mut hmac_sig = [0u8; 64];
@@ -1302,7 +1305,7 @@ pub async fn reality_accept_stream(
         mac.update(&sh_msg);
         let transcript_mac = mac.finalize().into_bytes();
         let sig = crate::model::sign_mldsa65(&cfg.mldsa65_seed, transcript_mac.as_slice())
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
         Some(sig)
     } else {
         None
@@ -1759,15 +1762,15 @@ fn parse_client_hello(hs_msg: &[u8]) -> io::Result<ParsedClientHello> {
     }
     let cs_len = u16::from_be_bytes([hs_msg[pos], hs_msg[pos + 1]]) as usize;
     pos += 2;
-    if pos + cs_len > hs_msg.len() || cs_len % 2 != 0 {
+    if pos + cs_len > hs_msg.len() || !cs_len.is_multiple_of(2) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid cipher suites",
         ));
     }
     let mut cipher_suites = Vec::with_capacity(cs_len / 2);
-    for chunk in hs_msg[pos..pos + cs_len].chunks_exact(2) {
-        cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in hs_msg[pos..pos + cs_len].as_chunks::<2>().0 {
+        cipher_suites.push(u16::from_be_bytes(*chunk));
     }
     pos += cs_len;
 
@@ -1838,32 +1841,30 @@ fn parse_client_hello(hs_msg: &[u8]) -> io::Result<ParsedClientHello> {
                     }
                 }
             }
-            0x0033 => {
-                if ext_data.len() >= 2 {
-                    let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
-                    let mut kpos = 2usize;
-                    let kend = (2 + list_len).min(ext_data.len());
-                    while kpos + 4 <= kend {
-                        let group = u16::from_be_bytes([ext_data[kpos], ext_data[kpos + 1]]);
-                        let klen =
-                            u16::from_be_bytes([ext_data[kpos + 2], ext_data[kpos + 3]]) as usize;
-                        kpos += 4;
-                        if kpos + klen > kend {
-                            break;
-                        }
-                        if group == 0x001d && klen == 32 {
-                            let mut pk = [0u8; 32];
-                            pk.copy_from_slice(&ext_data[kpos..kpos + 32]);
-                            x25519_pub = Some(pk);
-                        } else if group == 0x11ec && klen == 1216 {
-                            let mut ek = [0u8; 1184];
-                            let mut pk = [0u8; 32];
-                            ek.copy_from_slice(&ext_data[kpos..kpos + 1184]);
-                            pk.copy_from_slice(&ext_data[kpos + 1184..kpos + 1216]);
-                            mlkem768_share = Some((ek, pk));
-                        }
-                        kpos += klen;
+            0x0033 if ext_data.len() >= 2 => {
+                let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                let mut kpos = 2usize;
+                let kend = (2 + list_len).min(ext_data.len());
+                while kpos + 4 <= kend {
+                    let group = u16::from_be_bytes([ext_data[kpos], ext_data[kpos + 1]]);
+                    let klen =
+                        u16::from_be_bytes([ext_data[kpos + 2], ext_data[kpos + 3]]) as usize;
+                    kpos += 4;
+                    if kpos + klen > kend {
+                        break;
                     }
+                    if group == 0x001d && klen == 32 {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&ext_data[kpos..kpos + 32]);
+                        x25519_pub = Some(pk);
+                    } else if group == 0x11ec && klen == 1216 {
+                        let mut ek = [0u8; 1184];
+                        let mut pk = [0u8; 32];
+                        ek.copy_from_slice(&ext_data[kpos..kpos + 1184]);
+                        pk.copy_from_slice(&ext_data[kpos + 1184..kpos + 1216]);
+                        mlkem768_share = Some((ek, pk));
+                    }
+                    kpos += klen;
                 }
             }
             _ => {}
@@ -2310,7 +2311,7 @@ fn verify_reality_certificate(
     let cert_sig = &cert_der[sig_hdr_pos + 3..];
 
     let mut mac = <HmacSha512 as Mac>::new_from_slice(auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "HMAC key"))?;
+        .map_err(|_| io::Error::other("HMAC key"))?;
     mac.update(&ed_pub);
     let expected_sig = mac.clone().finalize().into_bytes();
 
@@ -3089,7 +3090,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RealityWriteHalf<W> {
             }
             Poll::Ready(Err(e)) => {
                 this.pending_write_len = 0;
-                return Poll::Ready(Err(e))
+                Poll::Ready(Err(e))
             }
             Poll::Pending => Poll::Pending,
         }

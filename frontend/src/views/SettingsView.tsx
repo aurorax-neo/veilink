@@ -81,7 +81,7 @@ export function SettingsView() {
       {activeTab === 'service' ? (
         <section className="panel">
           <header className="panel-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Server size={15} style={{ color: 'var(--accent-strong)' }} />
               <h2>{dict.settings.serviceTitle}</h2>
               {status && (
@@ -93,15 +93,6 @@ export function SettingsView() {
                 />
               )}
             </div>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={!serviceLoaded}
-              onClick={() => setConfirmSaveOpen(true)}
-            >
-              <Save size={14} />
-              <span>{dict.settings.saveConfig}</span>
-            </button>
           </header>
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="form-grid-2">
@@ -160,6 +151,17 @@ export function SettingsView() {
             {serviceNotice && (
               <Alert tone={serviceNotice.bad ? 'bad' : 'info'}>{serviceNotice.text}</Alert>
             )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={!serviceLoaded}
+                onClick={() => setConfirmSaveOpen(true)}
+              >
+                <Save size={14} />
+                <span>{dict.settings.saveConfig}</span>
+              </button>
+            </div>
           </div>
         </section>
       ) : (

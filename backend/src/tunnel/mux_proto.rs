@@ -150,13 +150,18 @@ pub fn encode_xudp_new(
 }
 
 pub fn encode_xudp_keep(session_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + payload.len());
+    let capped = if payload.len() > u16::MAX as usize {
+        &payload[..u16::MAX as usize]
+    } else {
+        payload
+    };
+    let mut out = Vec::with_capacity(8 + capped.len());
     out.extend_from_slice(&4u16.to_be_bytes());
     out.extend_from_slice(&session_id.to_be_bytes());
     out.push(XUDP_STATUS_KEEP);
     out.push(XUDP_OPT_DATA);
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    out.extend_from_slice(payload);
+    out.extend_from_slice(&(capped.len() as u16).to_be_bytes());
+    out.extend_from_slice(capped);
     out
 }
 
@@ -461,10 +466,13 @@ impl SmuxPeerWindow {
     }
 }
 
+const SMUX_MAX_STREAMS: usize = 1024;
+
 struct SmuxRecvState {
     chunks: VecDeque<Bytes>,
     queued_bytes: usize,
     eof: bool,
+    reader_dropped: bool,
     read_waker: Option<std::task::Waker>,
 }
 
@@ -474,6 +482,7 @@ impl SmuxRecvState {
             chunks: VecDeque::with_capacity(32),
             queued_bytes: 0,
             eof: false,
+            reader_dropped: false,
             read_waker: None,
         }
     }
@@ -506,7 +515,9 @@ pub(crate) struct SmuxSubStream {
 pub(crate) struct SmuxReadHalf {
     id: u32,
     ctrl_tx: mpsc::UnboundedSender<SmuxFrame>,
+    streams: Arc<Mutex<HashMap<u32, SmuxStreamEntry>>>,
     recv: Arc<Mutex<SmuxRecvState>>,
+    fin_sent: Arc<AtomicBool>,
     cur_chunk: Bytes,
     local_consumed: u32,
     last_ack_consumed: u32,
@@ -524,14 +535,54 @@ pub(crate) struct SmuxWriteHalf {
     peer_fin: Arc<AtomicBool>,
 }
 
+fn enqueue_smux_fin_ordered(
+    id: u32,
+    data_tx: &mpsc::Sender<SmuxFrame>,
+    ctrl_tx: &mpsc::UnboundedSender<SmuxFrame>,
+) {
+    let fin_frame = (SMUX_CMD_FIN, id, Bytes::new());
+    if let Err(mpsc::error::TrySendError::Full(frame)) = data_tx.try_send(fin_frame) {
+        let _ = ctrl_tx.send(frame);
+    }
+}
+
+impl Drop for SmuxReadHalf {
+    fn drop(&mut self) {
+        {
+            let mut rg = self.recv.lock().unwrap();
+            rg.reader_dropped = true;
+            rg.chunks.clear();
+            rg.queued_bytes = 0;
+            rg.read_waker = None;
+        }
+        if self.fin_sent.load(Ordering::Acquire) {
+            self.streams.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
 impl Drop for SmuxWriteHalf {
     fn drop(&mut self) {
         if !self.fin_sent.swap(true, Ordering::AcqRel) {
-            let _ = self.ctrl_tx.send((SMUX_CMD_FIN, self.id, Bytes::new()));
+            enqueue_smux_fin_ordered(self.id, &self.data_tx, &self.ctrl_tx);
         }
-        if self.peer_fin.load(Ordering::Acquire) {
+        let reader_gone = self.recv_dropped_or_peer_fin();
+        if reader_gone {
             self.streams.lock().unwrap().remove(&self.id);
         }
+    }
+}
+
+impl SmuxWriteHalf {
+    fn recv_dropped_or_peer_fin(&self) -> bool {
+        if self.peer_fin.load(Ordering::Acquire) {
+            return true;
+        }
+        self.streams
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .is_some_and(|e| e.recv.lock().unwrap().reader_dropped)
     }
 }
 
@@ -540,12 +591,17 @@ impl Drop for SmuxSubStream {
         if self.was_split {
             return;
         }
+        {
+            let mut rg = self.recv.lock().unwrap();
+            rg.reader_dropped = true;
+            rg.chunks.clear();
+            rg.queued_bytes = 0;
+            rg.read_waker = None;
+        }
         if !self.fin_sent.swap(true, Ordering::AcqRel) {
-            let _ = self.ctrl_tx.send((SMUX_CMD_FIN, self.id, Bytes::new()));
+            enqueue_smux_fin_ordered(self.id, &self.data_tx, &self.ctrl_tx);
         }
-        if self.peer_fin.load(Ordering::Acquire) {
-            self.streams.lock().unwrap().remove(&self.id);
-        }
+        self.streams.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -558,7 +614,9 @@ impl SmuxSubStream {
             SmuxReadHalf {
                 id: self.id,
                 ctrl_tx: self.ctrl_tx.clone(),
+                streams: self.streams.clone(),
                 recv: self.recv.clone(),
+                fin_sent: self.fin_sent.clone(),
                 cur_chunk,
                 local_consumed: self.local_consumed,
                 last_ack_consumed: self.last_ack_consumed,
@@ -578,6 +636,7 @@ impl SmuxSubStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_smux_read_inner(
     id: u32,
     ctrl_tx: &mpsc::UnboundedSender<SmuxFrame>,
@@ -980,15 +1039,17 @@ fn sample_smux_ka_delay() -> Duration {
     Duration::from_millis(8500 + (u16::from_le_bytes(b) as u64 % 6000))
 }
 
-fn spawn_smux_engine(
-    stream: BoxStream,
-    accept_tx: Option<mpsc::Sender<BoxStream>>,
-) -> (
+type SmuxEngineParts = (
     mpsc::UnboundedSender<SmuxFrame>,
     mpsc::Sender<SmuxFrame>,
     Arc<Mutex<HashMap<u32, SmuxStreamEntry>>>,
     Arc<AtomicBool>,
-) {
+);
+
+fn spawn_smux_engine(
+    stream: BoxStream,
+    accept_tx: Option<mpsc::Sender<BoxStream>>,
+) -> SmuxEngineParts {
     let (mut rd, mut wr) = super::split_box_stream(stream);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<SmuxFrame>();
     let (data_tx, mut data_rx) = mpsc::channel::<SmuxFrame>(1024);
@@ -999,20 +1060,29 @@ fn spawn_smux_engine(
     let streams_w = streams.clone();
     let write_task = tokio::spawn(async move {
         let mut batch = Vec::with_capacity(65536 + 1024);
+        let mut deferred_fins: Vec<SmuxFrame> = Vec::new();
         loop {
-            let first = tokio::select! {
+            let (from_ctrl, first) = tokio::select! {
                 biased;
-                c = ctrl_rx.recv() => c,
-                d = data_rx.recv() => d,
+                c = ctrl_rx.recv() => (true, c),
+                d = data_rx.recv() => (false, d),
             };
             let Some(frame) = first else {
                 break;
             };
             batch.clear();
-            append_smux_frame(&mut batch, frame);
+            if from_ctrl && frame.0 == SMUX_CMD_FIN {
+                deferred_fins.push(frame);
+            } else {
+                append_smux_frame(&mut batch, frame);
+            }
             while batch.len() < 32768 {
                 if let Ok(cf) = ctrl_rx.try_recv() {
-                    append_smux_frame(&mut batch, cf);
+                    if cf.0 == SMUX_CMD_FIN {
+                        deferred_fins.push(cf);
+                    } else {
+                        append_smux_frame(&mut batch, cf);
+                    }
                 } else if let Ok(df) = data_rx.try_recv() {
                     append_smux_frame(&mut batch, df);
                 } else {
@@ -1020,12 +1090,37 @@ fn spawn_smux_engine(
                 }
             }
             while let Ok(cf) = ctrl_rx.try_recv() {
-                append_smux_frame(&mut batch, cf);
-                if batch.len() >= 98304 {
-                    break;
+                if cf.0 == SMUX_CMD_FIN {
+                    deferred_fins.push(cf);
+                } else {
+                    append_smux_frame(&mut batch, cf);
+                    if batch.len() >= 98304 {
+                        break;
+                    }
                 }
             }
-            if wr.write_all(&batch).await.is_err() || wr.flush().await.is_err() {
+            if !deferred_fins.is_empty() {
+                let mut flush_err = false;
+                while let Ok(df) = data_rx.try_recv() {
+                    append_smux_frame(&mut batch, df);
+                    if batch.len() >= 65536 {
+                        if wr.write_all(&batch).await.is_err() || wr.flush().await.is_err() {
+                            flush_err = true;
+                            break;
+                        }
+                        batch.clear();
+                    }
+                }
+                if flush_err {
+                    break;
+                }
+                for fin in deferred_fins.drain(..) {
+                    append_smux_frame(&mut batch, fin);
+                }
+            }
+            if !batch.is_empty()
+                && (wr.write_all(&batch).await.is_err() || wr.flush().await.is_err())
+            {
                 break;
             }
         }
@@ -1096,15 +1191,34 @@ fn spawn_smux_engine(
                 match cmd {
                     SMUX_CMD_SYN => {
                         if let Some(ref acc) = accept_tx {
-                            if let Ok(sub) = build_smux_substream(
-                                sid,
-                                ctrl_r.clone(),
-                                data_r.clone(),
-                                &streams_r,
-                                false,
-                            ) {
-                                if acc.send(sub).await.is_err() {
-                                    break 'read_loop;
+                            let reject = {
+                                let g = streams_r.lock().unwrap();
+                                if sid == 0 || g.contains_key(&sid) {
+                                    Some(false)
+                                } else if g.len() >= SMUX_MAX_STREAMS {
+                                    Some(true)
+                                } else {
+                                    None
+                                }
+                            };
+                            match reject {
+                                Some(send_fin) => {
+                                    if send_fin {
+                                        let _ = ctrl_r.send((SMUX_CMD_FIN, sid, Bytes::new()));
+                                    }
+                                }
+                                None => {
+                                    if let Ok(sub) = build_smux_substream(
+                                        sid,
+                                        ctrl_r.clone(),
+                                        data_r.clone(),
+                                        &streams_r,
+                                        false,
+                                    ) {
+                                        if acc.send(sub).await.is_err() {
+                                            break 'read_loop;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1117,16 +1231,19 @@ fn spawn_smux_engine(
                                 let mut overflow = false;
                                 let wk = {
                                     let mut rg = recv_arc.lock().unwrap();
-                                    if rg.queued_bytes.saturating_add(body.len())
+                                    if rg.reader_dropped {
+                                        None
+                                    } else if rg.queued_bytes.saturating_add(body.len())
                                         > SMUX_MAX_RECV_BUF
                                     {
                                         rg.eof = true;
                                         overflow = true;
+                                        rg.read_waker.take()
                                     } else {
                                         rg.queued_bytes += body.len();
                                         rg.chunks.push_back(body);
+                                        rg.read_waker.take()
                                     }
-                                    rg.read_waker.take()
                                 };
                                 if let Some(w) = wk {
                                     w.wake();
@@ -2318,5 +2435,52 @@ mod tests {
             drop(opener);
             responder.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn smux_abrupt_drop_never_truncates_queued_psh_frames() {
+        let (srv_carrier, cli_carrier) = tokio::io::duplex(256 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+        let done_slot = Arc::new(Mutex::new(Some(done_tx)));
+
+        let responder = tokio::spawn(async move {
+            let slot = done_slot.clone();
+            serve_sing_mux_responder(Box::new(cli_carrier), SingMuxProto::Smux, move |mut sub| {
+                let slot_c = slot.clone();
+                tokio::spawn(async move {
+                    let _ = read_sing_mux_stream_request(&mut sub).await.unwrap();
+                    write_sing_mux_stream_response(&mut sub, None).await.unwrap();
+                    let mut received = Vec::new();
+                    sub.read_to_end(&mut received).await.unwrap();
+                    if let Some(tx) = slot_c.lock().unwrap().take() {
+                        let _ = tx.send(received.len());
+                    }
+                });
+            })
+            .await;
+        });
+
+        let opener = SingMuxOpener::new(Box::new(srv_carrier), SingMuxProto::Smux)
+            .await
+            .unwrap();
+        let mut sub = opener.open_tcp_substream("bulk.local", 8080).await.unwrap();
+        let chunk = vec![0x5au8; 8192];
+        let total_expected = 8192 * 16;
+        for _ in 0..16 {
+            sub.write_all(&chunk).await.unwrap();
+        }
+        // Drop immediately WITHOUT calling `sub.shutdown().await`: FIN must not overtake queued PSH!
+        drop(sub);
+
+        let got_len = tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .expect("smux stream EOF timeout")
+            .unwrap();
+        assert_eq!(
+            got_len, total_expected,
+            "SMUX_CMD_FIN from Drop must never overtake queued SMUX_CMD_PSH data frames"
+        );
+        drop(opener);
+        responder.abort();
     }
 }

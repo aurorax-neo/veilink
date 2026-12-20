@@ -211,6 +211,9 @@ fn generate_session_id(x: &XHTTP) -> String {
         "hex" => b"0123456789abcdef",
         other => other.as_bytes(),
     };
+    if table.is_empty() {
+        return uuid::Uuid::new_v4().to_string();
+    }
     let len = (x.session_id_length as usize).clamp(24, 64);
     let mut rnd = vec![0u8; len];
     rand::rng().fill_bytes(&mut rnd);
@@ -249,7 +252,7 @@ fn effective_upload_cap(local: &LocalTLS) -> usize {
     };
     let (mut low, mut high) = (0usize, max_p);
     while low < high {
-        let n = low + (high - low + 1) / 2;
+        let n = low + (high - low).div_ceil(2);
         let encoded = (n * 4).div_ceil(3);
         let chunks = encoded.div_ceil(csize);
         let cost = encoded + chunks * (dkey_len + 40);
@@ -703,10 +706,7 @@ fn parse_xhttp_route(
     local: &LocalTLS,
 ) -> Result<ParsedXhttpRoute, u16> {
     let x = &local.xhttp;
-    let (path_only, query_str) = raw_uri
-        .split_once('?')
-        .map(|(p, q)| (p, q))
-        .unwrap_or((raw_uri, ""));
+    let (path_only, query_str) = raw_uri.split_once('?').unwrap_or((raw_uri, ""));
     let base_path = normalize_xhttp_path(&x.path);
     let Some(sub) = extract_xhttp_subpath(path_only, &base_path) else {
         return Err(404);
@@ -870,6 +870,44 @@ impl XhttpSession {
     }
 }
 
+struct XhttpSessionStreamGuard {
+    inner: tokio::io::DuplexStream,
+    wrote_downlink: Arc<AtomicBool>,
+    _drop_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+impl AsyncRead for XhttpSessionStreamGuard {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for XhttpSessionStreamGuard {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.wrote_downlink.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 impl XhttpServerState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -911,11 +949,28 @@ impl XhttpServerState {
                         < s.max_idle_ms()
             });
             if map.len() >= MAX_XHTTP_SESSIONS {
+                // Evict one unauthenticated pending session (`!dn_taken`) if present before rejecting
+                if let Some(evict_sid) = map
+                    .iter()
+                    .find(|(_, s)| !s.dn_taken.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&evict_sid);
+                }
+            }
+            if map.len() >= MAX_XHTTP_SESSIONS {
                 return None;
             }
         }
 
         let (server_stream, bridge_stream) = tokio::io::duplex(256 * 1024);
+        let (peer_drop_tx, mut peer_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let wrote_downlink = Arc::new(AtomicBool::new(false));
+        let guarded_server_stream = XhttpSessionStreamGuard {
+            inner: server_stream,
+            wrote_downlink: wrote_downlink.clone(),
+            _drop_tx: peer_drop_tx,
+        };
         let (dn_read, mut up_write) = tokio::io::split(bridge_stream);
         let (up_tx, mut up_rx) = mpsc::channel::<SessionPacket>(64);
         let state_weak = Arc::downgrade(self);
@@ -936,22 +991,30 @@ impl XhttpServerState {
             let mut eof_seq: Option<u64> = None;
             let mut abort_session = false;
             loop {
-                let pkt = match tokio::time::timeout(Duration::from_secs(15), up_rx.recv()).await {
-                    Ok(Some(p)) => p,
-                    Ok(None) => break,
-                    Err(_) => {
-                        if let (Some(st), Some(s)) = (state_weak.upgrade(), sess_weak.upgrade()) {
-                            let now = st.epoch.elapsed().as_millis() as u64;
-                            if now.saturating_sub(s.last_active_ms.load(Ordering::Relaxed))
-                                >= s.max_idle_ms()
-                            {
-                                abort_session = true;
-                                break;
+                let pkt = tokio::select! {
+                    _ = &mut peer_drop_rx => {
+                        abort_session = !wrote_downlink.load(Ordering::Relaxed);
+                        break;
+                    }
+                    recv_res = tokio::time::timeout(Duration::from_secs(15), up_rx.recv()) => {
+                        match recv_res {
+                            Ok(Some(p)) => p,
+                            Ok(None) => break,
+                            Err(_) => {
+                                if let (Some(st), Some(s)) = (state_weak.upgrade(), sess_weak.upgrade()) {
+                                    let now = st.epoch.elapsed().as_millis() as u64;
+                                    if now.saturating_sub(s.last_active_ms.load(Ordering::Relaxed))
+                                        >= s.max_idle_ms()
+                                    {
+                                        abort_session = true;
+                                        break;
+                                    }
+                                    continue;
+                                } else {
+                                    abort_session = true;
+                                    break;
+                                }
                             }
-                            continue;
-                        } else {
-                            abort_session = true;
-                            break;
                         }
                     }
                 };
@@ -1006,8 +1069,24 @@ impl XhttpServerState {
                 s.up_done.store(true, Ordering::SeqCst);
                 let dn_taken = s.dn_taken.load(Ordering::SeqCst);
                 let dn_done = s.dn_done.load(Ordering::SeqCst);
-                if abort_session || !dn_taken || dn_done {
+                if abort_session || dn_done {
                     st.remove_session_arc(&sid_owned, &s);
+                } else if !dn_taken {
+                    if wrote_downlink.load(Ordering::Relaxed) {
+                        let st_delayed = st.clone();
+                        let s_delayed = s.clone();
+                        let sid_delayed = sid_owned.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            if !s_delayed.dn_taken.load(Ordering::SeqCst)
+                                || s_delayed.dn_done.load(Ordering::SeqCst)
+                            {
+                                st_delayed.remove_session_arc(&sid_delayed, &s_delayed);
+                            }
+                        });
+                    } else {
+                        st.remove_session_arc(&sid_owned, &s);
+                    }
                 }
             }
         });
@@ -1015,7 +1094,7 @@ impl XhttpServerState {
         map.insert(sid.to_string(), sess.clone());
         drop(map);
 
-        on_new_stream(Box::new(server_stream));
+        on_new_stream(Box::new(guarded_server_stream));
         Some(sess)
     }
 
@@ -1955,7 +2034,7 @@ impl H2XmuxPool {
                 for entry in guard.iter() {
                     if entry.is_usable(local) {
                         let act = entry.active_streams.load(Ordering::Relaxed);
-                        if best.map_or(true, |(_, b_act)| act < b_act) {
+                        if best.is_none_or(|(_, b_act)| act < b_act) {
                             best = Some((entry, act));
                             if act == 0 {
                                 break;
@@ -3621,10 +3700,19 @@ async fn read_http_request_head<R: AsyncRead + Unpin>(
     buf.truncate(rem);
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().unwrap_or("");
+    if req_line
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid control characters in HTTP request line",
+        ));
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let path = parts.next().unwrap_or("/").to_string();
-    if method.is_empty() {
+    if method.is_empty() || !method.bytes().all(is_http_tchar) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid HTTP request line",
@@ -3636,9 +3724,27 @@ async fn read_http_request_head<R: AsyncRead + Unpin>(
     let mut host = String::new();
     let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid control characters in HTTP header",
+            ));
+        }
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
             let v = v.trim();
+            if k.is_empty() || !k.bytes().all(is_http_tchar) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid HTTP header name",
+                ));
+            }
             if k == "host" {
                 host = v.to_string();
             } else if k == "content-length" {
@@ -3665,6 +3771,27 @@ async fn read_http_request_head<R: AsyncRead + Unpin>(
             headers.insert(k, v.to_string());
         }
     }
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
 
     Ok(Some(HttpReqHead {
         method,
@@ -3958,5 +4085,33 @@ mod tests {
             .await
             .expect("seq=4 must unblock immediately once seq=0 completes")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn xhttp_rejects_bare_lf_header_injection_and_evicts_rejected_sessions_immediately() {
+        // 1. Bare LF / CR inside an HTTP header value must be rejected to prevent response splitting
+        let injected = b"OPTIONS /xhttp/ HTTP/1.1\r\nHost: example.com\r\nOrigin: https://evil.test\nSet-Cookie: pwn=1\r\n\r\n";
+        let (mut cli, mut srv) = tokio::io::duplex(4096);
+        cli.write_all(injected).await.unwrap();
+        let mut buf = Vec::new();
+        let err = read_http_request_head(&mut srv, &mut buf, 8192).await;
+        assert!(err.is_err(), "bare LF inside HTTP header must be rejected");
+
+        // 2. Unauthenticated XHTTP session whose downstream stream is rejected & dropped without downlink writes must evict in <50ms
+        let state = XhttpServerState::new();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let sess = state
+            .get_or_create_session(sid, 96, |stream| {
+                // Simulate immediate VLESS rejection dropping `stream`
+                drop(stream);
+            })
+            .expect("session created");
+        drop(sess);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            state.session_count(),
+            0,
+            "rejected unauthenticated XHTTP session must be evicted immediately instead of lingering 30s"
+        );
     }
 }

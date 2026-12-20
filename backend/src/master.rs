@@ -66,7 +66,7 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
         "master",
         "",
         "INFO",
-        &format!("master started addr={} scheme={}", c.listen_addr, mode),
+        format!("master started addr={} scheme={}", c.listen_addr, mode),
     );
 
     let child_cancel = cancel.child_token();
@@ -85,7 +85,7 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
                         "master",
                         "",
                         "ERROR",
-                        &format!("embedded server failed error={}", err),
+                        format!("embedded server failed error={}", err),
                     );
                 }
             }
@@ -338,7 +338,6 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
                 host: addr,
                 port,
                 enabled: true,
-                ..Default::default()
             }],
             ..Default::default()
         })

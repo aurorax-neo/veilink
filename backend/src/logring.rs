@@ -144,6 +144,55 @@ impl Ring {
         out
     }
 
+    /// Drains up to `max_items` oldest entries whose estimated JSON size fits within
+    /// `max_bytes`, preserving any remaining entries in FIFO order for subsequent heartbeats.
+    pub fn drain_batch(&self, max_items: usize, max_bytes: usize) -> Vec<Entry> {
+        if max_items == 0 || max_bytes == 0 {
+            return Vec::new();
+        }
+        let mut g = self.inner.lock();
+        let n = if g.full { g.cap } else { g.pos };
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut all = Vec::with_capacity(n);
+        if g.full {
+            all.extend_from_slice(&g.buf[g.pos..]);
+            all.extend_from_slice(&g.buf[..g.pos]);
+        } else {
+            all.extend_from_slice(&g.buf[..g.pos]);
+        }
+        let mut used_bytes = 0usize;
+        let mut take_count = 0usize;
+        for e in &all {
+            if take_count >= max_items {
+                break;
+            }
+            // Worst-case JSON escaping overhead per character + field keys
+            let est = 96 + e.source.len() + e.node_id.len() + e.level.len() + e.message.len() * 2;
+            if take_count > 0 && used_bytes.saturating_add(est) > max_bytes {
+                break;
+            }
+            if est > max_bytes {
+                break;
+            }
+            used_bytes += est;
+            take_count += 1;
+        }
+        let rem = all.split_off(take_count);
+        g.pos = 0;
+        g.full = false;
+        for item in rem {
+            let p = g.pos;
+            g.buf[p] = item;
+            g.pos = (p + 1) % g.cap;
+            if g.pos == 0 {
+                g.full = true;
+            }
+        }
+        all
+    }
+
     pub fn log_event(&self, source: &str, node_id: &str, level: &str, message: impl Into<String>) {
         let msg = clean_text(&message.into(), 1024);
         let lvl = match level.trim().to_ascii_uppercase().as_str() {

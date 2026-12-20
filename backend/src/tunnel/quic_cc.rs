@@ -535,21 +535,19 @@ impl Controller for TunnelBbr {
             self.round_count = self.round_count.saturating_add(1);
         }
 
-        if is_round_start && !self.is_at_full_bw {
-            if !app_limited {
-                let bw = self.max_bw.get();
-                let target = ((self.bw_at_last_round as f64) * STARTUP_GROWTH_TARGET) as u64;
-                if bw >= target && bw > 0 {
-                    self.bw_at_last_round = bw;
-                    self.rounds_without_gain = 0;
-                    self.max_ack_height.reset();
-                } else {
-                    self.rounds_without_gain = self.rounds_without_gain.saturating_add(1);
-                    if self.rounds_without_gain >= STARTUP_FULL_BW_ROUNDS
-                        || (self.round_count >= 3 && self.round_has_excessive_loss())
-                    {
-                        self.is_at_full_bw = true;
-                    }
+        if is_round_start && !self.is_at_full_bw && !app_limited {
+            let bw = self.max_bw.get();
+            let target = ((self.bw_at_last_round as f64) * STARTUP_GROWTH_TARGET) as u64;
+            if bw >= target && bw > 0 {
+                self.bw_at_last_round = bw;
+                self.rounds_without_gain = 0;
+                self.max_ack_height.reset();
+            } else {
+                self.rounds_without_gain = self.rounds_without_gain.saturating_add(1);
+                if self.rounds_without_gain >= STARTUP_FULL_BW_ROUNDS
+                    || (self.round_count >= 3 && self.round_has_excessive_loss())
+                {
+                    self.is_at_full_bw = true;
                 }
             }
         }

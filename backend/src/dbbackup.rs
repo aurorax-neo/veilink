@@ -35,7 +35,20 @@ pub fn create(db: &Connection, path: &str, key: &[u8]) -> anyhow::Result<String>
     }
     if !key.is_empty() {
         let key_path = Path::new(&format!("{dest_str}.key")).to_path_buf();
-        if let Err(e) = fs::write(&key_path, key) {
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&key_path)?;
+            f.write_all(key)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
             let _ = fs::remove_file(&dest_path);
             let _ = fs::remove_file(&key_path);
             return Err(e.into());

@@ -252,8 +252,8 @@ pub fn run_keys<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
             }
             writeln!(
                 out,
-                "{:<5} {:<20} {:<10} {:<10} {}",
-                "ID", "NAME", "PREFIX", "ROLE", "CREATED"
+                "{:<5} {:<20} {:<10} {:<10} CREATED",
+                "ID", "NAME", "PREFIX", "ROLE"
             )
             .map_err(|e| e.to_string())?;
             for k in keys {

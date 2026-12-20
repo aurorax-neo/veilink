@@ -71,6 +71,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
   const genRevRef = useRef(0)
   const initialSnapshotRef = useRef('')
+  const snapshotSessionRef = useRef('')
   const nodeRef = useRef(node)
   nodeRef.current = node
   const defaultNameRef = useRef(defaultName)
@@ -78,7 +79,10 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   const sessionKey = open ? `${isServer ? 'server' : 'client'}:${node?.id || '__new__'}` : ''
 
   useEffect(() => {
-    if (!sessionKey) return
+    if (!sessionKey) {
+      snapshotSessionRef.current = ''
+      return
+    }
     const targetNode = nodeRef.current
     const fresh = nodeToMultiDraft(targetNode || undefined, defaultNameRef.current)
     initialSnapshotRef.current = JSON.stringify({
@@ -86,6 +90,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       sharedEndpoints: fresh.sharedEndpoints,
       tunnels: fresh.tunnels,
     })
+    snapshotSessionRef.current = sessionKey
     setMeta(fresh.meta)
     setSharedEndpoints(fresh.sharedEndpoints)
     setTunnels(fresh.tunnels)
@@ -106,15 +111,18 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     }
   }, [sessionKey, isServer])
 
-  // Spec 2.5: Auto-save draft for unsaved new Server nodes so accidental close preserves work
+  const isDirty = useMemo(() => {
+    if (!open || !sessionKey || snapshotSessionRef.current !== sessionKey || !initialSnapshotRef.current) return false
+    return JSON.stringify({ meta, sharedEndpoints, tunnels }) !== initialSnapshotRef.current
+  }, [open, sessionKey, meta, sharedEndpoints, tunnels])
+
+  // Spec 2.5: Auto-save draft only after user actually edits a new Server node (never clobber an existing draft on open!)
   useEffect(() => {
-    if (!open || node || !isServer) return
-    const hasSecrets = tunnels.some((t) => t.config.cert || t.config.privateKey || t.config.password || t.config.enc)
-    if (!meta.name && !hasSecrets && tunnels.length <= 1) return
+    if (!open || node || !isServer || !isDirty) return
     try {
       globalThis.sessionStorage?.setItem(NODE_DRAFT_KEY, JSON.stringify({ meta, sharedEndpoints, tunnels }))
     } catch { /* ignore */ }
-  }, [open, node, isServer, meta, sharedEndpoints, tunnels])
+  }, [open, node, isServer, isDirty, meta, sharedEndpoints, tunnels])
 
   const restoreDraft = () => {
     try {
@@ -379,10 +387,6 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   }
 
   const enabledTunnelCount = tunnels.filter((t) => t.enabled).length
-  const isDirty = useMemo(() => {
-    if (!open || !initialSnapshotRef.current) return false
-    return JSON.stringify({ meta, sharedEndpoints, tunnels }) !== initialSnapshotRef.current
-  }, [open, meta, sharedEndpoints, tunnels])
 
   return (
     <Modal
@@ -821,7 +825,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <strong>VLESS</strong>
-                  <Badge text="TCP / XHTTP" tone="accent" />
+                  <Badge text="TCP / XHTTP" tone="neutral" />
                 </div>
               </button>
               <button

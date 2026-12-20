@@ -191,13 +191,17 @@ export function ProxiesView() {
     } catch { /* ignore */ }
   }
 
+  const isDirty = useMemo(() => {
+    if (!editorOpen || !initialDraftRef.current) return false
+    return JSON.stringify(draft) !== initialDraftRef.current
+  }, [editorOpen, draft])
+
   useEffect(() => {
-    if (!editorOpen || draft.id) return
-    if (!draft.name && !draft.listenPort && !draft.targetPort) return
+    if (!editorOpen || draft.id || !isDirty) return
     try {
       globalThis.sessionStorage?.setItem(MAPPING_DRAFT_KEY, JSON.stringify(draft))
     } catch { /* ignore */ }
-  }, [editorOpen, draft])
+  }, [editorOpen, isDirty, draft])
 
   const tunnelOptions = useCallback(
     (serverId: string) => {
@@ -276,11 +280,6 @@ export function ProxiesView() {
     }
     setEditorOpen(true)
   }
-
-  const isDirty = useMemo(() => {
-    if (!editorOpen || !initialDraftRef.current) return false
-    return JSON.stringify(draft) !== initialDraftRef.current
-  }, [editorOpen, draft])
 
   const restoreDraft = () => {
     try {

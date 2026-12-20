@@ -296,11 +296,22 @@ export function Select<T extends string>({
       if (rootRef.current?.contains(target) || popRef.current?.contains(target)) return
       setOpen(false)
     }
+    const onCapEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setOpen(false)
+        triggerRef.current?.focus()
+      }
+    }
     document.addEventListener('mousedown', onDocDown)
+    window.addEventListener('keydown', onCapEsc, true)
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
     return () => {
       document.removeEventListener('mousedown', onDocDown)
+      window.removeEventListener('keydown', onCapEsc, true)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
@@ -517,6 +528,7 @@ export function Dropdown({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        e.stopImmediatePropagation()
         setOpen(false)
         const triggerBtn = rootRef.current?.querySelector('button')
         triggerBtn?.focus()
@@ -548,12 +560,12 @@ export function Dropdown({
       }
     }
     document.addEventListener('mousedown', onDocDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
     return () => {
       document.removeEventListener('mousedown', onDocDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }

@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity, clippy::large_enum_variant)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future as _;
 use std::io::{BufReader, Cursor};
@@ -48,7 +50,7 @@ pub type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
     use std::any::TypeId;
-    let tid = (&*stream).stream_type_id();
+    let tid = (*stream).stream_type_id();
     if tid == TypeId::of::<TcpStream>() {
         let s = *stream.into_any().downcast::<TcpStream>().unwrap();
         let (r, w) = s.into_split();
@@ -373,7 +375,7 @@ impl Traffic {
 
     pub fn counter(&self, id: &str) -> Arc<MappingTraffic> {
         let mut g = self.inner.lock().unwrap();
-        let is_active = g.active.as_ref().map_or(true, |set| set.contains(id));
+        let is_active = g.active.as_ref().is_none_or(|set| set.contains(id));
         if let Some(existing) = g.counters.get(id) {
             existing.active.store(is_active, Ordering::Relaxed);
             return existing.clone();
@@ -460,17 +462,14 @@ pub fn xhttp_effective_mode(x: &XHTTP, reality_enabled: bool) -> &'static str {
         "packet-up" => "packet-up",
         "stream-up" => "stream-up",
         "stream-one" => "stream-one",
-        "" | "auto" => {
-            if reality_enabled {
-                if !x.download_endpoint_id.is_empty() {
-                    "stream-up"
-                } else {
-                    "stream-one"
-                }
+        "" | "auto" if reality_enabled => {
+            if !x.download_endpoint_id.is_empty() {
+                "stream-up"
             } else {
-                "packet-up"
+                "stream-one"
             }
         }
+        "" | "auto" => "packet-up",
         _ => "packet-up",
     }
 }
@@ -1043,7 +1042,7 @@ fn xhttp_upload_limit(x: &XHTTP) -> usize {
     }
     let (mut low, mut high) = (0usize, xhttp_post_maximum(x));
     while low < high {
-        let n = low + (high - low + 1) / 2;
+        let n = low + (high - low).div_ceil(2);
         let encoded = (n * 4).div_ceil(3);
         let chunks = encoded.div_ceil(size);
         let cost = encoded + chunks * (xhttp_data_key(x).len() + 40);
@@ -3585,7 +3584,7 @@ impl ServerRuntime {
                 if keep_ids.contains(bid) {
                     true
                 } else {
-                    evicted_handles.extend(list.drain(..));
+                    evicted_handles.append(list);
                     false
                 }
             });
@@ -5383,6 +5382,7 @@ fn start_server_mapping(
                     rand::rng().fill_bytes(&mut xudp_base_key);
                     let mut peer_streams: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
                     let mut peer_hy2_sids: HashMap<SocketAddr, (u32, std::time::Instant)> = HashMap::new();
+                    let mut last_hy2_prune = std::time::Instant::now();
                     let mut last_target: Option<(String, String, i64, String, String)> = None;
                     let mut hy2_pkt_id: u16 = 0;
                     let mut next_xudp_sid: u16 = 1;
@@ -5394,7 +5394,7 @@ fn start_server_mapping(
                                 let Ok((n, peer_addr)) = recv_res else { break };
                                 let needs_refresh = {
                                     let rg = route_ref.read();
-                                    last_target.as_ref().map_or(true, |(b, h, p, _, _)| {
+                                    last_target.as_ref().is_none_or(|(b, h, p, _, _)| {
                                         b != &rg.binding_id || h != &rg.target_host || *p != rg.target_port
                                     })
                                 };
@@ -5431,7 +5431,12 @@ fn start_server_mapping(
                                             .last_data_ms
                                             .store(mono_now_ms(), Ordering::Relaxed);
                                         let now_inst = std::time::Instant::now();
-                                        if peer_hy2_sids.len() >= 1024 && !peer_hy2_sids.contains_key(&peer_addr) {
+                                        if peer_hy2_sids.len() >= 1024
+                                            && !peer_hy2_sids.contains_key(&peer_addr)
+                                            && now_inst.saturating_duration_since(last_hy2_prune)
+                                                >= Duration::from_secs(1)
+                                        {
+                                            last_hy2_prune = now_inst;
                                             let mut expired_sids = Vec::new();
                                             peer_hy2_sids.retain(|_, (sid, ts)| {
                                                 if now_inst.saturating_duration_since(*ts) < Duration::from_secs(60) {
@@ -5447,6 +5452,11 @@ fn start_server_mapping(
                                                     rg.remove(&sid);
                                                 }
                                             }
+                                        }
+                                        if peer_hy2_sids.len() >= 4096
+                                            && !peer_hy2_sids.contains_key(&peer_addr)
+                                        {
+                                            continue;
                                         }
                                         let sid = match peer_hy2_sids.get_mut(&peer_addr) {
                                             Some((sid, ts)) => {
@@ -5580,22 +5590,20 @@ fn start_server_mapping(
                                         let end_f = mux_proto::encode_xudp_end(xudp_sid);
                                         let _ = sender_up.send_data(FRAME_DATA, stream_id, end_f).await;
                                     });
-                                    loop {
-                                        match tokio::time::timeout(Duration::from_secs(30), in_rx.recv()).await {
-                                            Ok(Some((FRAME_DATA, data))) => {
-                                                let Ok(dec) = mux_proto::decode_xudp_packet(&data) else {
-                                                    break;
-                                                };
-                                                if dec.status == mux_proto::XUDP_STATUS_END {
-                                                    break;
-                                                }
-                                                if !dec.payload.is_empty() {
-                                                    dn_lim.wait(dec.payload.len()).await;
-                                                    traffic_down.add(0, dec.payload.len());
-                                                    let _ = udp_reply.send_to(dec.payload, peer_addr).await;
-                                                }
-                                            }
-                                            _ => break,
+                                    while let Ok(Some((FRAME_DATA, data))) =
+                                        tokio::time::timeout(Duration::from_secs(30), in_rx.recv())
+                                            .await
+                                    {
+                                        let Ok(dec) = mux_proto::decode_xudp_packet(&data) else {
+                                            break;
+                                        };
+                                        if dec.status == mux_proto::XUDP_STATUS_END {
+                                            break;
+                                        }
+                                        if !dec.payload.is_empty() {
+                                            dn_lim.wait(dec.payload.len()).await;
+                                            traffic_down.add(0, dec.payload.len());
+                                            let _ = udp_reply.send_to(dec.payload, peer_addr).await;
                                         }
                                     }
                                     up_task.abort();
@@ -5645,11 +5653,16 @@ fn start_server_mapping(
                 let dn_lim_ref = dn_limiter.clone();
                 let mut rx = stop_rx.clone();
                 let jh = handle.spawn(async move {
+                    let visitor_sem = Arc::new(tokio::sync::Semaphore::new(2048));
                     loop {
                         tokio::select! {
                             _ = rx.changed() => break,
                             accepted = tokio_ln.accept() => {
                                 let Ok((pub_stream, _)) = accepted else { break };
+                                let Ok(visitor_permit) = visitor_sem.clone().try_acquire_owned() else {
+                                    drop(pub_stream);
+                                    continue;
+                                };
                                 configure_tcp_stream(&pub_stream);
                                 let m_clone = route_ref.read().clone();
                                 let mux_t = m_clone.effective_mux_type().unwrap_or_default();
@@ -5665,6 +5678,7 @@ fn start_server_mapping(
                                 let up_lim = up_lim_ref.clone();
                                 let dn_lim = dn_lim_ref.clone();
                                 tokio::spawn(async move {
+                                    let _visitor_permit = visitor_permit;
                                     let peek_cap = up_lim.read_size(16384);
                                     let init_bytes =
                                         match peek_initial_visitor_bytes(&pub_stream, peek_cap).await {
@@ -6539,7 +6553,7 @@ fn spawn_client_worker(
                 }
                 Err(err) => {
                     fail_streak = fail_streak.saturating_add(1);
-                    if worker_idx == 0 && (fail_streak == 1 || fail_streak % 10 == 0) {
+                    if worker_idx == 0 && (fail_streak == 1 || fail_streak.is_multiple_of(10)) {
                         log_tunnel(
                             &log_c,
                             "WARN",
@@ -7302,7 +7316,7 @@ fn spawn_client_standby_maintainer(
                 let notified = wake_notify.notified();
                 tokio::select! {
                     _ = stop_rx.changed() => return,
-                    _ = notified => break,
+                    _ = notified => {}
                 }
             }
             let permit = tokio::select! {
@@ -7922,8 +7936,15 @@ fn handle_client_dial_app(
     let mid = m.id.clone();
     let shared_c = shared.clone();
     let sender_fail = sender.clone();
+    static CLIENT_DIAL_APP_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let dial_sem = CLIENT_DIAL_APP_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2048)));
+    let Ok(dial_permit) = dial_sem.clone().try_acquire_owned() else {
+        sender.send_ctrl_bg(FRAME_RESET, req_id, Vec::new());
+        return;
+    };
 
     tokio::spawn(async move {
+        let _dial_permit = dial_permit;
         let target_fut = async {
             let addrs = resolve_socket_addrs(&host, port).await?;
             let s = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addrs.as_slice()))
@@ -12344,10 +12365,12 @@ mod tests {
         // 2. XHTTP default headers & UA must contain zero `Veilink` or `Electron` brand strings
         assert!(!xhttp::DEFAULT_USER_AGENT.contains("Electron"));
         assert!(!xhttp::DEFAULT_USER_AGENT.to_ascii_lowercase().contains("veilink"));
-        let mut xcfg = XHTTP::default();
-        xcfg.session_id_placement = "header".to_string();
-        xcfg.seq_placement = "header".to_string();
-        xcfg.uplink_data_placement = "header".to_string();
+        let xcfg = XHTTP {
+            session_id_placement: "header".to_string(),
+            seq_placement: "header".to_string(),
+            uplink_data_placement: "header".to_string(),
+            ..Default::default()
+        };
         assert_eq!(xhttp_session_key(&xcfg), "X-Session-Id");
         assert_eq!(xhttp_sequence_key(&xcfg), "X-Request-Seq");
         assert_eq!(xhttp_data_key(&xcfg), "X-Payload-Data");

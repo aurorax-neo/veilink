@@ -33,6 +33,7 @@ import { NotificationCenter } from './NotificationCenter'
 import { Tooltip } from './ui/Badge'
 import { CommandPalette, type CommandEntry } from './ui/CommandPalette'
 import { Dropdown } from './ui/Controls'
+import { hasBlockingOverlay } from './ui/Overlays'
 import { Tour, type TourStep } from './ui/Tour'
 
 const NAV_GROUPS: Array<{
@@ -154,6 +155,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (hasBlockingOverlay()) return
         e.preventDefault()
         setCmdkOpen((v) => !v)
       }

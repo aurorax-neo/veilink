@@ -93,8 +93,8 @@ mod blake3_ctx {
         flags: u8,
     ) -> [u32; 8] {
         let mut words = [0u32; 16];
-        for (w, b) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        for (w, b) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *w = u32::from_le_bytes(*b);
         }
         let mut state = [
             cv[0],
@@ -155,8 +155,8 @@ mod blake3_ctx {
 
     fn words_to_bytes(w: [u32; 8]) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for (b, word) in out.chunks_exact_mut(4).zip(w.iter()) {
-            b.copy_from_slice(&word.to_le_bytes());
+        for (b, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
+            *b = word.to_le_bytes();
         }
         out
     }
@@ -1210,7 +1210,8 @@ struct DataPhase {
 pub struct TaskedDuplex {
     inner: DuplexStream,
     read_abort: AbortHandle,
-    _write_abort: AbortHandle,
+    write_abort: AbortHandle,
+    graceful_shutdown: bool,
 }
 
 impl TaskedDuplex {
@@ -1227,16 +1228,26 @@ impl TaskedDuplex {
         Self {
             inner,
             read_abort: r_abort,
-            _write_abort: w_abort,
+            write_abort: w_abort,
+            graceful_shutdown: false,
         }
     }
 }
 
 impl Drop for TaskedDuplex {
     fn drop(&mut self) {
-        // Only abort reader immediately; dropping `self.inner` yields EOF on `peer_rd`
-        // so `write_task` can flush trailing chunks / `0\r\n\r\n` cleanly before exiting.
+        // Abort reader immediately; give `write_task` a short grace window to flush trailing
+        // buffered chunks before reaping stuck blackholed upstreams.
         self.read_abort.abort();
+        if !self.graceful_shutdown && !self.write_abort.is_finished() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let w = self.write_abort.clone();
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    w.abort();
+                });
+            }
+        }
     }
 }
 
@@ -1264,6 +1275,7 @@ impl AsyncWrite for TaskedDuplex {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.graceful_shutdown = true;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -1446,28 +1458,27 @@ impl VlessEncReadState {
                 }
             }
 
-            if self.peer_aead.is_some() && self.peer_padding_len > 0 {
-                let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
-                if raw_avail >= self.peer_padding_len {
-                    let plen = self.peer_padding_len;
-                    let start = self.read_raw_pos;
-                    self.read_raw_pos += plen;
-                    self.peer_padding_len = 0;
-                    if self
-                        .peer_aead
-                        .as_mut()
-                        .unwrap()
-                        .open_ad_slice(&mut self.read_raw_buf[start..start + plen], &[])
-                        .is_err()
-                    {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "vless-encryption: server padding open failed",
-                        )));
-                    }
-                    if self.read_raw_pos == self.read_raw_buf.len() {
-                        self.read_raw_buf.clear();
-                        self.read_raw_pos = 0;
+            if self.peer_padding_len > 0 {
+                if let Some(aead) = self.peer_aead.as_mut() {
+                    let raw_avail = self.read_raw_buf.len() - self.read_raw_pos;
+                    if raw_avail >= self.peer_padding_len {
+                        let plen = self.peer_padding_len;
+                        let start = self.read_raw_pos;
+                        self.read_raw_pos += plen;
+                        self.peer_padding_len = 0;
+                        if aead
+                            .open_ad_slice(&mut self.read_raw_buf[start..start + plen], &[])
+                            .is_err()
+                        {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "vless-encryption: server padding open failed",
+                            )));
+                        }
+                        if self.read_raw_pos == self.read_raw_buf.len() {
+                            self.read_raw_buf.clear();
+                            self.read_raw_pos = 0;
+                        }
                     }
                 }
             }

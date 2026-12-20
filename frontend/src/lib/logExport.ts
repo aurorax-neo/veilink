@@ -48,5 +48,5 @@ export function triggerTextDownload(filename: string, content: string, mime: str
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }

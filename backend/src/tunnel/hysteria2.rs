@@ -831,6 +831,20 @@ impl Hy2ClientSession {
     }
 }
 
+fn compute_hy2_auth_token(uuid: &str, password: &str) -> String {
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let uid = uuid.trim();
+    let pwd = password.trim();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pwd.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(b"veilink-hy2-auth-v1:");
+    mac.update(uid.as_bytes());
+    let tag = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{uid}:{tag}")
+}
+
 pub async fn hy2_connect_session(
     remote_addr: SocketAddr,
     local: &LocalTLS,
@@ -871,12 +885,13 @@ pub async fn hy2_connect_session(
             .await
             .map_err(|e| (Some(uni_abort.clone()), e.to_string()))?;
         let pad = random_padding(256, 2048);
+        let auth_hdr = compute_hy2_auth_token(&binding.uuid, &local.hysteria2.password);
         let req_headers = encode_qpack_field_section(&[
             (":method", "POST"),
             (":scheme", "https"),
             (":path", "/auth"),
             (":authority", "hysteria"),
-            ("hysteria-auth", binding.uuid.trim()),
+            ("hysteria-auth", &auth_hdr),
             ("hysteria-cc-rx", "0"),
             ("hysteria-rev", "1"),
             ("hysteria-padding", &pad),
@@ -1025,10 +1040,11 @@ impl Hy2ServerSession {
 
 pub async fn hy2_accept_authenticated(
     conn: quinn::Connection,
-    _local: &LocalTLS,
+    local: &LocalTLS,
     bindings: &[Binding],
 ) -> Result<Arc<Hy2ServerSession>, String> {
     let conn_ref = conn.clone();
+    let server_pw = local.hysteria2.password.clone();
     let hs_res = tokio::time::timeout(Duration::from_secs(10), async move {
         let uni_abort = start_h3_control_streams(&conn_ref).await?;
 
@@ -1084,9 +1100,10 @@ pub async fn hy2_accept_authenticated(
         }
 
         let mut matched_binding: Option<Binding> = None;
+        let got = auth_val.trim().as_bytes();
         for b in bindings {
-            let cand = b.uuid.trim().as_bytes();
-            let got = auth_val.trim().as_bytes();
+            let expected = compute_hy2_auth_token(&b.uuid, &server_pw);
+            let cand = expected.as_bytes();
             if cand.len() == got.len() && cand.ct_eq(got).unwrap_u8() == 1 {
                 matched_binding = Some(b.clone());
                 break;
@@ -2465,7 +2482,7 @@ mod tests {
             0xc0 | 20,
             0xc0 | 23,
             0xc0 | 25,
-            0x50 | 0,
+            0x50,
             0x80 | (huff_example.len() as u8),
         ];
         section.extend_from_slice(&huff_example);
@@ -2503,5 +2520,15 @@ mod tests {
             parse_hy2_addr(&addr).unwrap(),
             ("2001:db8::1".to_string(), 5353)
         );
+    }
+
+    #[test]
+    fn hy2_auth_token_binds_gateway_password_and_rotates_cleanly() {
+        let uid = "11111111-2222-3333-4444-555555555555";
+        let old_tok = compute_hy2_auth_token(uid, "old-secret-pw");
+        let new_tok = compute_hy2_auth_token(uid, "new-secret-pw");
+        assert_ne!(old_tok, uid);
+        assert_ne!(old_tok, new_tok);
+        assert_eq!(old_tok, compute_hy2_auth_token(uid, "old-secret-pw"));
     }
 }

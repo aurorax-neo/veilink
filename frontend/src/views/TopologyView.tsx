@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -21,6 +21,7 @@ import {
   heartbeatOnline,
   isOfflineNode,
   mappingLinked,
+  nodeMatchesProtocol,
   presence,
   revisionState,
   serverNowMs,
@@ -37,27 +38,15 @@ import { SkeletonTopology } from '../components/ui/Skeleton'
 
 type TopoStatusFilter = 'all' | 'abnormal' | 'ready'
 
-const PROTOCOL_OPTIONS = [
-  { value: '', label: '全部协议' },
-  { value: 'reality', label: 'REALITY' },
-  { value: 'hysteria2', label: 'Hysteria2' },
-  { value: 'xhttp', label: 'XHTTP' },
-  { value: 'tls', label: 'TLS' },
-  { value: 'vless', label: 'VLESS' },
-]
-
 // Reference exports to keep layout helpers statically verified with TopologyView
 void buildTopologyLayout
 void computeFitTransform
 
-function nodeMatchesProtocol(node: Node, proto: string): boolean {
-  if (!proto) return true
-  if (node.role !== 'server') return true
-  const entries = effectiveServerTunnels(node).filter((e) => e.enabled)
-  const hay = entries
-    .flatMap((e) => tunnelCompactBadges(e.tunnel).map((b) => b.text.toLowerCase()))
-    .join(' ')
-  return hay.includes(proto)
+function selectionToInspectId(sel: TopologySelection | null): string {
+  if (!sel) return ''
+  if (sel.kind === 'node' && sel.nodeId) return sel.nodeId
+  if (sel.kind === 'edge' && sel.serverId && sel.clientId) return `edge:${sel.serverId}->${sel.clientId}`
+  return ''
 }
 
 export function TopologyView() {
@@ -71,6 +60,8 @@ export function TopologyView() {
     error,
     reload,
     navigate,
+    inspectId,
+    setInspectId,
     dict,
   } = useConsole()
 
@@ -83,10 +74,21 @@ export function TopologyView() {
   const [protocolFilter, setProtocolFilter] = useState('')
   const [query, setQuery] = useState('')
   const [selection, setSelection] = useState<TopologySelection | null>(null)
-  const [detailOpen, setDetailOpen] = useState(false)
   const [scale, setScale] = useState(1)
   const [zoomCmd, setZoomCmd] = useState<TopologyZoomCommand | null>(null)
   const cmdSeqRef = useRef(0)
+
+  const protocolOptions = useMemo(
+    () => [
+      { value: '', label: dict.topology.allProtocols },
+      { value: 'reality', label: 'REALITY' },
+      { value: 'hysteria2', label: 'Hysteria2' },
+      { value: 'xhttp', label: 'XHTTP' },
+      { value: 'tls', label: 'TLS' },
+      { value: 'vless', label: 'VLESS' },
+    ],
+    [dict.topology.allProtocols],
+  )
 
   const dispatchZoom = (type: TopologyZoomCommand['type']) => {
     cmdSeqRef.current += 1
@@ -114,50 +116,68 @@ export function TopologyView() {
 
   const renderNow = Math.max(now, serverNowMs())
 
-  const isNodeAbnormal = (node: Node) => {
-    if (node.disabled || node.revoked) return false
-    if (node.error || attentionReasons(node, renderNow).length > 0) return true
-    if (!isOfflineNode(node) && !heartbeatOnline(node, renderNow)) return true
-    return false
-  }
+  const isNodeAbnormal = useCallback(
+    (node: Node) => {
+      if (node.disabled || node.revoked) return false
+      if (node.error || attentionReasons(node, renderNow).length > 0) return true
+      if (!isOfflineNode(node) && !heartbeatOnline(node, renderNow)) return true
+      return false
+    },
+    [renderNow],
+  )
 
   const trafficByMapping = useMemo(() => new Map(traffic.map((t) => [t.mapping_id, t])), [traffic])
 
   const filteredData = useMemo(() => {
     const q = query.trim().toLowerCase()
     const activeNodes = nodes.filter((n) => !n.revoked)
-    const nodeById = new Map(activeNodes.map((n) => [n.id, n]))
 
-    const matchedServers = activeNodes.filter((n) => {
+    const eligibleServers = activeNodes.filter((n) => {
       if (n.role !== 'server') return false
       if (!nodeMatchesProtocol(n, protocolFilter)) return false
       if (statusFilter === 'abnormal' && !isNodeAbnormal(n)) return false
       if (statusFilter === 'ready' && isNodeAbnormal(n)) return false
-      if (!q) return true
-      return [n.name, n.id, n.address].join(' ').toLowerCase().includes(q)
+      return true
     })
 
-    const matchedServerIds = new Set(matchedServers.map((s) => s.id))
-    const matchedClients = activeNodes.filter((n) => {
+    const eligibleServerIds = new Set(eligibleServers.map((s) => s.id))
+    const eligibleClients = activeNodes.filter((n) => {
       if (n.role !== 'client') return false
       if (statusFilter === 'abnormal' && !isNodeAbnormal(n)) return false
       if (statusFilter === 'ready' && isNodeAbnormal(n)) return false
       if (protocolFilter) {
-        const linked = mappings.some((m) => m.client_id === n.id && matchedServerIds.has(m.server_id))
+        const linked = mappings.some((m) => m.client_id === n.id && eligibleServerIds.has(m.server_id))
         if (!linked) return false
       }
-      if (!q) return true
-      return [n.name, n.id].join(' ').toLowerCase().includes(q)
+      return true
     })
 
-    // Keep partner endpoints of query-matched nodes visible so edges aren't orphaned when searching one side
-    const keepIds = new Set([...matchedServers.map((n) => n.id), ...matchedClients.map((n) => n.id)])
-    if (q) {
+    const eligibleIds = new Set([...eligibleServers.map((n) => n.id), ...eligibleClients.map((n) => n.id)])
+    let keepIds: Set<string>
+
+    if (!q) {
+      keepIds = eligibleIds
+    } else {
+      keepIds = new Set<string>()
+      for (const n of eligibleServers) {
+        if ([n.name, n.id, n.address].join(' ').toLowerCase().includes(q)) keepIds.add(n.id)
+      }
+      for (const n of eligibleClients) {
+        if ([n.name, n.id].join(' ').toLowerCase().includes(q)) keepIds.add(n.id)
+      }
+      // Expand query matches along mappings strictly within active status/protocol filters
+      const seedIds = new Set(keepIds)
       for (const m of mappings) {
+        const serverEligible = eligibleIds.has(m.server_id)
+        const clientEligible = eligibleIds.has(m.client_id)
         const nameHit = m.name.toLowerCase().includes(q)
-        if (nameHit || keepIds.has(m.server_id) || keepIds.has(m.client_id)) {
-          if (nodeById.has(m.server_id)) keepIds.add(m.server_id)
-          if (nodeById.has(m.client_id)) keepIds.add(m.client_id)
+        if (nameHit) {
+          if (serverEligible) keepIds.add(m.server_id)
+          if (clientEligible) keepIds.add(m.client_id)
+        } else if (seedIds.has(m.server_id) && clientEligible) {
+          keepIds.add(m.client_id)
+        } else if (seedIds.has(m.client_id) && serverEligible) {
+          keepIds.add(m.server_id)
         }
       }
     }
@@ -165,23 +185,112 @@ export function TopologyView() {
     const finalNodes = activeNodes.filter((n) => keepIds.has(n.id))
     const finalMappings = mappings.filter((m) => keepIds.has(m.server_id) && keepIds.has(m.client_id))
     return { nodes: finalNodes, mappings: finalMappings }
-  }, [nodes, mappings, query, statusFilter, protocolFilter, renderNow])
+  }, [nodes, mappings, query, statusFilter, protocolFilter, isNodeAbnormal])
+
+  const inspectedSelection = useMemo<TopologySelection | null>(() => {
+    const raw = inspectId.trim()
+    if (!raw) return null
+    if (raw.startsWith('edge:')) {
+      const [serverId, clientId] = raw.slice(5).split('->')
+      if (!serverId || !clientId) return null
+      const srv = nodes.find((n) => !n.revoked && n.id === serverId)
+      const cli = nodes.find((n) => !n.revoked && n.id === clientId)
+      const hasEdge = mappings.some((m) => m.server_id === serverId && m.client_id === clientId)
+      if (!srv || !cli || !hasEdge) return null
+      return {
+        kind: 'edge',
+        serverId,
+        clientId,
+        label: `${srv.name} → ${cli.name}`,
+      }
+    }
+    const found = nodes.find((n) => !n.revoked && n.id === raw)
+    if (!found) return null
+    return { kind: 'node', nodeId: found.id, label: found.name }
+  }, [inspectId, nodes, mappings])
+
+  // Keep canvas selection aligned with deep-linked or history-driven ?inspect=...
+  useEffect(() => {
+    if (!inspectedSelection) return
+    setSelection((prev) => {
+      if (selectionToInspectId(prev) === selectionToInspectId(inspectedSelection)) return prev
+      return inspectedSelection
+    })
+  }, [inspectedSelection])
+
+  // Clear stale URL ?inspect=... if referenced node/edge no longer exists after load
+  useEffect(() => {
+    if (loaded && inspectId && !inspectedSelection) {
+      setInspectId('')
+    }
+  }, [loaded, inspectId, inspectedSelection, setInspectId])
+
+  // Clear stale selection bar when active filters exclude the selected node or edge
+  useEffect(() => {
+    if (!loaded || !selection) return
+    if (selection.kind === 'node') {
+      if (!filteredData.nodes.some((n) => n.id === selection.nodeId)) {
+        setSelection(null)
+      }
+    } else if (selection.kind === 'edge') {
+      if (!filteredData.mappings.some((m) => m.server_id === selection.serverId && m.client_id === selection.clientId)) {
+        setSelection(null)
+      }
+    }
+  }, [loaded, selection, filteredData])
+
+  const openSelectionDetail = useCallback(
+    (target: TopologySelection) => {
+      setSelection(target)
+      const nextId = selectionToInspectId(target)
+      if (nextId) setInspectId(nextId)
+    },
+    [setInspectId],
+  )
+
+  const closeDetail = useCallback(() => {
+    if (inspectId) setInspectId('')
+  }, [inspectId, setInspectId])
+
+  const handleCanvasSelect = useCallback(
+    (next: TopologySelection | null) => {
+      setSelection(next)
+      if (!next && inspectId) {
+        setInspectId('')
+      }
+    },
+    [inspectId, setInspectId],
+  )
+
+  const activeDetailSelection = inspectedSelection
+  const detailOpen = Boolean(activeDetailSelection)
 
   const selectedNode = useMemo(() => {
     if (selection?.kind !== 'node' || !selection.nodeId) return null
-    return nodes.find((n) => n.id === selection.nodeId) || null
+    return nodes.find((n) => !n.revoked && n.id === selection.nodeId) || null
   }, [selection, nodes])
 
-  const selectedMappings = useMemo<Mapping[]>(() => {
-    if (!selection) return []
-    if (selection.kind === 'edge' && selection.serverId && selection.clientId) {
-      return mappings.filter((m) => m.server_id === selection.serverId && m.client_id === selection.clientId)
-    }
-    if (selection.kind === 'node' && selection.nodeId) {
-      return mappings.filter((m) => m.server_id === selection.nodeId || m.client_id === selection.nodeId)
-    }
-    return []
-  }, [selection, mappings])
+  const detailNode = useMemo(() => {
+    if (activeDetailSelection?.kind !== 'node' || !activeDetailSelection.nodeId) return null
+    return nodes.find((n) => !n.revoked && n.id === activeDetailSelection.nodeId) || null
+  }, [activeDetailSelection, nodes])
+
+  const mappingsForSelection = useCallback(
+    (target: TopologySelection | null): Mapping[] => {
+      if (!target) return []
+      if (target.kind === 'edge' && target.serverId && target.clientId) {
+        return mappings.filter((m) => m.server_id === target.serverId && m.client_id === target.clientId)
+      }
+      if (target.kind === 'node' && target.nodeId) {
+        return mappings.filter((m) => m.server_id === target.nodeId || m.client_id === target.nodeId)
+      }
+      return []
+    },
+    [mappings],
+  )
+
+  const selectedMappings = useMemo(() => mappingsForSelection(selection), [mappingsForSelection, selection])
+  const detailMappings = useMemo(() => mappingsForSelection(activeDetailSelection), [mappingsForSelection, activeDetailSelection])
 
   const counts = useMemo(() => {
     const active = nodes.filter((n) => !n.revoked)
@@ -190,7 +299,7 @@ export function TopologyView() {
       if (isNodeAbnormal(n)) abnormal += 1
     }
     return { total: active.length, abnormal, ready: active.length - abnormal }
-  }, [nodes, renderNow])
+  }, [nodes, isNodeAbnormal])
 
   if (!loaded && loading) {
     return <SkeletonTopology />
@@ -199,10 +308,19 @@ export function TopologyView() {
   if (!loaded) {
     return (
       <div className="panel">
-        <EmptyState title="加载失败" description={error} />
+        <EmptyState title={dict.common.sseDisconnected} description={error} />
       </div>
     )
   }
+
+  const detailKicker =
+    activeDetailSelection?.kind === 'edge'
+      ? dict.topology.edgeDetailKicker
+      : detailNode?.role === 'server'
+        ? dict.topology.serverDetailKicker
+        : detailNode?.role === 'client'
+          ? dict.topology.clientDetailKicker
+          : ''
 
   return (
     <div className="topology-page">
@@ -221,22 +339,22 @@ export function TopologyView() {
       <div className="topology-toolbar">
         <div className="topology-toolbar-start">
           <Segmented<TopoStatusFilter>
-            ariaLabel="拓扑节点状态筛选"
+            ariaLabel={dict.pages.topology.title}
             value={statusFilter}
             onChange={setStatusFilter}
             options={[
               { value: 'all', label: `${dict.common.all} (${counts.total})` },
-              { value: 'abnormal', label: `需关注 (${counts.abnormal})` },
-              { value: 'ready', label: `正常 (${counts.ready})` },
+              { value: 'abnormal', label: `${dict.common.attention} (${counts.abnormal})` },
+              { value: 'ready', label: `${dict.topology.ready} (${counts.ready})` },
             ]}
           />
-          <div style={{ width: 148, flexShrink: 0 }}>
+          <div style={{ width: 156, flexShrink: 0 }}>
             <Select
               value={protocolFilter}
               onChange={setProtocolFilter}
-              options={PROTOCOL_OPTIONS}
-              placeholder="全部协议"
-              ariaLabel="按隧道协议筛选"
+              options={protocolOptions}
+              placeholder={dict.topology.allProtocols}
+              ariaLabel={dict.topology.allProtocols}
             />
           </div>
           <div className="toolbar-search" style={{ minWidth: 180, maxWidth: 260 }}>
@@ -245,18 +363,18 @@ export function TopologyView() {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索节点、IP 或映射…"
-              aria-label="搜索拓扑节点或映射"
+              placeholder={dict.topology.searchPlaceholder}
+              aria-label={dict.topology.searchPlaceholder}
             />
           </div>
         </div>
 
-        <div className="topology-zoom-group" role="group" aria-label="画布缩放控制">
+        <div className="topology-zoom-group" role="group" aria-label={dict.topology.zoomFit}>
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            title="缩小"
-            aria-label="缩小"
+            title={dict.topology.zoomOut}
+            aria-label={dict.topology.zoomOut}
             onClick={() => dispatchZoom('out')}
           >
             <ZoomOut size={14} />
@@ -265,8 +383,8 @@ export function TopologyView() {
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            title="放大"
-            aria-label="放大"
+            title={dict.topology.zoomIn}
+            aria-label={dict.topology.zoomIn}
             onClick={() => dispatchZoom('in')}
           >
             <ZoomIn size={14} />
@@ -274,7 +392,7 @@ export function TopologyView() {
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            title="重置为 100%"
+            title={dict.topology.zoomReset}
             onClick={() => dispatchZoom('reset')}
           >
             <RotateCcw size={13} />
@@ -283,11 +401,11 @@ export function TopologyView() {
           <button
             type="button"
             className="btn btn-sm btn-soft"
-            title="适应全屏"
+            title={dict.topology.zoomFit}
             onClick={() => dispatchZoom('fit')}
           >
             <Maximize2 size={13} />
-            <span>适应全屏</span>
+            <span>{dict.topology.zoomFit}</span>
           </button>
         </div>
       </div>
@@ -301,18 +419,30 @@ export function TopologyView() {
             statuses={mappingStatuses}
             now={renderNow}
             selection={selection}
-            onSelect={setSelection}
+            onSelect={handleCanvasSelect}
+            onInspectNode={(node) => openSelectionDetail({ kind: 'node', nodeId: node.id, label: node.name })}
             onNavigate={navigate}
             zoomCommand={zoomCmd}
             onScaleChange={setScale}
+            labels={{
+              serversHeader: dict.pages.servers.title,
+              clientsHeader: dict.pages.clients.title,
+              isolatedSection: dict.topology.isolatedSection,
+              healthyGroup: dict.topology.healthyGroup,
+              standalone: dict.common.standalone,
+              attention: dict.common.attention,
+              mappingsUnit: dict.topology.colMapping,
+              close: dict.common.close,
+              manageNode: dict.topology.manageNode,
+            }}
           />
         ) : (
           <EmptyState
             icon={<Network size={20} />}
-            title={nodes.length === 0 ? '暂无节点拓扑' : '当前筛选无匹配节点'}
-            description={nodes.length === 0 ? '先创建公网网关与内网节点并配置端口映射，即可查看完整连接拓扑。' : '尝试清空搜索关键词或切换协议/状态筛选。'}
+            title={counts.total === 0 ? dict.topology.emptyTitle : dict.topology.noMatchTitle}
+            description={counts.total === 0 ? dict.topology.emptyDesc : dict.topology.noMatchDesc}
             action={
-              nodes.length === 0 ? (
+              counts.total === 0 ? (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('servers')}>
                   {dict.nodes.newServer}
                 </button>
@@ -338,15 +468,19 @@ export function TopologyView() {
           <div className="topology-selection-bar" role="status">
             <div className="topology-selection-meta">
               <strong style={{ fontSize: 'var(--fs-body)' }}>{selection.label}</strong>
-              <Badge text={`${selectedMappings.length} 条关联映射`} tone="neutral" className="badge-sm tabular" />
+              <Badge
+                text={dict.topology.linkedMappingsCount.replace('{n}', String(selectedMappings.length))}
+                tone="neutral"
+                className="badge-sm tabular"
+              />
               {selectedNode && (
                 <Badge text={presence(selectedNode, renderNow).text} tone={presence(selectedNode, renderNow).tone} dot className="badge-sm" />
               )}
             </div>
             <div className="topology-selection-actions">
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => setDetailOpen(true)}>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => openSelectionDetail(selection)}>
                 <Eye size={14} />
-                <span>查看详情</span>
+                <span>{dict.topology.viewDetails}</span>
               </button>
               {selectedNode ? (
                 <button
@@ -354,22 +488,22 @@ export function TopologyView() {
                   className="btn btn-sm btn-soft"
                   onClick={() => navigate(selectedNode.role === 'server' ? 'servers' : 'clients', { inspect: selectedNode.id })}
                 >
-                  <span>管理节点</span>
+                  <span>{dict.topology.manageNode}</span>
                   <ArrowRight size={13} className="rtl-flip" />
                 </button>
               ) : (
                 <button type="button" className="btn btn-sm btn-soft" onClick={() => navigate('proxies')}>
-                  <span>管理映射</span>
+                  <span>{dict.topology.manageMappings}</span>
                   <ArrowRight size={13} className="rtl-flip" />
                 </button>
               )}
               <button
                 type="button"
                 className="icon-btn icon-btn-compact"
-                aria-label="清除选中"
+                aria-label={dict.topology.clearSelection}
                 onClick={() => {
                   setSelection(null)
-                  setDetailOpen(false)
+                  closeDetail()
                 }}
               >
                 <X size={15} />
@@ -381,28 +515,27 @@ export function TopologyView() {
 
       {/* Centered DetailModal for selected node or edge */}
       <DetailModal
-        open={detailOpen && !!selection}
-        onClose={() => setDetailOpen(false)}
-        kicker={selection?.kind === 'edge' ? '隧道链路详情' : selectedNode?.role === 'server' ? '公网网关详情' : '内网节点详情'}
-        title={selection?.label || ''}
+        open={detailOpen}
+        onClose={closeDetail}
+        kicker={detailKicker}
+        title={activeDetailSelection?.label || ''}
         size="md"
         footer={
-          selection ? (
+          activeDetailSelection ? (
             <>
-              <button type="button" className="btn btn-sm" onClick={() => setDetailOpen(false)}>
+              <button type="button" className="btn btn-sm" onClick={closeDetail}>
                 {dict.common.close}
               </button>
-              {selectedNode ? (
+              {detailNode ? (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => {
-                    const target = selectedNode
-                    setDetailOpen(false)
+                    const target = detailNode
                     navigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
                   }}
                 >
-                  <span>前往节点管理</span>
+                  <span>{dict.topology.manageNode}</span>
                   <ArrowRight size={14} className="rtl-flip" />
                 </button>
               ) : (
@@ -410,11 +543,10 @@ export function TopologyView() {
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => {
-                    setDetailOpen(false)
                     navigate('proxies')
                   }}
                 >
-                  <span>前往端口映射</span>
+                  <span>{dict.topology.manageMappings}</span>
                   <ArrowRight size={14} className="rtl-flip" />
                 </button>
               )}
@@ -422,28 +554,28 @@ export function TopologyView() {
           ) : undefined
         }
       >
-        {selectedNode && (
+        {detailNode && (
           <div className="inspector-card" style={{ padding: 14 }}>
             <div className="kv-list">
               <div className="kv-row">
-                <span className="cell-sub">运行状态</span>
-                <Badge text={presence(selectedNode, renderNow).text} tone={presence(selectedNode, renderNow).tone} dot />
+                <span className="cell-sub">{dict.topology.labelStatus}</span>
+                <Badge text={presence(detailNode, renderNow).text} tone={presence(detailNode, renderNow).tone} dot />
               </div>
               <div className="kv-row">
-                <span className="cell-sub">配置修订</span>
-                <Badge text={revisionState(selectedNode).text} tone={revisionState(selectedNode).tone} />
+                <span className="cell-sub">{dict.topology.labelRevision}</span>
+                <Badge text={revisionState(detailNode).text} tone={revisionState(detailNode).tone} />
               </div>
-              {selectedNode.address && (
+              {detailNode.address && (
                 <div className="kv-row">
-                  <span className="cell-sub">公网端点</span>
-                  <code className="mono ltr-force">{endpoint(selectedNode.address, selectedNode.port)}</code>
+                  <span className="cell-sub">{dict.topology.labelEndpoint}</span>
+                  <code className="mono ltr-force">{endpoint(detailNode.address, detailNode.port)}</code>
                 </div>
               )}
-              {selectedNode.role === 'server' && (
+              {detailNode.role === 'server' && (
                 <div className="kv-row">
-                  <span className="cell-sub">隧道协议栈</span>
+                  <span className="cell-sub">{dict.topology.labelStack}</span>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                    {effectiveServerTunnels(selectedNode)
+                    {effectiveServerTunnels(detailNode)
                       .filter((e) => e.enabled)
                       .flatMap((e) =>
                         tunnelCompactBadges(e.tunnel).map((b, i) => (
@@ -459,24 +591,29 @@ export function TopologyView() {
 
         <div className="inspector-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <strong style={{ fontSize: 'var(--fs-body)' }}>关联端口映射 ({selectedMappings.length})</strong>
+            <strong style={{ fontSize: 'var(--fs-body)' }}>
+              {dict.topology.linkedMappingsCount.replace('{n}', String(detailMappings.length))}
+            </strong>
           </div>
-          {selectedMappings.length === 0 ? (
-            <p className="cell-sub">当前节点暂未关联任何端口映射。</p>
+          {detailMappings.length === 0 ? (
+            <p className="cell-sub">{dict.topology.noLinkedMappings}</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>映射</th>
-                    <th>公网入口</th>
-                    <th>内网目标</th>
-                    <th>流量 / 状态</th>
+                    <th>{dict.topology.colMapping}</th>
+                    <th>{dict.topology.colIngress}</th>
+                    <th>{dict.topology.colTarget}</th>
+                    <th>{dict.topology.colStatus}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {selectedMappings.map((m) => {
-                    const linked = m.enabled && mappingLinked(mappingStatuses[m.id])
+                  {detailMappings.map((m) => {
+                    const srv = nodes.find((n) => n.id === m.server_id)
+                    const cli = nodes.find((n) => n.id === m.client_id)
+                    const offlinePair = Boolean((srv && isOfflineNode(srv)) || (cli && isOfflineNode(cli)))
+                    const linked = m.enabled && (mappingLinked(mappingStatuses[m.id]) || offlinePair)
                     const tr = trafficByMapping.get(m.id)
                     const total = (tr?.up_bytes || 0) + (tr?.down_bytes || 0)
                     return (
@@ -484,7 +621,6 @@ export function TopologyView() {
                         key={m.id}
                         className="is-clickable"
                         onClick={() => {
-                          setDetailOpen(false)
                           navigate('proxies', { inspect: m.id })
                         }}
                       >
@@ -495,7 +631,7 @@ export function TopologyView() {
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                             {total > 0 && <span className="cell-sub tabular ltr-force">{formatBytes(total)}</span>}
                             <Badge
-                              text={!m.enabled ? '已停用' : linked ? '已连通' : '待建连'}
+                              text={!m.enabled ? dict.common.disabled : linked ? dict.topology.statusLinked : dict.topology.statusPending}
                               tone={!m.enabled ? 'neutral' : linked ? 'good' : 'warn'}
                               dot
                               className="badge-sm"

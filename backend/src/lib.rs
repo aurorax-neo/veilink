@@ -254,7 +254,6 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: 19443,
                     enabled: true,
-                    ..Default::default()
                 }],
                 ..Default::default()
             })
@@ -413,7 +412,6 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: srv_tunnel_port,
                     enabled: true,
-                    ..Default::default()
                 }],
                 ..Default::default()
             })
@@ -596,7 +594,6 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: srv_tunnel_port,
                     enabled: true,
-                    ..Default::default()
                 }],
                 ..Default::default()
             })

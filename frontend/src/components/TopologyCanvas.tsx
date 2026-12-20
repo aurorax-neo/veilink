@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { AlertTriangle, ArrowRight, ChevronDown, ChevronRight, Laptop, Server } from 'lucide-react'
 import {
@@ -17,7 +16,9 @@ import {
   mappingLinked,
   presence,
   serverNowMs,
+  truncateVisualText,
   tunnelCompactBadges,
+  visualTextUnits,
 } from '../format'
 import { buildTopologyLayout, computeFitTransform } from '../lib/topologyLayout'
 import type { Mapping, MappingStatus, Node, PageId } from '../types'
@@ -37,6 +38,18 @@ export interface TopologyZoomCommand {
   seq: number
 }
 
+export interface TopologyCanvasLabels {
+  serversHeader?: string
+  clientsHeader?: string
+  isolatedSection?: string
+  healthyGroup?: string
+  standalone?: string
+  attention?: string
+  mappingsUnit?: string
+  close?: string
+  manageNode?: string
+}
+
 interface Props {
   nodes: Node[]
   mappings: Mapping[]
@@ -44,9 +57,11 @@ interface Props {
   now?: number
   selection: TopologySelection | null
   onSelect: (next: TopologySelection | null) => void
+  onInspectNode?: (node: Node) => void
   onNavigate: (page: PageId, opts?: { inspect?: string; tab?: string }) => void
   zoomCommand?: TopologyZoomCommand | null
   onScaleChange?: (scale: number) => void
+  labels?: TopologyCanvasLabels
 }
 
 const MIN_SCALE = 0.35
@@ -56,11 +71,6 @@ function clampScale(s: number): number {
   return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(s.toFixed(3))))
 }
 
-function truncateText(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text
-  return `${text.slice(0, Math.max(1, maxLen - 1))}…`
-}
-
 export function TopologyCanvas({
   nodes,
   mappings,
@@ -68,9 +78,11 @@ export function TopologyCanvas({
   now,
   selection,
   onSelect,
+  onInspectNode,
   onNavigate,
   zoomCommand,
   onScaleChange,
+  labels,
 }: Props) {
   const refNow = Math.max(now ?? 0, serverNowMs())
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -96,7 +108,12 @@ export function TopologyCanvas({
     onScaleChangeRef.current?.(transform.scale)
   }, [transform.scale])
 
-  const openMobileInspect = (id: string) => {
+  const openMobileInspect = (node: Node) => {
+    if (onInspectNode) {
+      onInspectNode(node)
+      return
+    }
+    const id = node.id
     if (!mobileInspectId && typeof window !== 'undefined' && window.history?.pushState) {
       window.history.pushState({ ...(window.history.state || {}), veilinkTopoSheet: id }, '')
       pushedMobileSheetRef.current = true
@@ -109,7 +126,7 @@ export function TopologyCanvas({
     pushedMobileSheetRef.current = false
     setMobileInspectId('')
     if (hadPush && typeof window !== 'undefined' && window.history?.state?.veilinkTopoSheet) {
-      window.history.replaceState({ ...(window.history.state || {}), veilinkTopoSheet: null }, '')
+      window.history.back()
     }
   }
 
@@ -278,25 +295,33 @@ export function TopologyCanvas({
     })
   }, [zoomCommand, isMobile, fitToView, viewportSize.w, viewportSize.h, layout.boundsWidth])
 
-  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    // Allow trackpad horizontal swipe-back naturally; zoom on vertical wheel / pinch
-    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey) return
-    e.preventDefault()
-    const rect = viewportRef.current?.getBoundingClientRect()
-    if (!rect) return
-    const pointerX = e.clientX - rect.left
-    const pointerY = e.clientY - rect.top
-    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
-    setTransform((prev) => {
-      const nextScale = clampScale(prev.scale * factor)
-      const ratio = nextScale / prev.scale
-      return {
-        scale: nextScale,
-        x: Math.round(pointerX - (pointerX - prev.x) * ratio),
-        y: Math.round(pointerY - (pointerY - prev.y) * ratio),
-      }
-    })
-  }
+  // Non-passive wheel listener so preventDefault() works without React passive wheel warnings
+  useEffect(() => {
+    if (isMobile) return
+    const el = viewportRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return
+      // Allow trackpad horizontal swipe-back naturally; zoom on vertical wheel / pinch
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey) return
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      const pointerX = e.clientX - rect.left
+      const pointerY = e.clientY - rect.top
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+      setTransform((prev) => {
+        const nextScale = clampScale(prev.scale * factor)
+        const ratio = nextScale / prev.scale
+        return {
+          scale: nextScale,
+          x: Math.round(pointerX - (pointerX - prev.x) * ratio),
+          y: Math.round(pointerY - (pointerY - prev.y) * ratio),
+        }
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [isMobile])
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -333,6 +358,12 @@ export function TopologyCanvas({
     if (!start.moved && !(e.target as HTMLElement | null)?.closest('[data-topo-interactive="true"]')) {
       onSelect(null)
     }
+  }
+
+  const handlePointerCancel = () => {
+    if (!panStartRef.current) return
+    panStartRef.current = null
+    setPanning(false)
   }
 
   const pairByKey = useMemo(() => new Map(pairList.map((p) => [p.key, p])), [pairList])
@@ -410,7 +441,7 @@ export function TopologyCanvas({
                 key={node.id}
                 type="button"
                 className="topology-mobile-row is-abnormal"
-                onClick={() => openMobileInspect(node.id)}
+                onClick={() => openMobileInspect(node)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                   <AlertTriangle size={15} style={{ color: 'var(--bad)', flexShrink: 0 }} />
@@ -433,8 +464,8 @@ export function TopologyCanvas({
                 aria-expanded={mobileHealthyOpen}
                 onClick={() => setMobileHealthyOpen((v) => !v)}
               >
-                <span>正常节点 ({healthyNodes.length})</span>
-                {mobileHealthyOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span>{`${labels?.healthyGroup || '正常节点'} (${healthyNodes.length})`}</span>
+                {mobileHealthyOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} className="rtl-flip" />}
               </button>
               {mobileHealthyOpen &&
                 healthyNodes.map((node) => {
@@ -445,7 +476,7 @@ export function TopologyCanvas({
                       key={node.id}
                       type="button"
                       className="topology-mobile-row"
-                      onClick={() => openMobileInspect(node.id)}
+                      onClick={() => openMobileInspect(node)}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                         {node.role === 'server' ? (
@@ -455,7 +486,7 @@ export function TopologyCanvas({
                         )}
                         <div style={{ minWidth: 0 }}>
                           <div className="cell-primary-truncate" style={{ maxWidth: '52vw' }}>{node.name}</div>
-                          <div className="cell-sub tabular">{linkCount} 条链路</div>
+                          <div className="cell-sub tabular">{`${linkCount} · ${labels?.mappingsUnit || '链路'}`}</div>
                         </div>
                       </div>
                       <Badge text={st.text} tone={st.tone} dot />
@@ -469,24 +500,25 @@ export function TopologyCanvas({
         <DetailModal
           open={!!inspectedNode}
           onClose={closeMobileInspect}
-          kicker={inspectedNode?.role === 'server' ? '公网网关' : '内网节点'}
+          kicker={inspectedNode?.role === 'server' ? labels?.serversHeader || '公网网关' : labels?.clientsHeader || '内网节点'}
           title={inspectedNode?.name || ''}
           footer={
             inspectedNode ? (
               <>
                 <button type="button" className="btn btn-sm" onClick={closeMobileInspect}>
-                  关闭
+                  {labels?.close || '关闭'}
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => {
                     const target = inspectedNode
-                    closeMobileInspect()
+                    setMobileInspectId('')
+                    pushedMobileSheetRef.current = false
                     onNavigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
                   }}
                 >
-                  <span>前往节点详情</span>
+                  <span>{labels?.manageNode || '前往节点详情'}</span>
                   <ArrowRight size={14} className="rtl-flip" />
                 </button>
               </>
@@ -531,18 +563,18 @@ export function TopologyCanvas({
     <div
       ref={viewportRef}
       className={`topology-viewport ${panning ? 'is-panning' : ''}`}
-      onWheel={handleWheel}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handlePointerCancel}
     >
       <svg
         className="topology-svg"
         width="100%"
         height="100%"
         role="img"
-        aria-label="实时反向隧道拓扑画布"
+        aria-label={labels?.serversHeader ? `${labels.serversHeader} → ${labels.clientsHeader || ''}` : '实时反向隧道拓扑画布'}
       >
         <defs>
           <linearGradient
@@ -589,7 +621,7 @@ export function TopologyCanvas({
             fontSize="12"
             fontWeight="600"
           >
-            公网网关 ({layout.orderedServers.length})
+            {`${labels?.serversHeader || '公网网关'} (${layout.orderedServers.length})`}
           </text>
           <text
             x={layout.rightX}
@@ -598,7 +630,7 @@ export function TopologyCanvas({
             fontSize="12"
             fontWeight="600"
           >
-            内网节点 ({layout.orderedClients.length})
+            {`${labels?.clientsHeader || '内网节点'} (${layout.orderedClients.length})`}
           </text>
 
           {/* Optional isolated section divider */}
@@ -613,9 +645,9 @@ export function TopologyCanvas({
                 strokeDasharray="4 4"
               />
               <rect
-                x={Math.round((layout.leftX + layout.rightX + layout.nodeWidth) / 2) - 52}
+                x={Math.round((layout.leftX + layout.rightX + layout.nodeWidth) / 2) - 68}
                 y={layout.isolatedSectionY - 10}
-                width="104"
+                width="136"
                 height="20"
                 rx="10"
                 fill="var(--surface-1)"
@@ -628,7 +660,7 @@ export function TopologyCanvas({
                 fill="var(--text-muted)"
                 fontSize="12"
               >
-                待关联节点
+                {labels?.isolatedSection || '待关联节点'}
               </text>
             </g>
           )}
@@ -697,6 +729,8 @@ export function TopologyCanvas({
                   style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                   onMouseEnter={() => setHoverEdgeKey(edge.key)}
                   onMouseLeave={() => setHoverEdgeKey('')}
+                  onFocus={() => setHoverEdgeKey(edge.key)}
+                  onBlur={() => setHoverEdgeKey('')}
                   onClick={() => toggleEdgeSelection(edge.key)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -769,11 +803,19 @@ export function TopologyCanvas({
               return labels.slice(0, 2)
             })()
             const extraProtoCount = Math.max(0, activeEntries.length - protoLabels.length)
+            const protoText =
+              protoLabels.length === 0
+                ? ''
+                : extraProtoCount > 0
+                  ? `${protoLabels[0]} +${activeEntries.length - 1}`
+                  : protoLabels.join(' · ')
+            const protoReserveUnits = protoText ? Math.ceil(visualTextUnits(protoText) * 0.88) + 3 : 0
+            const nameBudgetUnits = Math.max(9, 29 - protoReserveUnits)
             const sub = abnormal
-              ? attentionReasons(node, refNow)[0] || '需关注'
+              ? attentionReasons(node, refNow)[0] || labels?.attention || '需关注'
               : node.address
                 ? endpoint(node.address, node.port)
-                : '未配置地址'
+                : '—'
 
             return (
               <g
@@ -787,6 +829,8 @@ export function TopologyCanvas({
                 style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
                 onMouseEnter={() => setHoverNodeId(node.id)}
                 onMouseLeave={() => setHoverNodeId('')}
+                onFocus={() => setHoverNodeId(node.id)}
+                onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -813,7 +857,7 @@ export function TopologyCanvas({
                   fontSize="14"
                   fontWeight="600"
                 >
-                  {truncateText(node.name, pos.connected ? 19 : 16)}
+                  {truncateVisualText(node.name, nameBudgetUnits)}
                 </text>
                 <text
                   x="14"
@@ -822,10 +866,10 @@ export function TopologyCanvas({
                   fontSize="12"
                   fontFamily={abnormal ? 'var(--font-sans)' : 'var(--font-mono)'}
                 >
-                  {truncateText(sub, pos.connected ? 26 : 20)}
+                  {truncateVisualText(sub, 31)}
                 </text>
                 {/* Neutral protocol summary badge at top-right */}
-                {protoLabels.length > 0 && (
+                {protoText && (
                   <g transform={`translate(${pos.width - 12}, 21)`}>
                     <text
                       x="0"
@@ -835,7 +879,7 @@ export function TopologyCanvas({
                       fontSize="12"
                       fontFamily="var(--font-mono)"
                     >
-                      {extraProtoCount > 0 ? `${protoLabels[0]} +${activeEntries.length - 1}` : protoLabels.join(' · ')}
+                      {protoText}
                     </text>
                   </g>
                 )}
@@ -878,10 +922,10 @@ export function TopologyCanvas({
             const muted = isNodeMuted(node.id)
             const routeCount = mappings.filter((m) => m.client_id === node.id).length
             const sub = abnormal
-              ? attentionReasons(node, refNow)[0] || '需关注'
+              ? attentionReasons(node, refNow)[0] || labels?.attention || '需关注'
               : offline
-                ? `脱机独立 · ${routeCount} 映射`
-                : `${routeCount} 条端口映射`
+                ? `${labels?.standalone || '脱机独立'} · ${routeCount} ${labels?.mappingsUnit || '映射'}`
+                : `${routeCount} · ${labels?.mappingsUnit || '映射'}`
 
             return (
               <g
@@ -895,6 +939,8 @@ export function TopologyCanvas({
                 style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
                 onMouseEnter={() => setHoverNodeId(node.id)}
                 onMouseLeave={() => setHoverNodeId('')}
+                onFocus={() => setHoverNodeId(node.id)}
+                onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -930,7 +976,7 @@ export function TopologyCanvas({
                   fontSize="14"
                   fontWeight="600"
                 >
-                  {truncateText(node.name, pos.connected ? 20 : 16)}
+                  {truncateVisualText(node.name, 27)}
                 </text>
                 <text
                   x="16"
@@ -938,7 +984,7 @@ export function TopologyCanvas({
                   fill={abnormal ? 'var(--bad)' : 'var(--text-muted)'}
                   fontSize="12"
                 >
-                  {truncateText(sub, pos.connected ? 24 : 18)}
+                  {truncateVisualText(sub, 30)}
                 </text>
                 <circle cx={pos.width - 16} cy={pos.height / 2} r="4" fill={dotColor} />
               </g>

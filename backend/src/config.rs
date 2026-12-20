@@ -538,21 +538,24 @@ pub fn update_master_config(
     doc.remove("HTMLDir");
     doc.remove("html_dir");
     let mut need_restart = Vec::new();
+    let mut set_str_field = |key: &str, next: String| {
+        let changed = doc.get(key).and_then(|v| v.as_str()) != Some(next.as_str());
+        doc.insert(key.to_string(), serde_json::Value::String(next));
+        if changed {
+            need_restart.push(key.to_string());
+        }
+    };
     if let Some(v) = update.listen_addr {
-        doc.insert("ListenAddr".to_string(), serde_json::Value::String(v));
-        need_restart.push("ListenAddr".to_string());
+        set_str_field("ListenAddr", v);
     }
     if let Some(v) = update.scheme {
-        doc.insert("Scheme".to_string(), serde_json::Value::String(v));
-        need_restart.push("Scheme".to_string());
+        set_str_field("Scheme", v);
     }
     if let Some(v) = update.cert_file {
-        doc.insert("CertFile".to_string(), serde_json::Value::String(v));
-        need_restart.push("CertFile".to_string());
+        set_str_field("CertFile", v);
     }
     if let Some(v) = update.key_file {
-        doc.insert("KeyFile".to_string(), serde_json::Value::String(v));
-        need_restart.push("KeyFile".to_string());
+        set_str_field("KeyFile", v);
     }
     let body = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     let mut cfg: Config =
@@ -582,9 +585,11 @@ pub fn persist_master(local: Config) -> Result<Config, String> {
     Ok(effective)
 }
 
+pub type MasterCommitFn = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 pub fn resolve_master(
     local: Config,
-) -> Result<(Config, Box<dyn FnOnce() -> Result<(), String> + Send>), String> {
+) -> Result<(Config, MasterCommitFn), String> {
     if local.database.is_empty() || local.deployment_key.is_empty() {
         return Err("database and deployment_key bootstrap paths required".to_string());
     }

@@ -626,6 +626,17 @@ fn split_host_port_opt(addr: &str) -> (String, Option<String>) {
     (addr.to_string(), None)
 }
 
+fn is_private_or_single_label_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    !h.contains('.')
+        || h == "localhost"
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".corp")
+}
+
 pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAddr>, ControlError> {
     let (host, port_opt) = split_host_port_opt(host_port);
     let port: u16 = port_opt
@@ -636,9 +647,18 @@ pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAd
     if let Some(ip) = crate::config::parse_ip_host(&host) {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let query_a = build_dns_query(&host, 1)
+    if is_private_or_single_label_host(&host) {
+        return Err(ControlError::Transport(
+            "refusing to query public DNS resolvers for internal hostname".to_string(),
+        ));
+    }
+    let mut tx_bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut tx_bytes);
+    let txid_a = [tx_bytes[0], tx_bytes[1]];
+    let txid_aaaa = [tx_bytes[2], tx_bytes[3]];
+    let query_a = build_dns_query_with_txid(&host, 1, txid_a)
         .ok_or_else(|| ControlError::Transport("invalid dns host".to_string()))?;
-    let query_aaaa = build_dns_query(&host, 28)
+    let query_aaaa = build_dns_query_with_txid(&host, 28, txid_aaaa)
         .ok_or_else(|| ControlError::Transport("invalid dns host".to_string()))?;
     let mut found: Vec<SocketAddr> = Vec::new();
     for (bind_addr, dns_srv) in [
@@ -651,15 +671,18 @@ pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAd
         let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
             continue;
         };
-        for query in [&query_a, &query_aaaa] {
-            if sock.send_to(query, dns_srv).await.is_err() {
+        if sock.connect(dns_srv).await.is_err() {
+            continue;
+        }
+        for (query, expected_txid) in [(&query_a, txid_a), (&query_aaaa, txid_aaaa)] {
+            if sock.send(query).await.is_err() {
                 continue;
             }
             let mut buf = [0u8; 512];
-            if let Ok(Ok((n, _))) =
-                tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await
             {
-                for ip in parse_dns_ip_response(&buf[..n]) {
+                for ip in parse_dns_ip_response_checked(&buf[..n], Some(expected_txid)) {
                     let sa = SocketAddr::new(ip, port);
                     if !found.contains(&sa) {
                         found.push(sa);
@@ -676,13 +699,19 @@ pub(crate) async fn udp_dns_lookup_addrs(host_port: &str) -> Result<Vec<SocketAd
     ))
 }
 
+#[cfg(test)]
 fn build_dns_query(domain: &str, qtype: u16) -> Option<Vec<u8>> {
+    let mut txid = [0u8; 2];
+    rand::rng().fill_bytes(&mut txid);
+    build_dns_query_with_txid(domain, qtype, txid)
+}
+
+fn build_dns_query_with_txid(domain: &str, qtype: u16, txid: [u8; 2]) -> Option<Vec<u8>> {
     let domain = domain.trim_end_matches('.');
     if domain.is_empty() {
         return None;
     }
     let mut pkt = Vec::with_capacity(64);
-    let txid = if qtype == 28 { [0x12, 0x35] } else { [0x12, 0x34] };
     pkt.extend_from_slice(&[
         txid[0], txid[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]);
@@ -738,9 +767,23 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
 fn parse_dns_ip_response(buf: &[u8]) -> Vec<std::net::IpAddr> {
-    if buf.len() < 12 || (buf[3] & 0x0F) != 0 {
+    parse_dns_ip_response_checked(buf, None)
+}
+
+fn parse_dns_ip_response_checked(
+    buf: &[u8],
+    expected_txid: Option<[u8; 2]>,
+) -> Vec<std::net::IpAddr> {
+    // Require full DNS header, QR == 1 (response, not query), and RCODE == 0
+    if buf.len() < 12 || (buf[2] & 0x80) == 0 || (buf[3] & 0x0F) != 0 {
         return Vec::new();
+    }
+    if let Some(txid) = expected_txid {
+        if buf[0] != txid[0] || buf[1] != txid[1] {
+            return Vec::new();
+        }
     }
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
@@ -841,12 +884,18 @@ pub fn build_heartbeat_request_with_failures(
         return Err("heartbeat identity exceeds size limit".to_string());
     }
     if let Some(r) = ring {
-        for entry in r.drain() {
-            req.logs.push(entry);
-            let encoded_len = serde_json::to_vec(&req).map(|v| v.len()).unwrap_or(usize::MAX);
-            if encoded_len > (60 << 10) {
-                req.logs.pop();
-                break;
+        let budget = (60usize << 10).saturating_sub(base_len);
+        if budget > 256 {
+            req.logs = r.drain_batch(100, budget);
+            while !req.logs.is_empty()
+                && serde_json::to_vec(&req)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX)
+                    > (60 << 10)
+            {
+                if let Some(overflow_entry) = req.logs.pop() {
+                    r.append(overflow_entry);
+                }
             }
         }
     }
@@ -943,7 +992,7 @@ pub async fn run_with_ring(
         "node",
         &c.node_id,
         "INFO",
-        &format!("node starting role={} node_id={}", role, c.node_id),
+        format!("node starting role={} node_id={}", role, c.node_id),
     );
 
     let offline_master = c.master_addr.trim().is_empty()
@@ -1041,7 +1090,7 @@ pub async fn run_with_ring(
                         "node",
                         &c.node_id,
                         "INFO",
-                        &format!(
+                        format!(
                             "tunnel stopped; configuration sync idle until the node is enabled role={} revision={}",
                             role, snap.revision
                         ),
@@ -1051,7 +1100,7 @@ pub async fn run_with_ring(
                         "node",
                         &c.node_id,
                         "INFO",
-                        &format!(
+                        format!(
                             "runtime configuration applied role={} revision={}",
                             role, snap.revision
                         ),
@@ -1064,7 +1113,7 @@ pub async fn run_with_ring(
                     "node",
                     &c.node_id,
                     "WARN",
-                    &format!(
+                    format!(
                         "runtime configuration apply failed role={} revision={} err={}",
                         role, snap.revision, err
                     ),
@@ -1086,7 +1135,7 @@ pub async fn run_with_ring(
             "node",
             &c.node_id,
             "INFO",
-            &format!(
+            format!(
                 "running in standalone offline mode with exported runtime configuration role={} node_id={}",
                 role, c.node_id
             ),
@@ -1104,7 +1153,7 @@ pub async fn run_with_ring(
                         "node",
                         &c.node_id,
                         "INFO",
-                        &format!(
+                        format!(
                             "running with exported snapshot without control credential role={} node_id={}",
                             role, c.node_id
                         ),
@@ -1143,7 +1192,7 @@ pub async fn run_with_ring(
                         "node",
                         &c.node_id,
                         "INFO",
-                        &format!("node enrolled; credential saved role={} node_id={}", role, c.node_id),
+                        format!("node enrolled; credential saved role={} node_id={}", role, c.node_id),
                     );
                 }
                 Err(ControlError::Rejected) => {
@@ -1389,7 +1438,7 @@ async fn run_control_cycle(
                     "node",
                     &c.node_id,
                     "INFO",
-                    &format!("control connection established role={} node_id={}", role, c.node_id),
+                    format!("control connection established role={} node_id={}", role, c.node_id),
                 );
             }
             let prev_rev = current_rev;
@@ -1415,7 +1464,7 @@ async fn run_control_cycle(
                                 "node",
                                 &c.node_id,
                                 "INFO",
-                                &format!(
+                                format!(
                                     "tunnel stopped; configuration sync idle until the node is enabled role={} revision={}",
                                     role, snap.revision
                                 ),
@@ -1425,7 +1474,7 @@ async fn run_control_cycle(
                                 "node",
                                 &c.node_id,
                                 "INFO",
-                                &format!(
+                                format!(
                                     "runtime configuration applied role={} revision={}",
                                     role, snap.revision
                                 ),
@@ -1442,7 +1491,7 @@ async fn run_control_cycle(
                         "node",
                         &c.node_id,
                         "WARN",
-                        &format!(
+                        format!(
                             "runtime configuration apply failed role={} revision={} err={}",
                             role, snap.revision, err
                         ),
@@ -1497,7 +1546,7 @@ async fn wait_backoff(
             "node",
             node_id,
             "WARN",
-            &format!(
+            format!(
                 "control connection unavailable; tunnel remains stopped role={} err={}",
                 role, err_msg
             ),
@@ -1507,7 +1556,7 @@ async fn wait_backoff(
             "node",
             node_id,
             "WARN",
-            &format!(
+            format!(
                 "control connection unavailable; retaining last successful configuration role={} err={}",
                 role, err_msg
             ),

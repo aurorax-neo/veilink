@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowLeft, ArrowRight, Check } from 'lucide-react'
+import { acquireModalLock, isTopOverlayLayer, pushOverlayLayer, trapTabWithinContainer } from './Overlays'
 
 export interface TourStep {
   selector: string
@@ -19,6 +20,10 @@ export function Tour({
 }) {
   const [index, setIndex] = useState(0)
   const [rect, setRect] = useState<DOMRect | null>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const stepsRef = useRef(steps)
   stepsRef.current = steps
 
@@ -27,6 +32,37 @@ export function Tour({
       setIndex(0)
       return
     }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(false)
+    const rafId = window.requestAnimationFrame(() => {
+      if (cardRef.current && !cardRef.current.contains(document.activeElement)) {
+        cardRef.current.focus({ preventScroll: true })
+      }
+    })
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || !isTopOverlayLayer(layer.id)) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCloseRef.current()
+      } else if (e.key === 'Tab') {
+        trapTabWithinContainer(e, cardRef.current)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKey)
+      layer.release()
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
     const update = () => {
       const step = stepsRef.current[index]
       if (!step) return
@@ -70,7 +106,7 @@ export function Tour({
           }}
         />
       )}
-      <div className="tour-card" style={{ top: cardTop, left: cardLeft }}>
+      <div ref={cardRef} tabIndex={-1} className="tour-card" style={{ top: cardTop, left: cardLeft }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span className="badge badge-accent tabular">
             {index + 1} / {steps.length}

@@ -209,7 +209,7 @@ export function NodeOnboardingModal({
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const shownRevision = offlineResult?.revision || initialExportedRev
@@ -288,13 +288,12 @@ export function NodeOnboardingModal({
             {offlineHint && <span className="field-help">{offlineHint}</span>}
 
             <textarea
-              className="mono ltr-force"
+              className="mono ltr-force onboarding-cmd-box"
               value={activeCommand}
               placeholder={busy ? '正在导出脱机独立配置…' : ''}
               readOnly
               rows={7}
               spellCheck={false}
-              style={{ fontSize: 'var(--fs-caption)', lineHeight: 1.5 }}
               onClick={(e) => e.currentTarget.select()}
             />
           </div>
@@ -373,13 +372,12 @@ export function NodeOnboardingModal({
             </div>
 
             <textarea
-              className="mono ltr-force"
+              className="mono ltr-force onboarding-cmd-box"
               value={activeCommand}
               placeholder={busy ? '正在签发受控接入命令…' : ''}
               readOnly
               rows={6}
               spellCheck={false}
-              style={{ fontSize: 'var(--fs-caption)', lineHeight: 1.5 }}
               onClick={(e) => e.currentTarget.select()}
             />
           </div>

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Search } from 'lucide-react'
+import { acquireModalLock, isTopOverlayLayer, pushOverlayLayer, trapTabWithinContainer } from './Overlays'
 
 export interface CommandEntry {
   id: string
@@ -24,7 +25,12 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const boxRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const onCloseRef = useRef(onClose)
+  const filteredRef = useRef<CommandEntry[]>([])
+  const activeIdxRef = useRef(0)
   onCloseRef.current = onClose
 
   useEffect(() => {
@@ -39,6 +45,8 @@ export function CommandPalette({
     if (!q) return commands.slice(0, 24)
     return commands.filter((c) => `${c.group} ${c.label} ${c.hint || ''}`.toLowerCase().includes(q)).slice(0, 40)
   }, [commands, query])
+  filteredRef.current = filtered
+  activeIdxRef.current = activeIndex
 
   useEffect(() => {
     setActiveIndex(0)
@@ -46,25 +54,48 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) return
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(false)
+    const rafId = window.requestAnimationFrame(() => {
+      if (window.innerWidth > 768) {
+        inputRef.current?.focus({ preventScroll: true })
+      } else {
+        boxRef.current?.focus({ preventScroll: true })
+      }
+    })
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isTopOverlayLayer(layer.id)) return
+      const list = filteredRef.current
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         onCloseRef.current()
+      } else if (e.key === 'Tab') {
+        trapTabWithinContainer(e, boxRef.current)
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setActiveIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0))
+        setActiveIndex((i) => (list.length ? (i + 1) % list.length : 0))
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setActiveIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0))
-      } else if (e.key === 'Enter' && filtered[activeIndex] && !e.isComposing) {
+        setActiveIndex((i) => (list.length ? (i - 1 + list.length) % list.length : 0))
+      } else if (e.key === 'Enter' && list[activeIdxRef.current] && !e.isComposing) {
         e.preventDefault()
-        filtered[activeIndex].onSelect()
+        list[activeIdxRef.current].onSelect()
         onCloseRef.current()
       }
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, filtered, activeIndex])
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKey)
+      layer.release()
+      releaseLock()
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus({ preventScroll: true })
+      }
+    }
+  }, [open])
 
   if (!open) return null
 
@@ -76,16 +107,16 @@ export function CommandPalette({
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="cmdk-box" role="dialog" aria-modal="true" aria-label="快速命令面板">
+      <div ref={boxRef} tabIndex={-1} className="cmdk-box" role="dialog" aria-modal="true" aria-label="快速命令面板">
         <div className="cmdk-input-wrap">
           <Search size={17} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
           <input
+            ref={inputRef}
             type="search"
             className="cmdk-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={placeholder}
-            autoFocus
           />
           <span className="cmdk-kbd">ESC</span>
         </div>
