@@ -8,6 +8,37 @@ Release。
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
+### Web Console Redesign & Standalone Topology
+
+- **扁平化 48px 控制台架构、History API 路由与 7 语种（含阿拉伯语 RTL）支持**（`AppShell.tsx` / `ConsoleContext.tsx` / `router.ts` / `releaseCheck.ts` / `i18n.ts` / `AboutView.tsx` / `httpapi.rs`）：
+  - 全面切换至原生 History API 路由（`/dashboard`、`/topology`、`/servers`、`/clients`、`/proxies`、`/logs`、`/audit`、`/settings`、`/account`、`/about`），后端对 SPA 入口强制返回 `Cache-Control: no-cache, no-store, must-revalidate` 并对哈希 `/assets/*` 启用长效 `immutable` 缓存，配合前端版本轮询提醒实现平滑无闪断升级；新增独立 `/about` 版本与许可证页。
+  - 建立严格四级字阶（`24 / 18 / 14 / 12px`，移动端 `<= 768px` 输入框保底 `16px`）、单主色 `--accent` 设计令牌体系与逻辑 CSS 属性，完整覆盖 `zh-CN`、`en`、`de`、`id`、`th`、`vi` 与 `ar`（RTL）七语种字典。
+- **独立全屏 `/topology` 拓扑页与 Barycenter 少交叉自动布局**（`TopologyView.tsx` / `TopologyCanvas.tsx` / `topologyLayout.ts` / `DashboardView.tsx`）：
+  - 将实时反向隧道拓扑图从仪表盘局部卡片抽离为独立全屏 `/topology` 工作台，采用已连线节点与待关联节点分区及 4 轮重心（Barycenter）排序算法最小化跨线交叉，内置 CJK 视觉宽度自适应截断消除长名称与右上角协议标签重叠。
+  - 支持原生非被动滚轮锚点缩放、拖拽平移、`100%` / `适应全屏`、多维状态与协议筛选（精确覆盖 `VLESS` 各变体及 `Hysteria2` `QUIC+TLS`），移动端自动切换为触控健康分组列表并复用统一详情弹窗。
+- **全站统一居中模态弹窗体系、多层浮层焦点栈与数据表标准化**（`Overlays.tsx` / `Controls.tsx` / `NodesView.tsx` / `ProxiesView.tsx` / `LogsView.tsx` / `AuditView.tsx` / `SettingsView.tsx` / `AccountView.tsx` / `NodeEditorModal.tsx`）：
+  - 移除所有侧边滑出抽屉，新建、编辑、只读检视（`DetailModal`）与快捷接入统一采用居中分档模态框（`480 / 680 / min(92vw, 880px)`），底栏与表单提交按钮全视口统一靠右对齐，并与 `?inspect=` 浏览器历史后退栈无残留联动。
+  - 引入模块级活动浮层栈与捕获阶段子浮层 `Esc` 拦截，为 `Modal`、`DetailModal`、`AlertDialog`、`CommandPalette`、`Tour`、`ActionSheet` 补齐焦点陷阱与焦点还原；新建网关与映射草稿自动保存绑定会话快照与 `isDirty` 保护。
+  - 全站列表统一三态排序（支持 IPv4 数值序）、分页器、`PageTabBar`、骨架屏加载态、`Asia/Shanghai` 含当日审计时间预设及防 Excel 公式注入的 RFC 4180 UTF-8 BOM CSV 日志导出。
+
+### Security & Wire-Protocol Hardening
+
+- **`Hysteria2` 线协议 `/auth` 握手密码绑定与即时凭据轮换吊销**（`tunnel/hysteria2.rs`）：
+  - 修复 `Hysteria2` 握手仅比对静态 `binding.uuid` 而忽略 `hysteria2.password` 的缺陷，通过 HMAC-SHA256（`compute_hy2_auth_token`）与常量时间校验将网关密码绑定进 `hysteria-auth` 请求头，轮换密码即可立即吊销旧客户端与已导出的脱机配置（升级提示：使用 `Hysteria2` 协议的网关与客户端节点需同步升级至 `v0.8.0`）。
+- **前置防暴破限流拦截、异步有界 PBKDF2 隔离与邮箱时序对齐**（`httpapi.rs` / `auth.rs`）：
+  - `FailWindow` 新增前置 `is_limited(&ip)` 校验与 `8,192` 容量淘汰上限，在 `/auth/setup`、`/auth/login`、`/auth/password`、`/auth/email` 及节点控制面鉴权执行哈希计算前先行拦截超限 IP，防止限流触发后继续穷举猜中密码；`210,000` 轮 PBKDF2 迁移至带全局 `Semaphore(8)` 的 `spawn_blocking` 线程池，并将 `DUMMY_PASSWORD_HASH` 对齐至同轮数消除管理员邮箱枚举时序侧信道。
+- **`XHTTP` 请求头裸换行注入拦截与未认证死会话即时回收**（`tunnel/xhttp.rs` / `tunnel/vless_enc.rs`）：
+  - `read_http_request_head` 严格拒绝请求行、非 `tchar` 头名称与含裸 `\r` / `\n` / `\0` 的头值，阻断 HTTP/1.1 响应拆分与 CORS 预检头注入；新增 `XhttpSessionStreamGuard`，未通过 VLESS UUID 鉴权的连接断开时毫秒级驱逐 `XhttpSession`，避免随机 `sid` 探测耗尽 `1,024` 会话槽位。
+
+### Bug Fixes & Runtime Resilience
+
+- **`Smux` 子流关闭帧保序、并发上限与数据面流控加固**（`tunnel/mux_proto.rs` / `tunnel/mod.rs`）：
+  - 修复 `Smux` 子流 `Drop` 时 `SMUX_CMD_FIN` 经高优控制通道抢先于队列中 `SMUX_CMD_PSH` 数据帧发出导致尾部载荷被截断的问题，确保 `FIN` 严格排在已入队数据之后刷出；补齐重复 `SYN` 拒绝、`1,024` 并发流上限与 `SmuxReadHalf::drop` 缓冲释放；为 `Hysteria2` UDP 映射路由表增加 `4,096` 硬上限与 `1s` 节流清理，为公网映射 TCP `accept` 与客户端拨号补充并发信号量。
+- **SSE 断线指数退避自愈、回退 DNS 防投毒与控制面细节加固**（`stream.ts` / `node.rs` / `logring.rs` / `store.rs` / `dbbackup.rs` / `build.rs`）：
+  - 修复前端 `VeilinkStream` 在 Master 重启期间 `/stream/token` 单次失败后停止重连的问题，改为 `1.5s → 15s` 指数退避持续自愈重连；节点心跳日志改为 `O(N)` 有界批量排空且超限不丢日志；自研回退 UDP DNS 启用随机事务 ID、套接字源绑定与内网后缀免外泄保护；密钥与数据库文件创建统一原子 `0o600` 权限，清零全部 `cargo clippy -D warnings` 告警。
+
 ## [0.7.3] - 2026-12-01
 
 ### Stability & Long-Lived Tunnel Resilience
