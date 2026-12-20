@@ -983,20 +983,30 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         canStepNext={selectedPageIndex >= 0 && selectedPageIndex < pageRows.length - 1}
         footer={
           selectedNode ? (
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+            <>
+              {!selectedNode.embedded && !isOfflineNode(selectedNode) && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger-ghost"
+                  disabled={selectedNode.revoked}
+                  onClick={() => {
+                    const target = selectedNode
+                    setInspectId('')
+                    setDangerAction({ node: target, kind: 'revoke' })
+                  }}
+                >
+                  <ShieldOff size={14} />
+                  <span>吊销凭据</span>
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="btn btn-sm"
                 disabled={selectedNode.revoked}
-                onClick={() => {
-                  const target = selectedNode
-                  setInspectId('')
-                  setEditingNode(target)
-                  setEditorOpen(true)
-                }}
+                onClick={() => void toggleDisabled(selectedNode)}
               >
-                <Edit3 size={14} />
-                <span>编辑配置</span>
+                <Power size={14} />
+                <span>{selectedNode.disabled ? '启用' : '停用'}</span>
               </button>
               {!selectedNode.embedded && (
                 <button
@@ -1015,29 +1025,19 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
               )}
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm btn-primary"
                 disabled={selectedNode.revoked}
-                onClick={() => void toggleDisabled(selectedNode)}
+                onClick={() => {
+                  const target = selectedNode
+                  setInspectId('')
+                  setEditingNode(target)
+                  setEditorOpen(true)
+                }}
               >
-                <Power size={14} />
-                <span>{selectedNode.disabled ? '启用' : '停用'}</span>
+                <Edit3 size={14} />
+                <span>编辑配置</span>
               </button>
-              {!selectedNode.embedded && !isOfflineNode(selectedNode) && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger-ghost"
-                  disabled={selectedNode.revoked}
-                  onClick={() => {
-                    const target = selectedNode
-                    setInspectId('')
-                    setDangerAction({ node: target, kind: 'revoke' })
-                  }}
-                >
-                  <ShieldOff size={14} />
-                  <span>吊销凭据</span>
-                </button>
-              )}
-            </div>
+            </>
           ) : undefined
         }
       >

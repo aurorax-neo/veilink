@@ -48,3 +48,21 @@ test('NodesView and ProxiesView inspect details in centered DetailModal', () => 
   assert.match(nodes, /<DetailModal\b/)
   assert.match(proxies, /<DetailModal\b/)
 })
+
+test('Hard Rule (AGENTS.md §2): modal and form footer action buttons are always right-aligned across desktop and mobile', () => {
+  const css = readFileSync(join(SRC_DIR, 'styles/app.css'), 'utf8')
+  const footIdx = css.indexOf('.overlay-foot {')
+  assert.ok(footIdx > -1)
+  const footRule = css.slice(footIdx, css.indexOf('}', footIdx) + 1)
+  assert.match(footRule, /justify-content:\s*flex-end;/, '.overlay-foot must right-align buttons at all viewport widths')
+
+  const nodes = readFileSync(join(SRC_DIR, 'views/NodesView.tsx'), 'utf8')
+  const proxies = readFileSync(join(SRC_DIR, 'views/ProxiesView.tsx'), 'utf8')
+  const account = readFileSync(join(SRC_DIR, 'views/AccountView.tsx'), 'utf8')
+
+  const nodesFooter = nodes.slice(nodes.indexOf('<DetailModal'), nodes.indexOf('</DetailModal>'))
+  const proxiesFooter = proxies.slice(proxies.indexOf('<DetailModal'), proxies.indexOf('</DetailModal>'))
+  assert.doesNotMatch(nodesFooter, /width:\s*'100%'/, 'NodesView DetailModal footer must not wrap actions in a left-aligned 100% container')
+  assert.doesNotMatch(proxiesFooter, /width:\s*'100%'/, 'ProxiesView DetailModal footer must not wrap actions in a left-aligned 100% container')
+  assert.match(account, /justifyContent:\s*'flex-end'/, 'AccountView form submit footers must right-align buttons')
+})

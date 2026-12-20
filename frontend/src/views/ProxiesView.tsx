@@ -870,23 +870,7 @@ export function ProxiesView() {
         canStepNext={inspectedIndex >= 0 && inspectedIndex < pageRows.length - 1}
         footer={
           inspectedMapping ? (
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%' }}>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => {
-                  const target = inspectedMapping
-                  setInspectId('')
-                  openEditor(target)
-                }}
-              >
-                <Edit3 size={14} />
-                <span>编辑映射</span>
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => void toggleMapping(inspectedMapping)}>
-                <Power size={14} />
-                <span>{inspectedMapping.enabled ? '停用' : '启用'}</span>
-              </button>
+            <>
               <button
                 type="button"
                 className="btn btn-sm btn-danger-ghost"
@@ -899,7 +883,23 @@ export function ProxiesView() {
                 <Trash2 size={14} />
                 <span>删除</span>
               </button>
-            </div>
+              <button type="button" className="btn btn-sm" onClick={() => void toggleMapping(inspectedMapping)}>
+                <Power size={14} />
+                <span>{inspectedMapping.enabled ? '停用' : '启用'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  const target = inspectedMapping
+                  setInspectId('')
+                  openEditor(target)
+                }}
+              >
+                <Edit3 size={14} />
+                <span>编辑映射</span>
+              </button>
+            </>
           ) : undefined
         }
       >

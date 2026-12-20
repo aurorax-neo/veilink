@@ -188,7 +188,7 @@ export function AccountView() {
                 />
               </div>
               <InlineAlert message={emailErr} />
-              <div style={{ marginBlockStart: 'auto', paddingBlockStart: 4 }}>
+              <div style={{ marginBlockStart: 'auto', paddingBlockStart: 4, display: 'flex', justifyContent: 'flex-end' }}>
                 <button type="submit" className={`btn btn-sm btn-primary ${savingEmail ? 'is-loading' : ''}`.trim()} disabled={savingEmail}>
                   <Save size={14} />
                   <span>{savingEmail ? '正在更新…' : '保存新邮箱'}</span>
@@ -263,7 +263,7 @@ export function AccountView() {
                 onChange={setRevokeOthersOnPw}
               />
               <InlineAlert message={pwErr} />
-              <div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <button type="submit" className={`btn btn-sm btn-primary ${savingPw ? 'is-loading' : ''}`.trim()} disabled={savingPw}>
                   <Save size={14} />
                   <span>{savingPw ? '正在更新…' : '更新登录密码'}</span>

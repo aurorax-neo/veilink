@@ -473,18 +473,23 @@ export function TopologyCanvas({
           title={inspectedNode?.name || ''}
           footer={
             inspectedNode ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  const target = inspectedNode
-                  closeMobileInspect()
-                  onNavigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
-                }}
-              >
-                <span>前往节点详情</span>
-                <ArrowRight size={14} className="rtl-flip" />
-              </button>
+              <>
+                <button type="button" className="btn btn-sm" onClick={closeMobileInspect}>
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    const target = inspectedNode
+                    closeMobileInspect()
+                    onNavigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
+                  }}
+                >
+                  <span>前往节点详情</span>
+                  <ArrowRight size={14} className="rtl-flip" />
+                </button>
+              </>
             ) : undefined
           }
         >
