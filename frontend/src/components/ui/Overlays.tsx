@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent,
 import { createPortal } from 'react-dom'
 import { AlertTriangle, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { isImeComposingEnter, triggerHaptic } from '../../format'
-import { InlineAlert } from './Badge'
+import { InlineAlert, Tooltip } from './Badge'
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -429,26 +429,28 @@ export function DetailModal({
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
             {onStep && (
               <>
-                <button
-                  type="button"
-                  className="icon-btn icon-btn-compact"
-                  aria-label="上一条（↑）"
-                  title="上一条（↑）"
-                  disabled={!canStepPrev}
-                  onClick={() => onStep(-1)}
-                >
-                  <ChevronUp size={15} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn icon-btn-compact"
-                  aria-label="下一条（↓）"
-                  title="下一条（↓）"
-                  disabled={!canStepNext}
-                  onClick={() => onStep(1)}
-                >
-                  <ChevronDown size={15} />
-                </button>
+                <Tooltip content="上一条（↑）">
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-compact"
+                    aria-label="上一条（↑）"
+                    disabled={!canStepPrev}
+                    onClick={() => onStep(-1)}
+                  >
+                    <ChevronUp size={15} />
+                  </button>
+                </Tooltip>
+                <Tooltip content="下一条（↓）">
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-compact"
+                    aria-label="下一条（↓）"
+                    disabled={!canStepNext}
+                    onClick={() => onStep(1)}
+                  >
+                    <ChevronDown size={15} />
+                  </button>
+                </Tooltip>
               </>
             )}
             {headerActions}

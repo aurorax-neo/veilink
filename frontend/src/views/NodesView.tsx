@@ -24,6 +24,7 @@ import {
   copyText,
   effectiveServerTunnels,
   endpoint,
+  hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
   needsAttention,
@@ -466,7 +467,10 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                     <tr
                       key={node.id}
                       className={`is-clickable ${isSelected ? 'is-selected' : ''}`.trim()}
-                      onClick={() => setInspectId(isSelected ? '' : node.id)}
+                      onClick={() => {
+                        if (hasActiveTextSelection()) return
+                        setInspectId(isSelected ? '' : node.id)
+                      }}
                     >
                       <td className="cell-nowrap">
                         <div className="node-cell-trigger">

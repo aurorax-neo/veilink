@@ -9,6 +9,7 @@ import {
   effectiveServerTunnels,
   formatBytes,
   formatTime,
+  hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
   mappingLinked,
@@ -272,7 +273,10 @@ export function DashboardView() {
                       <tr
                         key={node.id}
                         className="is-clickable"
-                        onClick={() => navigate('servers', { inspect: node.id })}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return
+                          navigate('servers', { inspect: node.id })
+                        }}
                       >
                         <td className="cell-nowrap">
                           <div className="cell-primary-truncate" style={{ fontWeight: 'var(--fw-medium)', maxWidth: 168 }} title={node.name}>{node.name}</div>
@@ -335,7 +339,10 @@ export function DashboardView() {
                       <tr
                         key={node.id}
                         className="is-clickable"
-                        onClick={() => navigate('clients', { inspect: node.id })}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return
+                          navigate('clients', { inspect: node.id })
+                        }}
                       >
                         <td className="cell-nowrap">
                           <div className="cell-primary-truncate" style={{ fontWeight: 'var(--fw-medium)', maxWidth: 180 }} title={node.name}>{node.name}</div>

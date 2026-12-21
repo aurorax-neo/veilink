@@ -771,7 +771,9 @@ export function TopologyCanvas({
                   style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
                   onMouseEnter={() => setHoverEdgeKey(edge.key)}
                   onMouseLeave={() => setHoverEdgeKey('')}
-                  onFocus={() => setHoverEdgeKey(edge.key)}
+                  onFocus={(e) => {
+                    if (e.currentTarget.matches(':focus-visible')) setHoverEdgeKey(edge.key)
+                  }}
                   onBlur={() => setHoverEdgeKey('')}
                   onClick={() => toggleEdgeSelection(edge.key)}
                   onDoubleClick={(e) => {
@@ -795,7 +797,6 @@ export function TopologyCanvas({
                     }
                   }}
                 >
-                  <title>{pair ? `${pair.serverName} → ${pair.clientName}：${edge.label} 就绪` : edge.label}</title>
                   <rect
                     x={-edge.pillW / 2}
                     y={-edge.pillH / 2}
@@ -885,7 +886,9 @@ export function TopologyCanvas({
                 style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
                 onMouseEnter={() => setHoverNodeId(node.id)}
                 onMouseLeave={() => setHoverNodeId('')}
-                onFocus={() => setHoverNodeId(node.id)}
+                onFocus={(e) => {
+                  if (e.currentTarget.matches(':focus-visible')) setHoverNodeId(node.id)
+                }}
                 onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
                 onDoubleClick={(e) => {
@@ -908,7 +911,6 @@ export function TopologyCanvas({
                   }
                 }}
               >
-                <title>{`${node.name} · ${sub}`}</title>
                 <rect
                   width={pos.width}
                   height={pos.height}
@@ -1008,7 +1010,9 @@ export function TopologyCanvas({
                 style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
                 onMouseEnter={() => setHoverNodeId(node.id)}
                 onMouseLeave={() => setHoverNodeId('')}
-                onFocus={() => setHoverNodeId(node.id)}
+                onFocus={(e) => {
+                  if (e.currentTarget.matches(':focus-visible')) setHoverNodeId(node.id)
+                }}
                 onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
                 onDoubleClick={(e) => {
@@ -1031,7 +1035,6 @@ export function TopologyCanvas({
                   }
                 }}
               >
-                <title>{`${node.name} · ${sub}`}</title>
                 <rect
                   width={pos.width}
                   height={pos.height}

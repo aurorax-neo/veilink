@@ -17,6 +17,20 @@ try {
   }
 } catch { /* ignore */ }
 
+// Prevent mouse-wheel scrolling inside forms/modals from silently mutating focused <input type="number"> values.
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'wheel',
+    () => {
+      const el = document.activeElement
+      if (el instanceof HTMLInputElement && el.type === 'number') {
+        el.blur()
+      }
+    },
+    { passive: true },
+  )
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

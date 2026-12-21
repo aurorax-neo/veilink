@@ -759,3 +759,12 @@ export function triggerHaptic(durationMs = 12): void {
     }
   } catch { /* ignore */ }
 }
+
+// Guard clickable table rows so dragging to select/copy an IP or ID never hijacks into opening a modal.
+export function hasActiveTextSelection(): boolean {
+  try {
+    return Boolean(globalThis.window?.getSelection?.()?.toString().trim())
+  } catch {
+    return false
+  }
+}

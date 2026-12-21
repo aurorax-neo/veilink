@@ -19,6 +19,7 @@ import {
   effectiveServerTunnels,
   endpoint,
   formatBytes,
+  hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
   mappingLinked,
@@ -37,7 +38,7 @@ import {
   type TopologySelection,
   type TopologyZoomCommand,
 } from '../components/TopologyCanvas'
-import { Badge, EmptyState } from '../components/ui/Badge'
+import { Badge, EmptyState, Tooltip } from '../components/ui/Badge'
 import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
 import { DetailModal } from '../components/ui/Overlays'
 import { SkeletonTopology } from '../components/ui/Skeleton'
@@ -443,29 +444,30 @@ export function TopologyView() {
         </div>
 
         <div className="topology-zoom-group" role="group" aria-label={dict.topology.zoomFit}>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            title={dict.topology.zoomOut}
-            aria-label={dict.topology.zoomOut}
-            onClick={() => dispatchZoom('out')}
-          >
-            <ZoomOut size={14} />
-          </button>
+          <Tooltip content={dict.topology.zoomOut}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              aria-label={dict.topology.zoomOut}
+              onClick={() => dispatchZoom('out')}
+            >
+              <ZoomOut size={14} />
+            </button>
+          </Tooltip>
           <span className="topology-zoom-readout tabular ltr-force">{Math.round(scale * 100)}%</span>
+          <Tooltip content={dict.topology.zoomIn}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              aria-label={dict.topology.zoomIn}
+              onClick={() => dispatchZoom('in')}
+            >
+              <ZoomIn size={14} />
+            </button>
+          </Tooltip>
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            title={dict.topology.zoomIn}
-            aria-label={dict.topology.zoomIn}
-            onClick={() => dispatchZoom('in')}
-          >
-            <ZoomIn size={14} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            title={dict.topology.zoomReset}
             onClick={() => dispatchZoom('reset')}
           >
             <RotateCcw size={13} />
@@ -474,7 +476,6 @@ export function TopologyView() {
           <button
             type="button"
             className="btn btn-sm btn-soft"
-            title={dict.topology.zoomFit}
             onClick={() => dispatchZoom('fit')}
           >
             <Maximize2 size={13} />
@@ -781,6 +782,7 @@ export function TopologyView() {
                         key={m.id}
                         className="is-clickable"
                         onClick={() => {
+                          if (hasActiveTextSelection()) return
                           navigate('proxies', { inspect: m.id })
                         }}
                       >

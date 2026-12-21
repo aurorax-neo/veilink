@@ -8,6 +8,7 @@ import {
   endpoint,
   formatBytes,
   formatTime,
+  hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
   mappingApplyFailed,
@@ -624,7 +625,10 @@ export function ProxiesView() {
                       <tr
                         key={m.id}
                         className={`is-clickable ${isSelected ? 'is-selected' : ''}`.trim()}
-                        onClick={() => setInspectId(isSelected ? '' : m.id)}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return
+                          setInspectId(isSelected ? '' : m.id)
+                        }}
                       >
                         <td className="cell-nowrap">
                           <div className="cell-inline-nowrap">

@@ -118,8 +118,9 @@ pre,
   inset-block-start: 12px;
 }
 
-/* Prevent accidental HTML5 link drag ghost pill on macOS trackpad/mouse micro-movements (preserves Cmd/middle click) */
-a[href] {
+/* Prevent accidental HTML5 link/image drag ghost pill on macOS trackpad/mouse micro-movements (preserves Cmd/middle click) */
+a[href],
+img {
   -webkit-user-drag: none;
 }
 
@@ -131,12 +132,23 @@ a[href] {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+.brand-link:focus-visible,
 .nav-item:focus-visible,
 .mobile-dock-btn:focus-visible,
 .dropdown-item:focus-visible,
+.select-option:focus-visible,
 .segmented-btn:focus-visible,
 .page-tab-btn:focus-visible,
-.cmdk-trigger:focus-visible {
+.protocol-tab:focus-visible,
+.protocol-stack-more:focus-visible,
+.th-sort-btn:focus-visible,
+.page-btn:focus-visible,
+.cmdk-trigger:focus-visible,
+.cmdk-item:focus-visible,
+.notif-item:focus-visible,
+.node-cell-trigger:focus-visible,
+.topo-mobile-row:focus-visible,
+.overlay-close:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1.5px var(--focus-ring);
 }

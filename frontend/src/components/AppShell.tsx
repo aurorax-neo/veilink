@@ -457,9 +457,11 @@ export function AppShell({ children }: { children: ReactNode }) {
               <Dropdown
                 menuLabel="切换语言"
                 trigger={(_open, toggle) => (
-                  <button type="button" className="icon-btn" aria-label="切换语言" title={activeLocale?.native} onClick={toggle}>
-                    <Globe size={16} />
-                  </button>
+                  <Tooltip content={activeLocale?.native || '切换语言'}>
+                    <button type="button" className="icon-btn" aria-label="切换语言" onClick={toggle}>
+                      <Globe size={16} />
+                    </button>
+                  </Tooltip>
                 )}
                 items={LOCALES.map((item) => ({
                   id: item.code,
