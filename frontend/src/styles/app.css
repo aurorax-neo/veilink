@@ -1988,7 +1988,7 @@ textarea:disabled {
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  padding-inline-start: 16px;
+  padding-inline-start: 4px;
 }
 
 /* ============================================================================
@@ -3010,13 +3010,20 @@ textarea {
   }
 }
 
-@media screen and (max-width: 1280px) and (min-width: 1025px) {
+@media screen and (max-width: 1366px) and (min-width: 1025px) {
   .app-stage {
     padding: var(--shell-pad-top) 18px 32px;
   }
   .data-table th,
   .data-table td {
-    padding: 10px 11px;
+    padding: 10px 9px;
+  }
+  .row-actions {
+    gap: 2px;
+    padding-inline-start: 2px;
+  }
+  .protocol-stack-row {
+    gap: 6px;
   }
 }
 
@@ -3150,7 +3157,8 @@ textarea {
   }
   .toolbar > .segmented .segmented-btn {
     flex: 1 0 auto;
-    padding: 0 9px;
+    padding: 0 6px;
+    gap: 3px;
   }
   .field-row {
     flex-wrap: wrap;

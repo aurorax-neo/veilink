@@ -712,7 +712,9 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                         {offline && <Badge text="脱机模式" tone="info" />}
                       </span>
                       <span className="cell-sub mono ltr-force tabular">
-                        {offline ? nodeSeenSummary(node, renderNow, true) : `${node.software_version || '未上报'} · ${seenText(node.last_seen, renderNow, true)}`}
+                        {offline
+                          ? nodeSeenSummary(node, renderNow, true)
+                          : `${node.software_version || '未上报版本'} · ${node.last_seen ? seenText(node.last_seen, renderNow, true) : node.id.slice(0, 12)}`}
                       </span>
                     </button>
                     <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
