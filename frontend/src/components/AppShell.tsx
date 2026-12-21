@@ -247,6 +247,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const handleLinkNav = (id: PageId) => (e: MouseEvent<HTMLAnchorElement>) => {
     if (!isPlainLeftClick(e)) return
     e.preventDefault()
+    if (e.detail > 0) {
+      e.currentTarget.blur()
+    }
     navigate(id)
     setMobileMenuOpen(false)
   }

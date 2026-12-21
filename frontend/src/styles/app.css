@@ -114,7 +114,7 @@ pre,
   font-weight: var(--fw-semibold);
   text-decoration: none;
 }
-.skip-link:focus {
+.skip-link:focus-visible {
   inset-block-start: 12px;
 }
 
@@ -125,6 +125,15 @@ pre,
 :focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+.nav-item:focus-visible,
+.mobile-dock-btn:focus-visible,
+.dropdown-item:focus-visible,
+.segmented-btn:focus-visible,
+.page-tab-btn:focus-visible,
+.cmdk-trigger:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--focus-ring);
 }
 .app-stage:focus,
 .action-sheet:focus,

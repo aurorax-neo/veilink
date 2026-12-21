@@ -575,6 +575,12 @@ test('NodesView uses unified single-row Segmented toolbar, uniform protocol rows
 
 test('SVG topology nodes and mouse-clicked focusables never render native UA blue focus outlines', () => {
   const css = read('../src/styles/app.css')
+  const badge = read('../src/components/ui/Badge.tsx')
+  const appShell = read('../src/components/AppShell.tsx')
   assert.match(css, /:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/)
   assert.match(css, /\.topology-svg\s+\[role='button'\]:focus,\s*\.topology-svg\s+\[role='button'\]:focus-visible\s*\{\s*outline:\s*none;/)
+  assert.match(css, /\.nav-item:focus-visible[\s\S]*box-shadow:\s*inset 0 0 0 1\.5px var\(--focus-ring\);/)
+  assert.match(appShell, /if \(e\.detail > 0\)\s*\{\s*e\.currentTarget\.blur\(\)/)
+  assert.match(badge, /matches\(':focus-visible'\)/)
+  assert.match(badge, /onMouseDown=\{hideNow\}/)
 })

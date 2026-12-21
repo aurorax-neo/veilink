@@ -31,7 +31,22 @@ export function Tooltip({ content, children }: { content: string; children: Reac
   const [pos, setPos] = useState<{ top: number; left: number; placeBelow: boolean } | null>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
   const tipRef = useRef<HTMLSpanElement>(null)
+  const hoverTimerRef = useRef<number | null>(null)
   const tipId = useId()
+
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }
+
+  const hideNow = () => {
+    clearHoverTimer()
+    setOpen(false)
+  }
+
+  useEffect(() => clearHoverTimer, [])
 
   useLayoutEffect(() => {
     if (!open || !content) {
@@ -65,12 +80,19 @@ export function Tooltip({ content, children }: { content: string; children: Reac
     const onScroll = () => {
       if (armed) dismiss()
     }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') dismiss()
+    }
     window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', dismiss)
+    window.addEventListener('blur', dismiss)
+    window.addEventListener('keydown', onKey)
     return () => {
       window.clearTimeout(timer)
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', dismiss)
+      window.removeEventListener('blur', dismiss)
+      window.removeEventListener('keydown', onKey)
     }
   }, [open, content])
 
@@ -81,10 +103,23 @@ export function Tooltip({ content, children }: { content: string; children: Reac
       ref={wrapRef}
       className="tooltip-wrap"
       aria-describedby={open ? tipId : undefined}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={() => setOpen(false)}
+      onMouseEnter={() => {
+        clearHoverTimer()
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null
+          setOpen(true)
+        }, 350)
+      }}
+      onMouseLeave={hideNow}
+      onMouseDown={hideNow}
+      onClick={hideNow}
+      onFocus={(e) => {
+        if (e.target instanceof HTMLElement && e.target.matches(':focus-visible')) {
+          clearHoverTimer()
+          setOpen(true)
+        }
+      }}
+      onBlur={hideNow}
     >
       {children}
       {open &&
