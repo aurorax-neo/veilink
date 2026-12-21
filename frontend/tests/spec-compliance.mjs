@@ -572,3 +572,9 @@ test('NodesView uses unified single-row Segmented toolbar, uniform protocol rows
   assert.match(onboarding, /openSnapshotRef/)
   assert.doesNotMatch(onboarding, /# 将导出的 JSON/, 'Copied onboarding commands must never embed # comment lines')
 })
+
+test('SVG topology nodes and mouse-clicked focusables never render native UA blue focus outlines', () => {
+  const css = read('../src/styles/app.css')
+  assert.match(css, /:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/)
+  assert.match(css, /\.topology-svg\s+\[role='button'\]:focus,\s*\.topology-svg\s+\[role='button'\]:focus-visible\s*\{\s*outline:\s*none;/)
+})
