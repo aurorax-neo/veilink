@@ -103,6 +103,8 @@ test('Standalone /topology route is registered in types, router, i18n, AppShell,
 
   assert.match(topoView, /buildTopologyLayout/)
   assert.match(topoView, /computeFitTransform/)
+  assert.match(topoView, /topology-context-menu/)
+  assert.doesNotMatch(topoView, /topology-selection-bar/)
   assert.match(topoView, /<DetailModal\b/)
   assert.doesNotMatch(topoView, /<InspectorDrawer\b|<Drawer\b/)
 })

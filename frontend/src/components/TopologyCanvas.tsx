@@ -33,6 +33,12 @@ export interface TopologySelection {
   label: string
 }
 
+export interface TopologyContextMenuRequest {
+  x: number
+  y: number
+  target: TopologySelection | null
+}
+
 export interface TopologyZoomCommand {
   type: 'fit' | 'reset' | 'in' | 'out'
   seq: number
@@ -58,6 +64,8 @@ interface Props {
   selection: TopologySelection | null
   onSelect: (next: TopologySelection | null) => void
   onInspectNode?: (node: Node) => void
+  onInspectSelection?: (target: TopologySelection) => void
+  onContextMenu?: (req: TopologyContextMenuRequest) => void
   onNavigate: (page: PageId, opts?: { inspect?: string; tab?: string }) => void
   zoomCommand?: TopologyZoomCommand | null
   onScaleChange?: (scale: number) => void
@@ -79,6 +87,8 @@ export function TopologyCanvas({
   selection,
   onSelect,
   onInspectNode,
+  onInspectSelection,
+  onContextMenu,
   onNavigate,
   zoomCommand,
   onScaleChange,
@@ -398,27 +408,44 @@ export function TopologyCanvas({
   const isEdgeMuted = (edge: { key: string; serverId: string; clientId: string }) => hasFocus && !isEdgeHighlighted(edge)
   const isNodeMuted = (id: string) => hasFocus && !connectedToActive.has(id)
 
+  const nodeSelection = (node: Node): TopologySelection => ({
+    kind: 'node',
+    nodeId: node.id,
+    label: node.name,
+  })
+
+  const edgeSelection = (edgeKey: string): TopologySelection | null => {
+    const pair = pairByKey.get(edgeKey)
+    if (!pair) return null
+    return {
+      kind: 'edge',
+      serverId: pair.serverId,
+      clientId: pair.clientId,
+      label: `${pair.serverName} → ${pair.clientName}`,
+    }
+  }
+
   const toggleNodeSelection = (node: Node) => {
     if (selection?.kind === 'node' && selection.nodeId === node.id) {
       onSelect(null)
     } else {
-      onSelect({ kind: 'node', nodeId: node.id, label: node.name })
+      onSelect(nodeSelection(node))
     }
   }
 
   const toggleEdgeSelection = (edgeKey: string) => {
-    const pair = pairByKey.get(edgeKey)
-    if (!pair) return
-    if (selection?.kind === 'edge' && selection.serverId === pair.serverId && selection.clientId === pair.clientId) {
+    const sel = edgeSelection(edgeKey)
+    if (!sel) return
+    if (selection?.kind === 'edge' && selection.serverId === sel.serverId && selection.clientId === sel.clientId) {
       onSelect(null)
     } else {
-      onSelect({
-        kind: 'edge',
-        serverId: pair.serverId,
-        clientId: pair.clientId,
-        label: `${pair.serverName} → ${pair.clientName}`,
-      })
+      onSelect(sel)
     }
+  }
+
+  const openContextForTarget = (x: number, y: number, target: TopologySelection | null) => {
+    if (target) onSelect(target)
+    onContextMenu?.({ x, y, target })
   }
 
   // Mobile (<= 768px): clean touch list + centered DetailModal (NO side/bottom drawer)
@@ -569,6 +596,10 @@ export function TopologyCanvas({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onLostPointerCapture={handlePointerCancel}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        openContextForTarget(e.clientX, e.clientY, null)
+      }}
     >
       <svg
         className="topology-svg"
@@ -687,6 +718,16 @@ export function TopologyCanvas({
                     onMouseEnter={() => setHoverEdgeKey(edge.key)}
                     onMouseLeave={() => setHoverEdgeKey('')}
                     onClick={() => toggleEdgeSelection(edge.key)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation()
+                      const sel = edgeSelection(edge.key)
+                      if (sel) onInspectSelection?.(sel)
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      openContextForTarget(e.clientX, e.clientY, edgeSelection(edge.key))
+                    }}
                   />
                   <path
                     d={edge.path}
@@ -733,10 +774,24 @@ export function TopologyCanvas({
                   onFocus={() => setHoverEdgeKey(edge.key)}
                   onBlur={() => setHoverEdgeKey('')}
                   onClick={() => toggleEdgeSelection(edge.key)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation()
+                    const sel = edgeSelection(edge.key)
+                    if (sel) onInspectSelection?.(sel)
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    openContextForTarget(e.clientX, e.clientY, edgeSelection(edge.key))
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault()
                       toggleEdgeSelection(edge.key)
+                    } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+                      e.preventDefault()
+                      const r = e.currentTarget.getBoundingClientRect()
+                      openContextForTarget(Math.round(r.left + r.width / 2), Math.round(r.bottom + 4), edgeSelection(edge.key))
                     }
                   }}
                 >
@@ -833,10 +888,23 @@ export function TopologyCanvas({
                 onFocus={() => setHoverNodeId(node.id)}
                 onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  onInspectSelection?.(nodeSelection(node))
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  openContextForTarget(e.clientX, e.clientY, nodeSelection(node))
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     toggleNodeSelection(node)
+                  } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+                    e.preventDefault()
+                    const r = e.currentTarget.getBoundingClientRect()
+                    openContextForTarget(Math.round(r.left + r.width / 2), Math.round(r.bottom + 4), nodeSelection(node))
                   }
                 }}
               >
@@ -943,10 +1011,23 @@ export function TopologyCanvas({
                 onFocus={() => setHoverNodeId(node.id)}
                 onBlur={() => setHoverNodeId('')}
                 onClick={() => toggleNodeSelection(node)}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  onInspectSelection?.(nodeSelection(node))
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  openContextForTarget(e.clientX, e.clientY, nodeSelection(node))
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     toggleNodeSelection(node)
+                  } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+                    e.preventDefault()
+                    const r = e.currentTarget.getBoundingClientRect()
+                    openContextForTarget(Math.round(r.left + r.width / 2), Math.round(r.bottom + 4), nodeSelection(node))
                   }
                 }}
               >

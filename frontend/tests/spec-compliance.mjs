@@ -541,7 +541,7 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(topo, /<DetailModal\b/)
   assert.match(topo, /max-width:\s*768px/)
   assert.match(topo, /buildTopologyLayout/)
-  assert.match(topoView, /topology-selection-bar/)
+  assert.match(topoView, /topology-context-menu/)
   assert.match(topoView, /<DetailModal\b/)
 })
 

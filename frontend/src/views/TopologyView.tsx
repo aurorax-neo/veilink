@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -30,7 +31,12 @@ import {
 import { buildTopologyLayout, computeFitTransform } from '../lib/topologyLayout'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, Node } from '../types'
-import { TopologyCanvas, type TopologySelection, type TopologyZoomCommand } from '../components/TopologyCanvas'
+import {
+  TopologyCanvas,
+  type TopologyContextMenuRequest,
+  type TopologySelection,
+  type TopologyZoomCommand,
+} from '../components/TopologyCanvas'
 import { Badge, EmptyState } from '../components/ui/Badge'
 import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
 import { DetailModal } from '../components/ui/Overlays'
@@ -74,9 +80,17 @@ export function TopologyView() {
   const [protocolFilter, setProtocolFilter] = useState('')
   const [query, setQuery] = useState('')
   const [selection, setSelection] = useState<TopologySelection | null>(null)
+  const [contextMenu, setContextMenu] = useState<TopologyContextMenuRequest | null>(null)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const [scale, setScale] = useState(1)
   const [zoomCmd, setZoomCmd] = useState<TopologyZoomCommand | null>(null)
   const cmdSeqRef = useRef(0)
+
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null)
+    setMenuPos(null)
+  }, [])
 
   const protocolOptions = useMemo(
     () => [
@@ -241,11 +255,12 @@ export function TopologyView() {
 
   const openSelectionDetail = useCallback(
     (target: TopologySelection) => {
+      closeContextMenu()
       setSelection(target)
       const nextId = selectionToInspectId(target)
       if (nextId) setInspectId(nextId)
     },
-    [setInspectId],
+    [closeContextMenu, setInspectId],
   )
 
   const closeDetail = useCallback(() => {
@@ -254,21 +269,79 @@ export function TopologyView() {
 
   const handleCanvasSelect = useCallback(
     (next: TopologySelection | null) => {
+      closeContextMenu()
       setSelection(next)
       if (!next && inspectId) {
         setInspectId('')
       }
     },
-    [inspectId, setInspectId],
+    [closeContextMenu, inspectId, setInspectId],
   )
+
+  const handleCanvasContextMenu = useCallback((req: TopologyContextMenuRequest) => {
+    setContextMenu(req)
+    setMenuPos({ left: req.x, top: req.y })
+  }, [])
+
+  // Clamp right-click context menu strictly inside viewport bounds
+  useLayoutEffect(() => {
+    if (!contextMenu || !menuRef.current) return
+    const rect = menuRef.current.getBoundingClientRect()
+    const pad = 8
+    const left = Math.max(pad, Math.min(contextMenu.x, window.innerWidth - rect.width - pad))
+    const top = Math.max(pad, Math.min(contextMenu.y, window.innerHeight - rect.height - pad))
+    setMenuPos({ left, top })
+  }, [contextMenu])
+
+  // Dismiss right-click context menu on outside click, wheel, resize, or Esc (capture phase)
+  useEffect(() => {
+    if (!contextMenu) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current?.contains(e.target as globalThis.Node)) return
+      closeContextMenu()
+    }
+    const onWheel = () => closeContextMenu()
+    const onResize = () => closeContextMenu()
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        closeContextMenu()
+        return
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') || [])]
+        if (!items.length) return
+        e.preventDefault()
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (idx + 1 + items.length) % items.length
+            : (idx <= 0 ? items.length - 1 : idx - 1)
+        items[nextIdx]?.focus()
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('wheel', onWheel, { passive: true })
+    window.addEventListener('resize', onResize)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('wheel', onWheel)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [contextMenu, closeContextMenu])
 
   const activeDetailSelection = inspectedSelection
   const detailOpen = Boolean(activeDetailSelection)
 
-  const selectedNode = useMemo(() => {
-    if (selection?.kind !== 'node' || !selection.nodeId) return null
-    return nodes.find((n) => !n.revoked && n.id === selection.nodeId) || null
-  }, [selection, nodes])
+  const contextTarget = contextMenu?.target ?? null
+  const contextNode = useMemo(() => {
+    if (contextTarget?.kind !== 'node' || !contextTarget.nodeId) return null
+    return nodes.find((n) => !n.revoked && n.id === contextTarget.nodeId) || null
+  }, [contextTarget, nodes])
 
   const detailNode = useMemo(() => {
     if (activeDetailSelection?.kind !== 'node' || !activeDetailSelection.nodeId) return null
@@ -289,7 +362,7 @@ export function TopologyView() {
     [mappings],
   )
 
-  const selectedMappings = useMemo(() => mappingsForSelection(selection), [mappingsForSelection, selection])
+  const contextMappings = useMemo(() => mappingsForSelection(contextTarget), [mappingsForSelection, contextTarget])
   const detailMappings = useMemo(() => mappingsForSelection(activeDetailSelection), [mappingsForSelection, activeDetailSelection])
 
   const counts = useMemo(() => {
@@ -421,6 +494,8 @@ export function TopologyView() {
             selection={selection}
             onSelect={handleCanvasSelect}
             onInspectNode={(node) => openSelectionDetail({ kind: 'node', nodeId: node.id, label: node.name })}
+            onInspectSelection={openSelectionDetail}
+            onContextMenu={handleCanvasContextMenu}
             onNavigate={navigate}
             zoomCommand={zoomCmd}
             onScaleChange={setScale}
@@ -462,56 +537,141 @@ export function TopologyView() {
             }
           />
         )}
+      </section>
 
-        {/* Bottom floating selection summary bar (NO side drawer!) */}
-        {selection && (
-          <div className="topology-selection-bar" role="status">
-            <div className="topology-selection-meta">
-              <strong style={{ fontSize: 'var(--fs-body)' }}>{selection.label}</strong>
-              <Badge
-                text={dict.topology.linkedMappingsCount.replace('{n}', String(selectedMappings.length))}
-                tone="neutral"
-                className="badge-sm tabular"
-              />
-              {selectedNode && (
-                <Badge text={presence(selectedNode, renderNow).text} tone={presence(selectedNode, renderNow).tone} dot className="badge-sm" />
-              )}
-            </div>
-            <div className="topology-selection-actions">
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => openSelectionDetail(selection)}>
-                <Eye size={14} />
-                <span>{dict.topology.viewDetails}</span>
-              </button>
-              {selectedNode ? (
+      {/* Cursor-anchored right-click context menu (NO bottom obstruction bar, NO side drawer!) */}
+      {contextMenu &&
+        menuPos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="topology-context-menu"
+            role="menu"
+            aria-label={contextTarget ? contextTarget.label : dict.pages.topology.title}
+            style={{ left: menuPos.left, top: menuPos.top }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {contextTarget ? (
+              <>
+                <div className="topology-context-head">
+                  <div className="topology-context-title">{contextTarget.label}</div>
+                  <div className="topology-context-badges">
+                    <Badge
+                      text={dict.topology.linkedMappingsCount.replace('{n}', String(contextMappings.length))}
+                      tone="neutral"
+                      className="badge-sm tabular"
+                    />
+                    {contextNode && (
+                      <Badge
+                        text={presence(contextNode, renderNow).text}
+                        tone={presence(contextNode, renderNow).tone}
+                        dot
+                        className="badge-sm"
+                      />
+                    )}
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="btn btn-sm btn-soft"
-                  onClick={() => navigate(selectedNode.role === 'server' ? 'servers' : 'clients', { inspect: selectedNode.id })}
+                  role="menuitem"
+                  className="dropdown-item"
+                  onClick={() => openSelectionDetail(contextTarget)}
                 >
-                  <span>{dict.topology.manageNode}</span>
-                  <ArrowRight size={13} className="rtl-flip" />
+                  <Eye size={14} />
+                  <span>{dict.topology.viewDetails}</span>
                 </button>
-              ) : (
-                <button type="button" className="btn btn-sm btn-soft" onClick={() => navigate('proxies')}>
-                  <span>{dict.topology.manageMappings}</span>
-                  <ArrowRight size={13} className="rtl-flip" />
+                {contextNode ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="dropdown-item"
+                    onClick={() => {
+                      const target = contextNode
+                      closeContextMenu()
+                      navigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
+                    }}
+                  >
+                    <ArrowRight size={14} className="rtl-flip" />
+                    <span>{dict.topology.manageNode}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="dropdown-item"
+                    onClick={() => {
+                      closeContextMenu()
+                      navigate('proxies')
+                    }}
+                  >
+                    <ArrowRight size={14} className="rtl-flip" />
+                    <span>{dict.topology.manageMappings}</span>
+                  </button>
+                )}
+                <div className="dropdown-sep" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="dropdown-item"
+                  onClick={() => {
+                    closeContextMenu()
+                    setSelection(null)
+                    closeDetail()
+                  }}
+                >
+                  <X size={14} />
+                  <span>{dict.topology.clearSelection}</span>
                 </button>
-              )}
-              <button
-                type="button"
-                className="icon-btn icon-btn-compact"
-                aria-label={dict.topology.clearSelection}
-                onClick={() => {
-                  setSelection(null)
-                  closeDetail()
-                }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-          </div>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="dropdown-item"
+                  onClick={() => {
+                    closeContextMenu()
+                    dispatchZoom('fit')
+                  }}
+                >
+                  <Maximize2 size={14} />
+                  <span>{dict.topology.zoomFit}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="dropdown-item"
+                  onClick={() => {
+                    closeContextMenu()
+                    dispatchZoom('reset')
+                  }}
+                >
+                  <RotateCcw size={14} />
+                  <span>{dict.topology.zoomReset}</span>
+                </button>
+                {selection && (
+                  <>
+                    <div className="dropdown-sep" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="dropdown-item"
+                      onClick={() => {
+                        closeContextMenu()
+                        setSelection(null)
+                        closeDetail()
+                      }}
+                    >
+                      <X size={14} />
+                      <span>{dict.topology.clearSelection}</span>
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </div>,
+          document.body,
         )}
-      </section>
 
       {/* Centered DetailModal for selected node or edge */}
       <DetailModal
