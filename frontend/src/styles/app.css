@@ -781,7 +781,7 @@ textarea:disabled {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
+  min-height: 32px;
   padding: 0 12px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
@@ -2388,23 +2388,15 @@ textarea.onboarding-cmd-box {
 .protocol-stack-list {
   display: inline-flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   max-width: 100%;
 }
 .protocol-stack-row {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 8px;
+  gap: 10px;
   white-space: nowrap;
-}
-.protocol-stack-row.is-multi {
-  justify-content: space-between;
-  gap: 14px;
-  padding: 3px 8px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-1);
-  border: var(--hairline-width) solid var(--line-hairline);
 }
 .protocol-stack-main {
   display: inline-flex;

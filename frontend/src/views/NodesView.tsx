@@ -46,7 +46,7 @@ import type { Node } from '../types'
 import { NodeEditorModal } from '../components/NodeEditorModal'
 import { NodeOnboardingModal } from '../components/NodeOnboardingModal'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { Dropdown, PageHeaderActions, PageTabBar } from '../components/ui/Controls'
+import { Dropdown, PageHeaderActions, Segmented } from '../components/ui/Controls'
 import { ActionSheet, AlertDialog, DetailModal, Modal, Popconfirm } from '../components/ui/Overlays'
 import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
@@ -529,7 +529,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                         <td>
                           {(() => {
                             const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
-                            const isMulti = activeEntries.length > 1
                             const shownEntries = activeEntries.length > 4 ? activeEntries.slice(0, 3) : activeEntries
                             const hiddenCount = activeEntries.length - shownEntries.length
                             if (activeEntries.length === 0) {
@@ -546,7 +545,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                                       : '未配置入口'
                                   const label = entry.name?.trim()
                                   return (
-                                    <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
+                                    <div key={entry.id} className="protocol-stack-row">
                                       <div className="protocol-stack-main">
                                         {tunnelCompactBadges(entry.tunnel).map((b) => (
                                           <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
@@ -594,7 +593,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                           {!node.embedded && (
                             <button
                               type="button"
-                              className="btn btn-sm btn-soft"
+                              className="btn btn-sm btn-ghost"
                               disabled={node.revoked}
                               onClick={() => setOnboardingNode(node)}
                             >
@@ -723,7 +722,6 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                     {isServer && (
                       (() => {
                         const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
-                        const isMulti = activeEntries.length > 1
                         return (
                           <div className="protocol-stack-list">
                             {activeEntries.map((entry) => {
@@ -735,7 +733,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                                   : ''
                               const label = entry.name?.trim()
                               return (
-                                <div key={entry.id} className={`protocol-stack-row ${isMulti ? 'is-multi' : ''}`}>
+                                <div key={entry.id} className="protocol-stack-row">
                                   <div className="protocol-stack-main">
                                     {tunnelCompactBadges(entry.tunnel).map((b) => (
                                       <Badge key={b.text} text={b.text} tone={b.tone} className="badge-sm" />
@@ -760,7 +758,7 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
                     {!node.embedded && (
                       <button
                         type="button"
-                        className="btn btn-sm btn-soft"
+                        className="btn btn-sm"
                         disabled={node.revoked}
                         onClick={() => setOnboardingNode(node)}
                       >
@@ -944,20 +942,20 @@ export function NodesView({ role }: { role: 'server' | 'client' }) {
         </button>
       </PageHeaderActions>
 
-      <PageTabBar<NodeFilter>
-        ariaLabel="节点状态筛选"
-        value={filter}
-        onChange={setFilter}
-        options={[
-          { value: 'all', label: dict.common.all, count: tabCounts.all },
-          { value: 'online', label: dict.common.online, count: tabCounts.online },
-          { value: 'offline', label: dict.common.standalone, count: tabCounts.offline },
-          { value: 'attention', label: dict.common.attention, count: tabCounts.attention },
-          { value: 'disabled', label: dict.common.disabled, count: tabCounts.disabled },
-        ]}
-      />
-
       <div className="toolbar">
+        <Segmented<NodeFilter>
+          ariaLabel="节点状态筛选"
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: `${dict.common.all} (${tabCounts.all})` },
+            { value: 'online', label: `${dict.common.online} (${tabCounts.online})` },
+            { value: 'offline', label: `${dict.common.standalone} (${tabCounts.offline})` },
+            { value: 'attention', label: `${dict.common.attention} (${tabCounts.attention})` },
+            { value: 'disabled', label: `${dict.common.disabled} (${tabCounts.disabled})` },
+          ]}
+        />
+
         <div className="toolbar-search">
           <Search size={15} className="toolbar-search-icon" />
           <input

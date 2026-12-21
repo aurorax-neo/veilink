@@ -545,7 +545,7 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(topoView, /<DetailModal\b/)
 })
 
-test('NodesView uses PageTabBar, 3-state sort, Pagination, SkeletonTable, InspectorDrawer, centered NodeEditorModal with Checkbox/numeric ports, and pure-copy Onboarding', () => {
+test('NodesView uses unified single-row Segmented toolbar, uniform protocol rows, 3-state sort, Pagination, SkeletonTable, centered NodeEditorModal with Checkbox/numeric ports, and pure-copy Onboarding', () => {
   const nodesView = read('../src/views/NodesView.tsx')
   const editor = read('../src/components/NodeEditorModal.tsx')
   const onboarding = read('../src/components/NodeOnboardingModal.tsx')
@@ -557,8 +557,9 @@ test('NodesView uses PageTabBar, 3-state sort, Pagination, SkeletonTable, Inspec
   assert.match(editor, /<Checkbox\b/)
   assert.match(editor, /inputMode="numeric"/)
 
-  assert.match(nodesView, /<PageTabBar/)
-  assert.doesNotMatch(nodesView, /<Segmented<NodeFilter>/)
+  assert.match(nodesView, /<Segmented<NodeFilter>/)
+  assert.doesNotMatch(nodesView, /<PageTabBar/)
+  assert.doesNotMatch(nodesView, /protocol-stack-row \$\{isMulti/, 'Single-protocol and multi-protocol rows must share uniform visual styling')
   assert.match(nodesView, /<Pagination\b/)
   assert.match(nodesView, /sortRows/)
   assert.match(nodesView, /cycleSort/)
