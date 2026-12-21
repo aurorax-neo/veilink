@@ -8,6 +8,19 @@ Release。
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-21
+
+### Web Console Micro-Interaction Hardening
+
+- **彻底禁用 SPA `<a href>` 导航链接与图片意外拖拽，消除灰底链接浮窗吞点击**（`AppShell.tsx` / `DashboardView.tsx` / `App.tsx` / `app.css`）：
+  - 全站所有 SPA `<a href>` 导航项与图片统一添加 `draggable={false}` 及 `a[href], img { -webkit-user-drag: none; }`，根治 macOS 触控板或鼠标点击瞬间微移 `>= 3px` 触发浏览器原生「标题 + URL」灰底拖拽浮窗并取消 `click` 跳转的问题，同时完整保留中键、`Cmd/Ctrl + 点击` 与右键新标签打开。
+- **消除侧栏残缺焦点环、幽灵 Tooltip 与原生系统灰底气泡冲突**（`AppShell.tsx` / `Badge.tsx` / `Overlays.tsx` / `TopologyView.tsx` / `TopologyCanvas.tsx` / `app.css`）：
+  - 鼠标点击侧栏导航链接后主动 `blur()` 避免关闭弹窗或切窗口回焦时误亮绿框；全站所有位于 `overflow: auto / hidden` 容器内的交互项 `:focus-visible` 统一改用内描边 `box-shadow: inset` 防止被容器边缘裁切；
+  - `Tooltip` 增加 `350ms` 悬停防抖延迟、仅 `:focus-visible` 才触发焦点显示，并在 `mousedown / click / Escape / blur` 时立即关闭；将顶栏语言按钮、拓扑缩放按钮及详情步进按钮的原生 `title=` 升级为统一 `<Tooltip>`，移除拓扑 SVG 节点/连线冗余 `<title>` 系统气泡并修复点击取消选中后的焦点残留高亮。
+- **表单滚轮防误改数值与表格划词复制防劫持**（`main.tsx` / `format.ts` / `NodesView.tsx` / `ProxiesView.tsx` / `DashboardView.tsx` / `TopologyView.tsx`）：
+  - 新增全局被动 `wheel` 守卫，滚动表单弹窗时自动对聚焦中的 `<input type="number">` 失焦，防止静默篡改 XHTTP/TLS 数值配置；
+  - 为全部可点击数据表行补充 `hasActiveTextSelection()` 守卫，拖选行内 IP、端口或节点 ID 复制时不再误触发详情弹窗或跳转。
+
 ## [0.8.2] - 2026-12-21
 
 ### Web Console Focus & Visual Polish
