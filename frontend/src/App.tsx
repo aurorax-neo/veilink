@@ -18,7 +18,7 @@ function RouterView() {
 
   return (
     <>
-      <a className="skip-link" href={phase === 'app' ? '#main' : '#login-main'}>
+      <a className="skip-link" href={phase === 'app' ? '#main' : '#login-main'} draggable={false}>
         {dict.common.skipToMain}
       </a>
 

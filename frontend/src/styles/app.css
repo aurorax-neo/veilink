@@ -118,6 +118,11 @@ pre,
   inset-block-start: 12px;
 }
 
+/* Prevent accidental HTML5 link drag ghost pill on macOS trackpad/mouse micro-movements (preserves Cmd/middle click) */
+a[href] {
+  -webkit-user-drag: none;
+}
+
 /* Suppress ugly native UA blue focus boxes on mouse clicks while keeping crisp theme-matched keyboard focus rings */
 :focus:not(:focus-visible) {
   outline: none;

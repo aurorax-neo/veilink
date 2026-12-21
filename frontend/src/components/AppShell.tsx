@@ -271,6 +271,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <a
                 className="brand-link"
                 href={buildRouteUrl('dashboard')}
+                draggable={false}
                 onClick={handleLinkNav('dashboard')}
               >
                 <span className="brand-logo" aria-hidden="true">
@@ -305,6 +306,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                         key={id}
                         className="nav-item"
                         href={buildRouteUrl(id)}
+                        draggable={false}
                         aria-current={page === id ? 'page' : undefined}
                         title={railCollapsed ? dict.pages[id].title : undefined}
                         onClick={handleLinkNav(id)}
@@ -412,6 +414,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <a
                   className="btn btn-sm btn-ghost topbar-desktop-only"
                   href={buildRouteUrl('dashboard')}
+                  draggable={false}
                   onClick={handleLinkNav('dashboard')}
                 >
                   <ArrowLeft size={14} className="rtl-flip" />
@@ -530,6 +533,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             key={id}
             className="mobile-dock-btn"
             href={buildRouteUrl(id)}
+            draggable={false}
             aria-current={page === id ? 'page' : undefined}
             onClick={handleLinkNav(id)}
           >

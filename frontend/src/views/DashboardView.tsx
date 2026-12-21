@@ -227,10 +227,12 @@ export function DashboardView() {
         </div>
         <a
           href={buildRouteUrl('topology')}
+          draggable={false}
           className="btn btn-sm btn-soft"
           onClick={(e) => {
             if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
               e.preventDefault()
+              if (e.detail > 0) e.currentTarget.blur()
               navigate('topology')
             }
           }}
