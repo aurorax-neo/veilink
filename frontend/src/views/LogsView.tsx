@@ -351,9 +351,21 @@ export function LogsView() {
             <Terminal size={15} style={{ color: 'var(--accent-strong)' }} />
             <h2>实时内存事件流</h2>
           </div>
-          <span className="cell-sub tabular">
-            {filteredLogs.length} / {logs.length}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {(pendingNewCount > 0 || showJumpLatest) && (
+              <button type="button" className="btn btn-sm btn-primary" style={{ minHeight: 28 }} onClick={jumpLatest}>
+                <ArrowUp size={13} />
+                <span>
+                  {pendingNewCount > 0
+                    ? dict.logs.pendingNew.replace('{n}', String(pendingNewCount))
+                    : dict.common.jumpToLatest}
+                </span>
+              </button>
+            )}
+            <span className="cell-sub tabular">
+              {filteredLogs.length} / {logs.length}
+            </span>
+          </div>
         </header>
 
         {loading && logs.length === 0 ? (
@@ -399,17 +411,6 @@ export function LogsView() {
                   )
                 })
               })()}
-
-              {(pendingNewCount > 0 || showJumpLatest) && (
-                <button type="button" className="btn btn-sm btn-primary log-pending-pill" onClick={jumpLatest}>
-                  <ArrowUp size={14} />
-                  <span>
-                    {pendingNewCount > 0
-                      ? dict.logs.pendingNew.replace('{n}', String(pendingNewCount))
-                      : dict.common.jumpToLatest}
-                  </span>
-                </button>
-              )}
             </div>
 
             <Pagination

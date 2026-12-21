@@ -2539,15 +2539,6 @@ textarea.onboarding-cmd-box {
   word-break: break-word;
   color: var(--text-primary);
 }
-.log-pending-pill,
-.jump-latest-fab {
-  position: sticky;
-  inset-block-end: 14px;
-  margin-inline: auto;
-  display: flex;
-  width: max-content;
-  box-shadow: var(--shadow-popover);
-}
 
 .audit-list {
   list-style: none;

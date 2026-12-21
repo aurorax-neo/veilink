@@ -102,26 +102,19 @@ impl Ring {
             }
             v
         };
-        let limit = if limit == 0 || limit > ordered.len() {
-            ordered.len()
-        } else {
-            limit
-        };
-        let mut out = Vec::with_capacity(limit);
-        for e in ordered.into_iter().rev() {
-            if out.len() >= limit {
-                break;
-            }
-            if !source.is_empty() && e.source != source {
-                continue;
-            }
-            if !node_id.is_empty() && e.node_id != node_id {
-                continue;
-            }
-            if !level.is_empty() && e.level != level {
-                continue;
-            }
-            out.push(e);
+        let mut out: Vec<Entry> = ordered
+            .into_iter()
+            .rev()
+            .filter(|e| {
+                (source.is_empty() || e.source == source)
+                    && (node_id.is_empty() || e.node_id == node_id)
+                    && (level.is_empty() || e.level == level)
+            })
+            .collect();
+        // Sort newest-first by event timestamp (stable so equal timestamps keep latest arrival first).
+        out.sort_by_key(|a| std::cmp::Reverse(a.at));
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
         }
         out
     }
@@ -279,5 +272,34 @@ mod tests {
         let drained = ring.drain();
         assert_eq!(drained.len(), 2);
         assert!(ring.drain().is_empty());
+
+        // Multi-node out-of-order ingestion still queries strictly newest-first by timestamp
+        let chrono_ring = Ring::new(8);
+        chrono_ring.append(Entry {
+            at: 200,
+            level: "INFO".into(),
+            message: "newer-arrived-first".into(),
+            source: "node".into(),
+            node_id: "a".into(),
+        });
+        chrono_ring.append(Entry {
+            at: 150,
+            level: "WARN".into(),
+            message: "older-arrived-later".into(),
+            source: "node".into(),
+            node_id: "b".into(),
+        });
+        chrono_ring.append(Entry {
+            at: 250,
+            level: "INFO".into(),
+            message: "newest".into(),
+            source: "master".into(),
+            node_id: String::new(),
+        });
+        let sorted = chrono_ring.query("", "", "", 10);
+        assert_eq!(
+            sorted.iter().map(|e| e.at).collect::<Vec<_>>(),
+            vec![250, 200, 150]
+        );
     }
 }

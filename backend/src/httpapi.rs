@@ -1757,7 +1757,7 @@ impl Api {
                                     node: saved,
                                     ..Default::default()
                                 });
-                            self.log_mgmt("nodes", method.as_str(), id);
+                            self.log_mgmt("nodes", method.as_str(), &latest.node.id);
                             json_response(StatusCode::OK, &latest, true)
                         }
                         Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
@@ -1788,7 +1788,11 @@ impl Api {
                             } else {
                                 false
                             };
-                            self.log_mgmt("nodes", method.as_str(), id);
+                            // Refresh poke is a read-sync trigger, not a config mutation — avoid flooding Master logs.
+                            if reported {
+                                self.stream_hub
+                                    .publish("node", &serde_json::json!({ "id": id }));
+                            }
                             json_response(
                                 StatusCode::OK,
                                 &serde_json::json!({ "connected": connected, "reported": reported }),
@@ -1950,7 +1954,7 @@ impl Api {
                                 .await;
                             }
                             saved.binding_id.clear();
-                            self.log_mgmt("mappings", method.as_str(), id);
+                            self.log_mgmt("mappings", method.as_str(), &saved.id);
                             json_response(StatusCode::OK, &saved, true)
                         }
                         Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
