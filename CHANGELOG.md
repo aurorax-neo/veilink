@@ -8,6 +8,14 @@ Release。
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-21
+
+### Web Console Focus & Visual Polish
+
+- **消除拓扑 SVG 节点及鼠标点击控件透出的浏览器原生蓝色焦点框**（`app.css` / `spec-compliance.mjs`）：
+  - 为 `.topology-svg [role='button']:focus` 与 `:focus-visible` 同时清除原生 `outline`（保留键盘 `Tab` 时的 `:focus-visible > rect` 主色描边），修复在 Chromium 浏览器中鼠标点击 SVG 拓扑节点时出现粗蓝框的问题；
+  - 全局补齐 `:focus:not(:focus-visible) { outline: none; }` 与主题化 `:focus-visible` 焦点环，并移除 `.app-stage`、`.action-sheet`、`.tour-card`、`.cmdk-box` 聚焦时的默认蓝框。
+
 ## [0.8.1] - 2026-12-21
 
 ### Web Console UX & Visual Consistency
