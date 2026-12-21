@@ -440,3 +440,23 @@ export function computeFitTransform(
   const y = Math.round(Math.max(padding / 2, (viewportHeight - safeBH * scale) / 2))
   return { scale, x, y }
 }
+
+/**
+ * Compute a smooth, proportional exponential zoom multiplier for a single wheel event.
+ * - Normalizes DOM_DELTA_LINE (1) and DOM_DELTA_PAGE (2) to pixel units.
+ * - Clamps per-event delta to prevent sudden jumps on coarse mouse wheels or fast trackpad flings.
+ * - Keeps macOS trackpad micro-deltas silky smooth (< 1% per micro-event) while giving crisp ~5.4% steps per mouse wheel notch.
+ */
+export function computeWheelZoomFactor(
+  deltaY: number,
+  deltaMode = 0,
+  ctrlKey = false,
+): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return 1
+  let dy = deltaY
+  if (deltaMode === 1) dy *= 16
+  else if (deltaMode === 2) dy *= 120
+  const clamped = Math.max(-48, Math.min(48, dy))
+  const sensitivity = ctrlKey ? 0.0032 : 0.0011
+  return Math.exp(-clamped * sensitivity)
+}

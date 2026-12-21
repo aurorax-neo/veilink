@@ -206,6 +206,9 @@ test('F-C4 & I-5: Mobile <= 768px inputs/textareas stay >= 16px without !importa
   assert.match(css, /textarea\.onboarding-cmd-box\s*\{/)
   assert.match(css, /@media\s+screen\s+and\s*\(max-width:\s*768px\)[\s\S]*?textarea\.onboarding-cmd-box[\s\S]*?font-size:\s*16px/)
   assert.match(css, /@media\s+screen\s+and\s*\(max-width:\s*768px\)[\s\S]*?\.select-trigger\s*\{\s*min-height:\s*44px/)
+  assert.match(css, /\.pagination-jump-group\s*\{[^}]*flex-wrap:\s*nowrap/)
+  assert.match(css, /\.pagination-bar\s+input\.pagination-jump\s*\{[^}]*width:\s*56px/)
+  assert.match(css, /\.select-popover\s+input\.select-search\s*\{/)
 
   const onboarding = read('../src/components/NodeOnboardingModal.tsx')
   assert.doesNotMatch(onboarding, /<textarea[\s\S]{0,200}?fontSize:\s*['"]var\(--fs-caption\)['"]/)

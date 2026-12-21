@@ -151,7 +151,7 @@ export function Pagination({
         </button>
 
         {!compact && totalPages > 1 && (
-          <label className="pagination-group" style={{ marginInlineStart: 6 }}>
+          <label className="pagination-jump-group">
             <span>{dict.pagination.jumpTo}</span>
             <input
               type="text"

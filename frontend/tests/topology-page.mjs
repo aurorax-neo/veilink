@@ -106,3 +106,24 @@ test('Standalone /topology route is registered in types, router, i18n, AppShell,
   assert.match(topoView, /<DetailModal\b/)
   assert.doesNotMatch(topoView, /<InspectorDrawer\b|<Drawer\b/)
 })
+
+test('computeWheelZoomFactor scales proportionally without hypersensitive trackpad or mouse jumps', () => {
+  const layout = loadTs('lib/topologyLayout.ts')
+  assert.equal(layout.computeWheelZoomFactor(0, 0, false), 1)
+
+  // macOS trackpad micro-event (deltaY = -4px) must nudge < 1%, never jump 12%
+  const trackpadTiny = layout.computeWheelZoomFactor(-4, 0, false)
+  assert.ok(trackpadTiny > 1.001 && trackpadTiny < 1.01, `Expected gentle micro zoom, got ${trackpadTiny}`)
+
+  // Coarse discrete mouse wheel notch (deltaY = -120px) stays clamped to <= 6%
+  const mouseNotch = layout.computeWheelZoomFactor(-120, 0, false)
+  assert.ok(mouseNotch > 1.04 && mouseNotch <= 1.06, `Expected calm ~5.4% notch zoom, got ${mouseNotch}`)
+
+  // Zoom in then out by equal delta returns cleanly to 1.0
+  const roundTrip = layout.computeWheelZoomFactor(-32, 0, false) * layout.computeWheelZoomFactor(32, 0, false)
+  assert.ok(Math.abs(roundTrip - 1) < 1e-9)
+
+  // Trackpad pinch (ctrlKey=true) stays responsive yet bounded
+  const pinch = layout.computeWheelZoomFactor(-6, 0, true)
+  assert.ok(pinch > 1.01 && pinch < 1.03, `Expected smooth pinch zoom, got ${pinch}`)
+})

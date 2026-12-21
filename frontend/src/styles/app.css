@@ -953,7 +953,7 @@ textarea:disabled {
   inset-block-start: auto;
   inset-block-end: calc(100% + 6px);
 }
-.select-search {
+.select-popover input.select-search {
   margin-block-end: 6px;
   min-height: 34px;
   padding: 6px 10px;
@@ -1888,9 +1888,20 @@ textarea:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
-.pagination-jump {
+.pagination-jump-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pagination-bar input.pagination-jump {
   width: 56px;
+  flex: 0 0 56px;
   min-height: 32px;
+  height: 32px;
   padding: 4px 8px;
   font-size: var(--fs-caption);
   text-align: center;
@@ -2111,14 +2122,15 @@ textarea:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  min-height: clamp(500px, calc(100dvh - 208px), 900px);
+  height: clamp(460px, calc(100dvh - 216px), 900px);
 }
 
 .topology-viewport {
   position: relative;
   flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
-  height: clamp(500px, calc(100dvh - 208px), 900px);
+  height: 100%;
   overflow: hidden;
   overscroll-behavior-x: auto;
   touch-action: none;
@@ -2152,14 +2164,21 @@ textarea.onboarding-cmd-box {
 }
 
 .topology-selection-bar {
+  position: absolute;
+  inset-inline: 12px;
+  inset-block-end: 12px;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 10px 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  corner-shape: squircle;
   background: var(--surface-2);
-  border-block-start: var(--hairline-width) solid var(--line-subtle);
+  border: 1px solid var(--line-subtle);
+  box-shadow: var(--shadow-popover);
 }
 .topology-selection-meta {
   display: flex;
@@ -2211,7 +2230,15 @@ textarea.onboarding-cmd-box {
     display: none;
   }
   .topology-stage-panel {
+    height: auto;
     min-height: 0;
+  }
+  .topology-selection-bar {
+    position: static;
+    border-radius: 0;
+    border-inline: 0;
+    border-block-end: 0;
+    box-shadow: none;
   }
   .topology-toolbar-start > .segmented {
     width: 100%;
@@ -3042,10 +3069,15 @@ textarea {
   textarea,
   textarea.onboarding-cmd-box,
   .cmdk-input-wrap input.cmdk-input,
-  .select-search,
-  .pagination-jump {
+  .select-popover input.select-search,
+  .pagination-bar input.pagination-jump {
     font-size: 16px;
     min-height: 44px;
+  }
+  .pagination-bar input.pagination-jump {
+    height: 44px;
+    width: 64px;
+    flex: 0 0 64px;
   }
 
   .select-trigger {

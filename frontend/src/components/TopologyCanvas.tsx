@@ -20,7 +20,7 @@ import {
   tunnelCompactBadges,
   visualTextUnits,
 } from '../format'
-import { buildTopologyLayout, computeFitTransform } from '../lib/topologyLayout'
+import { buildTopologyLayout, computeFitTransform, computeWheelZoomFactor } from '../lib/topologyLayout'
 import type { Mapping, MappingStatus, Node, PageId } from '../types'
 import { Badge } from './ui/Badge'
 import { DetailModal } from './ui/Overlays'
@@ -68,7 +68,7 @@ const MIN_SCALE = 0.35
 const MAX_SCALE = 1.8
 
 function clampScale(s: number): number {
-  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(s.toFixed(3))))
+  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(s.toFixed(4))))
 }
 
 export function TopologyCanvas({
@@ -281,7 +281,7 @@ export function TopologyCanvas({
       })
       return
     }
-    const factor = zoomCommand.type === 'in' ? 1.2 : 1 / 1.2
+    const factor = zoomCommand.type === 'in' ? 1.12 : 1 / 1.12
     setTransform((prev) => {
       const nextScale = clampScale(prev.scale * factor)
       const ratio = nextScale / prev.scale
@@ -289,8 +289,8 @@ export function TopologyCanvas({
       const cy = viewportSize.h / 2
       return {
         scale: nextScale,
-        x: Math.round(cx - (cx - prev.x) * ratio),
-        y: Math.round(cy - (cy - prev.y) * ratio),
+        x: Number((cx - (cx - prev.x) * ratio).toFixed(2)),
+        y: Number((cy - (cy - prev.y) * ratio).toFixed(2)),
       }
     })
   }, [zoomCommand, isMobile, fitToView, viewportSize.w, viewportSize.h, layout.boundsWidth])
@@ -308,14 +308,15 @@ export function TopologyCanvas({
       const rect = el.getBoundingClientRect()
       const pointerX = e.clientX - rect.left
       const pointerY = e.clientY - rect.top
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+      const factor = computeWheelZoomFactor(e.deltaY, e.deltaMode, e.ctrlKey)
       setTransform((prev) => {
         const nextScale = clampScale(prev.scale * factor)
+        if (nextScale === prev.scale) return prev
         const ratio = nextScale / prev.scale
         return {
           scale: nextScale,
-          x: Math.round(pointerX - (pointerX - prev.x) * ratio),
-          y: Math.round(pointerY - (pointerY - prev.y) * ratio),
+          x: Number((pointerX - (pointerX - prev.x) * ratio).toFixed(2)),
+          y: Number((pointerY - (pointerY - prev.y) * ratio).toFixed(2)),
         }
       })
     }
