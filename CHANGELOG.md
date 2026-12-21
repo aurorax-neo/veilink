@@ -8,6 +8,27 @@ Release。
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-21
+
+### Web Console UX & Visual Consistency
+
+- **全站列表页视觉与工具栏统一、多分辨率防裁切精修**（`NodesView.tsx` / `app.css`）：
+  - 将「公网网关」「内网节点」顶部筛选统一为与「端口映射」「网络拓扑」「实时日志流」「审计轨迹」完全一致的单行 `40px` `.toolbar`（`.segmented` 分段轨道 + `.toolbar-search` 搜索框），取消两行下划线页签割裂；
+  - 统一表格内单通道与多通道网关的协议栈无边框左对齐排版，消除相邻行缩进锯齿；将列表行内「快捷接入」统一为克制的幽灵按钮（移动端收紧 `.btn-sm`），仅保留页头右上角唯一主 CTA 强调色；
+  - 修复 `1280×800` 笔记本屏表格右侧吸顶操作列轻度压盖「配置同步」列的问题，优化 `390×844` 手机端五项状态分段零裁切显示，并去重移动端未上报节点卡片副标题。
+- **拓扑画布交互升级：比例指数平滑缩放 + 光标处右键菜单**（`TopologyCanvas.tsx` / `TopologyView.tsx` / `app.css`）：
+  - 以连续比例指数曲线（`computeWheelZoomFactor`）与浮点光标锚点替换离散倍乘滚轮缩放，彻底解决 macOS 触控板微幅手势过度灵敏与跳变过大的问题；
+  - 移除画布底部满宽悬浮操作条，改为**左键选中高亮 + 双击直达居中详情弹窗 + 右键光标处就近弹出上下文菜单**（自动视口防溢出钳位，支持键盘 `ContextMenu` / `Shift+F10`）。
+- **修复分页跳页框 CSS 优先级撑宽与日志流「跳至最新」遮挡正文**（`LogsView.tsx` / `app.css`）：
+  - 使用复合选择器（`.pagination-bar input.pagination-jump`、`.select-popover input.select-search`）与跳页组 `nowrap` 防止全局 `input[type='text'] { width: 100% }` 覆盖撑宽导致的「跳至 / 1 / 页」三行折裂；
+  - 将实时日志流向下滚动后出现的「↑ 跳至最新」按钮由视口底部悬浮移至 `.panel-head` 标题栏右侧，彻底消除对最后一行日志文字的遮盖。
+
+### Observability & Master Logging Fixes
+
+- **消除节点状态探测刷屏、补全资源 ID 与多节点日志按时间稳定排序**（`httpapi.rs` / `logring.rs`）：
+  - 移除 `POST /api/v1/nodes/{id}/refresh` 主动探测接口写入的冗余 `management operation completed` 刷屏日志，并将 `POST /nodes`、`POST /mappings` 创建成功后的日志回填持久化后的真实资源 `id`；
+  - `Ring::query` 聚合多节点内存日志时统一按事件时间戳 `at` 稳定降序重排，修复多节点混合日志时间倒序错乱的问题。
+
 ## [0.8.0] - 2026-12-20
 
 ### Web Console Redesign & Standalone Topology
