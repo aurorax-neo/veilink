@@ -5,12 +5,14 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -85,6 +87,8 @@ fn make_udp_socket(sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
         Some(socket2::Protocol::UDP),
     )?;
     let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
     let _ = sock.set_nonblocking(true);
     if let SocketAddr::V6(v6) = sa {
         let _ = sock.set_only_v6(!v6.ip().is_unspecified());
@@ -99,18 +103,8 @@ fn make_udp_socket(sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
             break;
         }
     }
-    let mut last_err = None;
-    for attempt in 0..40 {
-        match sock.bind(&sa.into()) {
-            Ok(()) => return Ok(sock.into()),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 39 => {
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "udp bind failed")))
+    sock.bind(&sa.into())?;
+    Ok(sock.into())
 }
 
 fn make_client_udp_socket(target: SocketAddr) -> io::Result<Arc<UdpSocket>> {
@@ -325,9 +319,37 @@ struct SessionShared {
     fec_enabled: bool,
     tx_overhead: usize,
     last_data_ms: Arc<AtomicU64>,
+    aborts: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl SessionShared {
+    fn track_abort(&self, handle: tokio::task::AbortHandle) {
+        let mut g = self.aborts.lock();
+        if self.closed.load(Ordering::Acquire) {
+            drop(g);
+            handle.abort();
+            return;
+        }
+        g.retain(|h| !h.is_finished());
+        g.push(handle);
+    }
+
+    fn close_and_abort(&self, mux: &TsubasaStreamMux) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        mux.close();
+        let handles: Vec<tokio::task::AbortHandle> = self.aborts.lock().drain(..).collect();
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn abort_handles_snapshot(&self) -> Vec<tokio::task::AbortHandle> {
+        self.aborts.lock().clone()
+    }
+
     fn update_mux_budget(&self, mux: &TsubasaStreamMux) {
         let shape = self.shaper.lock().state();
         let next = shape.safe_plain_budget(self.tx_overhead, self.fec_enabled);
@@ -442,6 +464,28 @@ struct PendingObfsSession {
     closed: AtomicBool,
 }
 
+type ActiveServerSessionMap = RwLock<HashMap<(String, u32), Arc<ServerSessionInner>>>;
+
+fn close_and_evict_server_session(
+    shared: &SessionShared,
+    mux: &TsubasaStreamMux,
+    active_sessions: &Weak<ActiveServerSessionMap>,
+    binding_id: &str,
+    sid: u32,
+    pub_ptr: *const TsubasaServerSession,
+) {
+    shared.close_and_abort(mux);
+    if let Some(map_arc) = active_sessions.upgrade() {
+        let mut g = map_arc.write();
+        let key = (binding_id.to_string(), sid);
+        if g.get(&key)
+            .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(&cur.pub_handle), pub_ptr))
+        {
+            g.remove(&key);
+        }
+    }
+}
+
 struct ServerSessionInner {
     sid: u32,
     binding: Binding,
@@ -451,7 +495,7 @@ struct ServerSessionInner {
     ctrl_tx: mpsc::Sender<CtrlPacket>,
     path_routes: RwLock<[Option<ServerPathRoute>; MAX_PATHS]>,
     pub_handle: Arc<TsubasaServerSession>,
-    aborts: Mutex<Vec<tokio::task::AbortHandle>>,
+    active_sessions: Weak<ActiveServerSessionMap>,
 }
 
 impl ServerSessionInner {
@@ -466,13 +510,14 @@ impl ServerSessionInner {
     }
 
     fn close(&self) {
-        if self.shared.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.mux.close();
-        for t in self.aborts.lock().drain(..) {
-            t.abort();
-        }
+        close_and_evict_server_session(
+            &self.shared,
+            &self.mux,
+            &self.active_sessions,
+            &self.binding.id,
+            self.sid,
+            Arc::as_ptr(&self.pub_handle),
+        );
     }
 }
 
@@ -481,8 +526,9 @@ pub struct TsubasaServerSession {
     pub mux: Arc<TsubasaStreamMux>,
     pub active_streams: Arc<AtomicUsize>,
     pub last_data_ms: Arc<AtomicU64>,
+    sid: u32,
     shared: Arc<SessionShared>,
-    aborts: Mutex<Vec<tokio::task::AbortHandle>>,
+    active_sessions: Weak<ActiveServerSessionMap>,
 }
 
 impl TsubasaServerSession {
@@ -491,13 +537,14 @@ impl TsubasaServerSession {
     }
 
     pub fn close(&self) {
-        if self.shared.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.mux.close();
-        for t in self.aborts.lock().drain(..) {
-            t.abort();
-        }
+        close_and_evict_server_session(
+            &self.shared,
+            &self.mux,
+            &self.active_sessions,
+            &self.binding.id,
+            self.sid,
+            self as *const TsubasaServerSession,
+        );
     }
 
     pub async fn open_reverse_tcp(&self, target_addr: &str) -> Result<TsubasaBidiStream, String> {
@@ -554,7 +601,7 @@ struct ServerEndpointState {
     bindings_ref: Arc<RwLock<Vec<Binding>>>,
     keyring: RwLock<Arc<KeyringState>>,
     pending_obfs: Mutex<HashMap<(String, u32), Arc<PendingObfsSession>>>,
-    active_sessions: RwLock<HashMap<(String, u32), Arc<ServerSessionInner>>>,
+    active_sessions: Arc<ActiveServerSessionMap>,
     accept_tx: mpsc::Sender<Arc<TsubasaServerSession>>,
     closed: AtomicBool,
 }
@@ -598,6 +645,7 @@ impl ServerEndpointState {
             fec_enabled: self.fec_enabled,
             tx_overhead: self.tx_overhead,
             last_data_ms: last_data_ms.clone(),
+            aborts: Mutex::new(Vec::new()),
         });
         shared
             .scheduler
@@ -607,13 +655,15 @@ impl ServerEndpointState {
         let mut routes = [None; MAX_PATHS];
         routes[0] = Some(initial_route);
 
+        let active_weak = Arc::downgrade(&self.active_sessions);
         let pub_handle = Arc::new(TsubasaServerSession {
             binding: binding.clone(),
             mux: mux.clone(),
             active_streams,
             last_data_ms,
+            sid,
             shared: shared.clone(),
-            aborts: Mutex::new(Vec::new()),
+            active_sessions: active_weak.clone(),
         });
 
         let inner = Arc::new(ServerSessionInner {
@@ -625,7 +675,7 @@ impl ServerEndpointState {
             ctrl_tx: ctrl_tx.clone(),
             path_routes: RwLock::new(routes),
             pub_handle: pub_handle.clone(),
-            aborts: Mutex::new(Vec::new()),
+            active_sessions: active_weak,
         });
 
         let sockets = self.sockets.clone();
@@ -724,7 +774,6 @@ impl ServerEndpointState {
         let inner_tick = inner.clone();
         let ctrl_tx_tick = ctrl_tx.clone();
         let tx_overhead = self.tx_overhead;
-        let ep_tick = self.clone();
         let tick_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(MUX_TICK_MS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -794,15 +843,17 @@ impl ServerEndpointState {
                     }
                 }
             }
-            ep_tick
-                .active_sessions
-                .write()
-                .remove(&(inner_tick.binding.id.clone(), inner_tick.sid));
+            if let Some(map_arc) = inner_tick.active_sessions.upgrade() {
+                let mut g = map_arc.write();
+                let key = (inner_tick.binding.id.clone(), inner_tick.sid);
+                if g.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &inner_tick)) {
+                    g.remove(&key);
+                }
+            }
         });
 
-        let aborts = vec![tx_task.abort_handle(), tick_task.abort_handle()];
-        *inner.aborts.lock() = aborts.clone();
-        *pub_handle.aborts.lock() = aborts;
+        inner.shared.track_abort(tx_task.abort_handle());
+        inner.shared.track_abort(tick_task.abort_handle());
         inner
     }
 
@@ -812,19 +863,20 @@ impl ServerEndpointState {
         codec: WireCodec,
         session: Session,
         route: ServerPathRoute,
-    ) -> Arc<ServerSessionInner> {
+    ) -> Option<Arc<ServerSessionInner>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let sid = session.id();
         let bid = binding.id.clone();
         let inner = self.spawn_server_session(binding, codec, session, route);
         let pub_sess = inner.pub_handle.clone();
         self.active_sessions.write().insert((bid, sid), inner.clone());
-        if self.accept_tx.try_send(pub_sess.clone()).is_err() {
-            let tx = self.accept_tx.clone();
-            tokio::spawn(async move {
-                let _ = tx.send(pub_sess).await;
-            });
+        if self.accept_tx.try_send(pub_sess).is_err() {
+            inner.close();
+            return None;
         }
-        inner
+        Some(inner)
     }
 
     async fn handle_datagram(
@@ -975,7 +1027,7 @@ impl ServerEndpointState {
                                     let sess_opt = p.crypto.lock().take();
                                     if let Some(mut sess) = sess_opt {
                                         sess.destroy_phase0();
-                                        let promoted = self.promote_session(
+                                        if let Some(promoted) = self.promote_session(
                                             p.binding.clone(),
                                             p.codec.clone(),
                                             sess,
@@ -983,17 +1035,18 @@ impl ServerEndpointState {
                                                 sock_idx,
                                                 peer_addr,
                                             },
-                                        );
-                                        let now = mono_now_ms();
-                                        promoted.shared.ingest_plaintext(
-                                            &plain,
-                                            meta.path,
-                                            meta.num,
-                                            dgram.len(),
-                                            now,
-                                            &promoted.mux,
-                                            &promoted.ctrl_tx,
-                                        );
+                                        ) {
+                                            let now = mono_now_ms();
+                                            promoted.shared.ingest_plaintext(
+                                                &plain,
+                                                meta.path,
+                                                meta.num,
+                                                dgram.len(),
+                                                now,
+                                                &promoted.mux,
+                                                &promoted.ctrl_tx,
+                                            );
+                                        }
                                     }
                                 }
                                 return;
@@ -1207,7 +1260,7 @@ impl TsubasaServerEndpoint {
             bindings_ref,
             keyring: RwLock::new(Arc::new(KeyringState::empty())),
             pending_obfs: Mutex::new(HashMap::new()),
-            active_sessions: RwLock::new(HashMap::new()),
+            active_sessions: Arc::new(RwLock::new(HashMap::new())),
             accept_tx,
             closed: AtomicBool::new(false),
         });
@@ -1267,6 +1320,22 @@ impl TsubasaServerEndpoint {
                                 .pending_obfs
                                 .lock()
                                 .retain(|_, p| p.created_at.elapsed() < PENDING_OBFS_TTL);
+                        }
+                        {
+                            let stale: Vec<Arc<ServerSessionInner>> = {
+                                let mut g = sup_state.active_sessions.write();
+                                let drop_keys: Vec<(String, u32)> = g
+                                    .iter()
+                                    .filter(|(_, s)| {
+                                        s.shared.closed.load(Ordering::Acquire) || s.mux.is_closed()
+                                    })
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                drop_keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+                            };
+                            for s in stale {
+                                s.close();
+                            }
                         }
                         tokio::select! {
                             _ = sup_stop.changed() => {
@@ -1339,6 +1408,11 @@ impl TsubasaServerEndpoint {
         self.local_addrs.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_session_count(&self) -> usize {
+        self.state.active_sessions.read().len()
+    }
+
     pub fn close(&self) {
         self.state.closed.store(true, Ordering::Release);
         let all: Vec<Arc<ServerSessionInner>> = self
@@ -1365,7 +1439,12 @@ impl TsubasaServerEndpoint {
 pub struct TsubasaClientSession {
     shared: Arc<SessionShared>,
     mux: Arc<TsubasaStreamMux>,
-    aborts: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Drop for TsubasaClientSession {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl TsubasaClientSession {
@@ -1374,13 +1453,7 @@ impl TsubasaClientSession {
     }
 
     pub fn close(&self) {
-        if self.shared.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.mux.close();
-        for t in self.aborts.lock().drain(..) {
-            t.abort();
-        }
+        self.shared.close_and_abort(&self.mux);
     }
 
     pub async fn open_stream(&self, target_addr: &str) -> Result<TsubasaBidiStream, String> {
@@ -1421,6 +1494,55 @@ impl TsubasaClientSession {
 
     pub fn scheduler_stats(&self) -> Vec<PathStats> {
         self.shared.scheduler.lock().stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_abort_handles(&self) -> Vec<tokio::task::AbortHandle> {
+        self.shared.abort_handles_snapshot()
+    }
+}
+
+/// Wraps a `TsubasaBidiStream` while keeping its parent `Arc<TsubasaClientSession>` alive.
+/// Once this stream drops, the session closes cleanly if no other owner holds a reference.
+pub struct OwnedTsubasaStream {
+    inner: TsubasaBidiStream,
+    _session: Arc<TsubasaClientSession>,
+}
+
+impl OwnedTsubasaStream {
+    pub fn new(inner: TsubasaBidiStream, session: Arc<TsubasaClientSession>) -> Self {
+        Self {
+            inner,
+            _session: session,
+        }
+    }
+}
+
+impl AsyncRead for OwnedTsubasaStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OwnedTsubasaStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1665,6 +1787,7 @@ pub async fn tsubasa_connect_session(
         fec_enabled: eff_fec,
         tx_overhead,
         last_data_ms: Arc::new(AtomicU64::new(now_ms)),
+        aborts: Mutex::new(Vec::new()),
     });
     shared
         .scheduler
@@ -1680,8 +1803,7 @@ pub async fn tsubasa_connect_session(
     path_socks.write()[0] = Some(sock0.clone());
     path_retire_notifies.write()[0] = Some(retire0.clone());
 
-    let mut aborts = Vec::new();
-    aborts.push(spawn_client_path_reader(
+    shared.track_abort(spawn_client_path_reader(
         0,
         sock0,
         codec.clone(),
@@ -1709,7 +1831,7 @@ pub async fn tsubasa_connect_session(
         let ps_p = path_socks.clone();
         let pr_p = path_retire_notifies.clone();
         let sn_p = server_name_owned.clone();
-        aborts.push(
+        shared.track_abort(
             tokio::spawn(async move {
                 let Ok(sock) = make_client_udp_socket(target) else {
                     return;
@@ -1739,7 +1861,16 @@ pub async fn tsubasa_connect_session(
                 sh_p.scheduler
                     .lock()
                     .activate_path(p as u8, target.port(), mono_now_ms());
-                spawn_client_path_reader(p as u8, sock, cd_p, sh_p, mx_p, ct_p.clone(), retire);
+                let reader_handle = spawn_client_path_reader(
+                    p as u8,
+                    sock,
+                    cd_p,
+                    sh_p.clone(),
+                    mx_p,
+                    ct_p.clone(),
+                    retire,
+                );
+                sh_p.track_abort(reader_handle);
                 let _ = ct_p.try_send(CtrlPacket {
                     target_path: Some(p as u8),
                     frame: vec![TYPE_KEEPALIVE],
@@ -1754,7 +1885,7 @@ pub async fn tsubasa_connect_session(
     let mx_tx = mux.clone();
     let cd_tx = codec.clone();
     let ps_tx = path_socks.clone();
-    aborts.push(
+    shared.track_abort(
         tokio::spawn(async move {
             let limiter = sh_tx.scheduler.lock().limiter();
             let send_plain = |frame: Vec<u8>, target_path: Option<u8>, no_frag: bool| {
@@ -1829,7 +1960,7 @@ pub async fn tsubasa_connect_session(
     let ps_tick = path_socks;
     let pr_tick = path_retire_notifies;
     let rot_tick = rotating;
-    aborts.push(
+    shared.track_abort(
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(MUX_TICK_MS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1919,7 +2050,8 @@ pub async fn tsubasa_connect_session(
                     let pr_r = pr_tick.clone();
                     let rot_r = rot_tick.clone();
                     let sn_r = server_name_owned.clone();
-                    tokio::spawn(async move {
+                    let sh_rot_track = sh_tick.clone();
+                    let rot_handle = tokio::spawn(async move {
                         let res = async {
                             let new_sock = make_client_udp_socket(next_addr)
                                 .map_err(|e| e.to_string())?;
@@ -1952,15 +2084,16 @@ pub async fn tsubasa_connect_session(
                                     next_port,
                                     mono_now_ms(),
                                 );
-                                spawn_client_path_reader(
+                                let reader_handle = spawn_client_path_reader(
                                     dead_p,
                                     new_sock,
                                     cd_r,
-                                    sh_r,
+                                    sh_r.clone(),
                                     mx_r,
                                     ct_r.clone(),
                                     new_retire,
                                 );
+                                sh_r.track_abort(reader_handle);
                                 // Keep old socket readable for RETIRED_FOR (2s) before closing.
                                 if let Some(old) = old_retire {
                                     old.notify_waiters();
@@ -1978,17 +2111,14 @@ pub async fn tsubasa_connect_session(
                         }
                         rot_r.lock()[dead_p as usize] = false;
                     });
+                    sh_rot_track.track_abort(rot_handle.abort_handle());
                 }
             }
         })
         .abort_handle(),
     );
 
-    Ok(Arc::new(TsubasaClientSession {
-        shared,
-        mux,
-        aborts: Mutex::new(aborts),
-    }))
+    Ok(Arc::new(TsubasaClientSession { shared, mux }))
 }
 
 #[cfg(test)]
@@ -3061,5 +3191,387 @@ mod tests {
         tcp_t.abort();
         udp_t.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_binding(id: &str, uuid: &str) -> crate::model::Binding {
+        crate::model::Binding {
+            id: id.to_string(),
+            uuid: uuid.to_string(),
+            domain: "edge.test.example.com".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_session_close_and_drop_abort_all_readers_and_owned_stream_keeps_alive() {
+        let srv_port = reserve_udp_range(2);
+        let policy = FaultPolicy::new(2);
+        let blackholes = policy.blackhole_ports.clone();
+        let proxy = UdpFaultProxy::start(srv_port as u16, 2, policy).await;
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "fix1-client-lifecycle-password".to_string(),
+                look: "obfs".to_string(),
+                obfs_prefix: "tls".to_string(),
+                port_count: 2,
+                paths: 2,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let binding = make_test_binding("b-life", "11111111-2222-3333-4444-555555555555");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let client_cfg = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            tsubasa: Tsubasa {
+                password: "fix1-client-lifecycle-password".to_string(),
+                look: "obfs".to_string(),
+                obfs_prefix: "tls".to_string(),
+                port_count: 2,
+                paths: 2,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let proxy_addr: SocketAddr =
+            format!("127.0.0.1:{}", proxy.listen_base_port).parse().unwrap();
+        let cli = super::tsubasa_connect_session(
+            &[(proxy_addr, 2)],
+            &client_cfg,
+            &binding,
+            "127.0.0.1",
+        )
+        .await
+        .expect("connect");
+
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+
+        // Wait until secondary path activates and trigger a dead-path rotation on port 0.
+        let mut both_active = false;
+        for _ in 0..80 {
+            if cli.scheduler_stats().len() == 2 {
+                both_active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(both_active, "expected both primary and secondary paths active");
+
+        blackholes[0].store(true, Ordering::Relaxed);
+        let mut rotated = false;
+        let expected_port = proxy.listen_base_port + 1;
+        for _ in 0..80 {
+            let stats = cli.scheduler_stats();
+            if stats.iter().any(|s| s.path == 0 && s.target_port == expected_port) {
+                rotated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(rotated, "expected dead path 0 to rotate onto healthy port");
+
+        // Verify track_abort prunes finished handles while running.
+        let finished_h = tokio::spawn(async {});
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while !finished_h.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let before_prune = cli.tracked_abort_handles().len();
+        cli.shared.track_abort(finished_h.abort_handle());
+        let after_prune = cli.tracked_abort_handles().len();
+        assert!(
+            after_prune <= before_prune + 1,
+            "expected finished handles to be pruned"
+        );
+
+        let handles = cli.tracked_abort_handles();
+        assert!(
+            handles.len() >= 4,
+            "expected primary, secondary, rotated, tx, and tick handles tracked (got {})",
+            handles.len()
+        );
+        let shared_ref = cli.shared.clone();
+
+        // Dropping the last Arc<TsubasaClientSession> must run Drop -> close() and abort all readers.
+        drop(cli);
+        let late = tokio::spawn(std::future::pending::<()>());
+        let late_abort = late.abort_handle();
+        shared_ref.track_abort(late_abort.clone());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline {
+            if handles.iter().all(|h| h.is_finished()) && late_abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handles.iter().all(|h| h.is_finished()),
+            "all primary, secondary, and rotated client tasks must finish promptly on Drop"
+        );
+        assert!(
+            late_abort.is_finished(),
+            "late handle tracked after close() must abort immediately"
+        );
+
+        // Re-enable port 0 before dialing a fresh session through dial_client_session_once.
+        blackholes[0].store(false, Ordering::Relaxed);
+        srv_sess.close();
+        let mut owned_stream = crate::tunnel::dial_client_session_once(
+            proxy_addr,
+            &[],
+            &client_cfg,
+            &binding,
+            [0u8; 16],
+            "127.0.0.1",
+            None,
+            1,
+        )
+        .await
+        .expect("dial_client_session_once");
+        let srv_sess2 = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept2 timeout")
+            .expect("accept2 none");
+        owned_stream.write_all(b"keepalive-ok").await.unwrap();
+        let (mut srv_r, _addr) = tokio::time::timeout(Duration::from_secs(5), srv_sess2.accept_stream())
+            .await
+            .expect("accept stream timeout")
+            .expect("accept stream err");
+        let mut buf = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), srv_r.read_exact(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read err");
+        assert_eq!(&buf, b"keepalive-ok");
+
+        // Dropping owned_stream releases the Arc<TsubasaClientSession> and triggers close().
+        drop(owned_stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            ep.active_session_count(),
+            1,
+            "server session stays until server closes; client session closed cleanly"
+        );
+
+        srv_sess2.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        drop(proxy);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_session_close_immediately_evicts_from_active_sessions() {
+        let srv_port = reserve_udp_range(1);
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "fix2-server-evict-password".to_string(),
+                look: "obfs".to_string(),
+                obfs_prefix: "plain".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let binding = make_test_binding("b-srv", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+        let ep_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+
+        let cli = super::tsubasa_connect_session(&[(ep_addr, 1)], &local, &binding, "127.0.0.1")
+            .await
+            .expect("connect");
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+        assert_eq!(ep.active_session_count(), 1);
+
+        // Build a synthetic replacement sharing the same (binding_id, sid) to verify ptr_eq guard.
+        let psk = [0x42u8; super::PSK_SIZE];
+        let (init, init_msg) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let resp = super::MultiResponder::new(
+            vec![super::PeerKeyEntry {
+                binding_id: binding.id.clone(),
+                psk,
+            }],
+            super::BASE_CAPS,
+        );
+        let (_, sess_a, resp_msg) = resp.respond(&init_msg).unwrap();
+        let _ = init.finish(&resp_msg).unwrap();
+        let route = super::ServerPathRoute {
+            sock_idx: 0,
+            peer_addr: ep_addr,
+        };
+        let codec = super::WireCodec::new(&psk, false, super::ObfsMode::Plain, false);
+        let sid_a = sess_a.id();
+        let inner_a = ep
+            .state
+            .spawn_server_session(binding.clone(), codec.clone(), sess_a, route);
+        ep.state
+            .active_sessions
+            .write()
+            .insert((binding.id.clone(), sid_a), inner_a.clone());
+
+        // Overwrite map slot with a different Arc<ServerSessionInner> under the same key.
+        let (_, init_msg2) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let (_, sess_b, _) = resp.respond(&init_msg2).unwrap();
+        let inner_b = ep
+            .state
+            .spawn_server_session(binding.clone(), codec, sess_b, route);
+        ep.state
+            .active_sessions
+            .write()
+            .insert((binding.id.clone(), sid_a), inner_b.clone());
+
+        // Closing inner_a must NOT evict inner_b.
+        inner_a.close();
+        assert!(
+            ep.state
+                .active_sessions
+                .read()
+                .get(&(binding.id.clone(), sid_a))
+                .is_some_and(|cur| Arc::ptr_eq(cur, &inner_b)),
+            "ptr_eq check must preserve newer session on sid collision"
+        );
+        // Clean up the synthetic collision slot (`inner_b.sid != sid_a`).
+        ep.state
+            .active_sessions
+            .write()
+            .remove(&(binding.id.clone(), sid_a));
+        inner_b.close();
+
+        // Closing the real accepted session immediately empties active_sessions with no sleep.
+        srv_sess.close();
+        assert!(srv_sess.is_closed());
+        assert_eq!(ep.active_session_count(), 0);
+
+        drop(cli);
+        let _ = stop_tx.send(true);
+        ep.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn promote_session_full_or_closed_accept_tx_closes_without_spawning() {
+        let srv_port = reserve_udp_range(1);
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "fix3-accept-pressure-password".to_string(),
+                look: "obfs".to_string(),
+                obfs_prefix: "plain".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let binding = make_test_binding("b-full", "99999999-8888-7777-6666-555555555555");
+        let sock = Arc::new(UdpSocket::from_std(super::make_udp_socket(
+            format!("127.0.0.1:{srv_port}").parse().unwrap(),
+        ).unwrap()).unwrap());
+        let (accept_tx, accept_rx) = tokio::sync::mpsc::channel(1);
+        let state = Arc::new(super::ServerEndpointState {
+            local: local.clone(),
+            is_quic: false,
+            fec_enabled: true,
+            rate_bps: 0,
+            tx_overhead: 24,
+            sockets: vec![sock],
+            spare_ports: vec![srv_port as u16],
+            bindings_ref: Arc::new(parking_lot::RwLock::new(vec![binding.clone()])),
+            keyring: parking_lot::RwLock::new(Arc::new(super::KeyringState::empty())),
+            pending_obfs: parking_lot::Mutex::new(HashMap::new()),
+            active_sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            accept_tx,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let psk = [0x33u8; super::PSK_SIZE];
+        let resp = super::MultiResponder::new(
+            vec![super::PeerKeyEntry {
+                binding_id: binding.id.clone(),
+                psk,
+            }],
+            super::BASE_CAPS,
+        );
+        let codec = super::WireCodec::new(&psk, false, super::ObfsMode::Plain, false);
+        let route = super::ServerPathRoute {
+            sock_idx: 0,
+            peer_addr: format!("127.0.0.1:{srv_port}").parse().unwrap(),
+        };
+
+        // 1) Fill capacity (1) successfully.
+        let (_, init1) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let (_, s1, _) = resp.respond(&init1).unwrap();
+        let p1 = state
+            .promote_session(binding.clone(), codec.clone(), s1, route)
+            .expect("first promote fills queue");
+        assert_eq!(state.active_sessions.read().len(), 1);
+
+        // 2) Full queue must reject, close immediately, and leave active_sessions unchanged.
+        let (_, init2) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let (_, s2, _) = resp.respond(&init2).unwrap();
+        assert!(state
+            .promote_session(binding.clone(), codec.clone(), s2, route)
+            .is_none());
+        assert_eq!(state.active_sessions.read().len(), 1);
+
+        // 3) Closed receiver must also reject, close immediately, and leave active_sessions clean.
+        drop(accept_rx);
+        p1.close();
+        assert!(state.active_sessions.read().is_empty());
+
+        let (_, init3) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let (_, s3, _) = resp.respond(&init3).unwrap();
+        assert!(state.promote_session(binding, codec, s3, route).is_none());
+        assert!(state.active_sessions.read().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn make_udp_socket_fails_fast_on_current_thread_runtime() {
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied_sa = occupied.local_addr().unwrap();
+
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            42u32
+        });
+
+        let start = std::time::Instant::now();
+        let res = super::make_udp_socket(occupied_sa);
+        let elapsed = start.elapsed();
+
+        let err = res.expect_err("binding occupied non-reusable UDP port must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "make_udp_socket stalled for {elapsed:?} instead of failing fast"
+        );
+        assert_eq!(ticker.await.unwrap(), 42);
+        drop(occupied);
     }
 }

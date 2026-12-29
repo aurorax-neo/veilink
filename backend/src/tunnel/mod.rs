@@ -6990,6 +6990,7 @@ fn spawn_client_worker(
                     }
                     ping_task.abort();
                     write_task.abort();
+                    sub_dialer.close();
                     drop(sender);
                     streams_map.lock().unwrap().clear();
                     let (rem_workers, unlinked) = {
@@ -7293,6 +7294,12 @@ enum ClientSubchannelDialer {
 }
 
 impl ClientSubchannelDialer {
+    fn close(&self) {
+        if let Self::Tsubasa(sess, _) = self {
+            sess.close();
+        }
+    }
+
     async fn dial_port(&self, port: u16) -> Result<BoxStream, String> {
         match self {
             Self::Hy2(sess, binding) => sess.open_tcp_stream(binding.domain.trim(), port).await,
@@ -8395,7 +8402,10 @@ async fn dial_client_session_once(
             binding.domain.trim()
         };
         let target = hysteria2::format_hy2_addr(dom, port);
-        return sess.open_stream(&target).await.map(|s| Box::new(s) as BoxStream);
+        return sess
+            .open_stream(&target)
+            .await
+            .map(|s| Box::new(tsubasa::session::OwnedTsubasaStream::new(s, sess)) as BoxStream);
     }
     if client_cfg.hysteria2.enabled() {
         let sess = hysteria2::hy2_connect_session(remote_addr, client_cfg, binding, gw_addr).await?;
