@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 pub mod crypto;
+pub mod mimic_quic;
 pub mod obfs;
 
 use crate::config;

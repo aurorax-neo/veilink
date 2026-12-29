@@ -755,15 +755,15 @@ struct PhaseState {
 }
 
 impl PhaseState {
-    fn new(tx_key: &[u8; 32], rx_key: &[u8; 32]) -> Result<Self, CryptoError> {
+    fn new(tx_key: &[u8; 32], rx_key: &[u8; 32]) -> Result<Box<Self>, CryptoError> {
         let tx_cipher = Aes256Gcm::new_from_slice(tx_key).map_err(|_| CryptoError::Kdf)?;
         let rx_cipher = Aes256Gcm::new_from_slice(rx_key).map_err(|_| CryptoError::Kdf)?;
-        Ok(Self {
+        Ok(Box::new(Self {
             tx_cipher,
             rx_cipher,
             tx_seq: std::array::from_fn(|_| AtomicU64::new(0)),
             rx_win: std::array::from_fn(|_| ReplayWindow::new()),
-        })
+        }))
     }
 }
 
@@ -772,7 +772,7 @@ pub struct Session {
     is_client: bool,
     caps: Caps,
     chain: [u8; 32],
-    phase: [Option<PhaseState>; 2],
+    phase: [Option<Box<PhaseState>>; 2],
 }
 
 impl Drop for Session {
@@ -913,7 +913,7 @@ impl Session {
             1usize
         };
         let state = self.phase[phase_idx]
-            .as_ref()
+            .as_deref()
             .expect("requested key phase is unavailable");
         let num = (state.tx_seq[p].fetch_add(1, Ordering::Relaxed) + 1) & NUM_MASK_56;
         self.seal_with_state(state, phase_idx as u8, path, num, frame)
@@ -935,7 +935,7 @@ impl Session {
             1usize
         };
         let state = self.phase[phase_idx]
-            .as_ref()
+            .as_deref()
             .expect("requested key phase is unavailable");
         self.seal_with_state(state, phase_idx as u8, path, num & NUM_MASK_56, frame)
     }
@@ -993,7 +993,7 @@ impl Session {
         if p >= MAX_PATHS {
             return Err(CryptoError::InvalidPath);
         }
-        let phase_state = match self.phase[phase as usize].as_mut() {
+        let phase_state = match self.phase[phase as usize].as_deref_mut() {
             Some(s) => s,
             None if phase == 0 => return Err(CryptoError::Phase0Destroyed),
             None => return Err(CryptoError::NotUpgraded),
@@ -1303,11 +1303,30 @@ impl HybridInitiator {
         Self::new_at(psk, caps, path_join, unix_now_secs())
     }
 
+    pub fn new_with_sealed_len(
+        psk: [u8; PSK_SIZE],
+        caps: Caps,
+        path_join: Option<PathJoin>,
+        sealed_len: usize,
+    ) -> Result<(Self, HybridInit), CryptoError> {
+        Self::new_at_with_sealed_len(psk, caps, path_join, unix_now_secs(), Some(sealed_len))
+    }
+
     pub fn new_at(
         psk: [u8; PSK_SIZE],
         caps: Caps,
         path_join: Option<PathJoin>,
         now_secs: i64,
+    ) -> Result<(Self, HybridInit), CryptoError> {
+        Self::new_at_with_sealed_len(psk, caps, path_join, now_secs, None)
+    }
+
+    fn new_at_with_sealed_len(
+        psk: [u8; PSK_SIZE],
+        caps: Caps,
+        path_join: Option<PathJoin>,
+        now_secs: i64,
+        sealed_len: Option<usize>,
     ) -> Result<(Self, HybridInit), CryptoError> {
         if let Some(pj) = path_join.as_ref() {
             if pj.path as usize >= MAX_PATHS {
@@ -1323,8 +1342,20 @@ impl HybridInitiator {
         let kem_ek = kem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
 
         let fields = encode_fields(&[VERSION, VERSION], caps, path_join.as_ref(), None, &[])?;
-        let pad_len = HYBRID_MIN_PAD;
-        let mut pt = vec![0u8; 8 + fields.len() + pad_len];
+        let base_pt_len = 8 + fields.len() + HYBRID_MIN_PAD;
+        let pt_len = match sealed_len {
+            Some(target_sealed) => {
+                let target_pt = target_sealed
+                    .checked_sub(TAG_SIZE)
+                    .ok_or(CryptoError::Malformed)?;
+                if target_pt < base_pt_len {
+                    return Err(CryptoError::Malformed);
+                }
+                target_pt
+            }
+            None => base_pt_len,
+        };
+        let mut pt = vec![0u8; pt_len];
         pt[..8].copy_from_slice(&(now_secs as u64).to_be_bytes());
         pt[8..8 + fields.len()].copy_from_slice(&fields);
 
