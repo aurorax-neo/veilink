@@ -154,6 +154,12 @@ pub struct PeerKeyEntry {
     pub psk: [u8; PSK_SIZE],
 }
 
+impl Drop for PeerKeyEntry {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.psk);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathJoin {
     pub sid: u32,
@@ -210,6 +216,17 @@ pub fn unix_now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, uniquely borrowed mutable byte.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -475,6 +492,9 @@ fn encode_fields(
     out.extend_from_slice(&caps.bits().to_le_bytes());
 
     if let Some(pj) = path_join {
+        if pj.path as usize >= MAX_PATHS {
+            return Err(CryptoError::InvalidPath);
+        }
         out.push(FIELD_PATH);
         if pj.back {
             out.push(6);
@@ -542,10 +562,14 @@ fn decode_fields(buf: &[u8]) -> Result<DecodedFields, CryptoError> {
                     return Err(CryptoError::Malformed);
                 }
                 let sid_arr: [u8; 4] = val[..4].try_into().map_err(|_| CryptoError::Malformed)?;
+                let path = val[4];
+                if path as usize >= MAX_PATHS {
+                    return Err(CryptoError::InvalidPath);
+                }
                 let back = len == 6 && val[5] != 0;
                 out.path_join = Some(PathJoin {
                     sid: u32::from_be_bytes(sid_arr),
-                    path: val[4],
+                    path,
                     back,
                 });
             }
@@ -751,6 +775,14 @@ pub struct Session {
     phase: [Option<PhaseState>; 2],
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.chain);
+        self.phase[0] = None;
+        self.phase[1] = None;
+    }
+}
+
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -773,7 +805,7 @@ impl Session {
         eph_s: &[u8; 32],
         caps: Caps,
     ) -> Result<Self, CryptoError> {
-        let prk = hkdf_extract(psk, dh);
+        let mut prk = hkdf_extract(psk, dh);
         let mut transcript = Vec::with_capacity(65);
         transcript.extend_from_slice(eph_c);
         transcript.extend_from_slice(eph_s);
@@ -782,21 +814,25 @@ impl Session {
         let mut info_c2s = Vec::with_capacity(19 + transcript.len());
         info_c2s.extend_from_slice(b"tsubasa key c2s v0|");
         info_c2s.extend_from_slice(&transcript);
-        let c2s = hkdf_expand_32(&prk, &info_c2s)?;
+        let mut c2s = hkdf_expand_32(&prk, &info_c2s)?;
 
         let mut info_s2c = Vec::with_capacity(19 + transcript.len());
         info_s2c.extend_from_slice(b"tsubasa key s2c v0|");
         info_s2c.extend_from_slice(&transcript);
-        let s2c = hkdf_expand_32(&prk, &info_s2c)?;
+        let mut s2c = hkdf_expand_32(&prk, &info_s2c)?;
 
         let mut info_chain = Vec::with_capacity(17 + transcript.len() + 8);
         info_chain.extend_from_slice(b"tsubasa chain v1|");
         info_chain.extend_from_slice(&transcript);
         info_chain.extend_from_slice(&caps.bits().to_le_bytes());
         let chain = hkdf_expand_32(&prk, &info_chain)?;
+        zeroize_bytes(&mut prk);
 
         let (tx_key, rx_key) = if is_client { (&c2s, &s2c) } else { (&s2c, &c2s) };
-        let phase0 = PhaseState::new(tx_key, rx_key)?;
+        let phase0_res = PhaseState::new(tx_key, rx_key);
+        zeroize_bytes(&mut c2s);
+        zeroize_bytes(&mut s2c);
+        let phase0 = phase0_res?;
         Ok(Self {
             sid,
             is_client,
@@ -831,30 +867,36 @@ impl Session {
     }
 
     pub fn upgrade(&mut self, shared: &[u8], transcript: &[u8]) -> Result<(), CryptoError> {
-        let prk = hkdf_extract(&self.chain, shared);
+        let mut prk = hkdf_extract(&self.chain, shared);
         let h: [u8; 32] = Sha256::digest(transcript).into();
 
         let mut info_c2s = Vec::with_capacity(22 + h.len());
         info_c2s.extend_from_slice(b"tsubasa key c2s pq v1|");
         info_c2s.extend_from_slice(&h);
-        let c2s = hkdf_expand_32(&prk, &info_c2s)?;
+        let mut c2s = hkdf_expand_32(&prk, &info_c2s)?;
 
         let mut info_s2c = Vec::with_capacity(22 + h.len());
         info_s2c.extend_from_slice(b"tsubasa key s2c pq v1|");
         info_s2c.extend_from_slice(&h);
-        let s2c = hkdf_expand_32(&prk, &info_s2c)?;
+        let mut s2c = hkdf_expand_32(&prk, &info_s2c)?;
 
         let mut info_chain = Vec::with_capacity(20 + h.len());
         info_chain.extend_from_slice(b"tsubasa chain pq v1|");
         info_chain.extend_from_slice(&h);
-        self.chain = hkdf_expand_32(&prk, &info_chain)?;
+        let new_chain = hkdf_expand_32(&prk, &info_chain)?;
+        zeroize_bytes(&mut prk);
+        zeroize_bytes(&mut self.chain);
+        self.chain = new_chain;
 
         let (tx_key, rx_key) = if self.is_client {
             (&c2s, &s2c)
         } else {
             (&s2c, &c2s)
         };
-        self.phase[1] = Some(PhaseState::new(tx_key, rx_key)?);
+        let phase1_res = PhaseState::new(tx_key, rx_key);
+        zeroize_bytes(&mut c2s);
+        zeroize_bytes(&mut s2c);
+        self.phase[1] = Some(phase1_res?);
         Ok(())
     }
 
@@ -1014,6 +1056,12 @@ pub struct Initiator {
     eph_pk: [u8; 32],
 }
 
+impl Drop for Initiator {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.psk);
+    }
+}
+
 impl Initiator {
     pub fn start(psk: [u8; PSK_SIZE], caps: Caps) -> Result<(Self, Vec<u8>), CryptoError> {
         Self::start_at(psk, caps, unix_now_secs())
@@ -1038,8 +1086,10 @@ impl Initiator {
         pt[..8].copy_from_slice(&(now_secs as u64).to_be_bytes());
         pt[8..8 + fields.len()].copy_from_slice(&fields);
 
-        let key = handshake_key(&psk, &eph_pk)?;
-        let ct = aead_seal(&key, &nonce, &pt, &eph_pk)?;
+        let mut key = handshake_key(&psk, &eph_pk)?;
+        let ct_res = aead_seal(&key, &nonce, &pt, &eph_pk);
+        zeroize_bytes(&mut key);
+        let ct = ct_res?;
 
         let mut msg = Vec::with_capacity(target_total);
         msg.extend_from_slice(&0u32.to_be_bytes());
@@ -1076,8 +1126,10 @@ impl Initiator {
         let mut bind = [0u8; 64];
         bind[..32].copy_from_slice(&self.eph_pk);
         bind[32..].copy_from_slice(&eph_s);
-        let key = handshake_key(&self.psk, &bind)?;
-        let pt = aead_open(&key, &nonce, ct, &eph_s)?;
+        let mut key = handshake_key(&self.psk, &bind)?;
+        let pt_res = aead_open(&key, &nonce, ct, &eph_s);
+        zeroize_bytes(&mut key);
+        let pt = pt_res?;
         if pt.len() < 12 {
             return Err(CryptoError::Auth);
         }
@@ -1094,8 +1146,11 @@ impl Initiator {
             return Err(CryptoError::Auth);
         }
         let negotiated = self.caps & fields.caps;
-        let dh = x25519_dh(&self.eph_sk, &eph_s)?;
-        Session::derive_new(sid, true, &self.psk, &dh, &self.eph_pk, &eph_s, negotiated)
+        let mut dh = x25519_dh(&self.eph_sk, &eph_s)?;
+        let session_res =
+            Session::derive_new(sid, true, &self.psk, &dh, &self.eph_pk, &eph_s, negotiated);
+        zeroize_bytes(&mut dh);
+        session_res
     }
 }
 
@@ -1139,10 +1194,12 @@ impl MultiResponder {
 
         let mut matched: Option<(&PeerKeyEntry, Vec<u8>)> = None;
         for entry in &self.entries {
-            let Ok(key) = handshake_key(&entry.psk, &eph_c) else {
+            let Ok(mut key) = handshake_key(&entry.psk, &eph_c) else {
                 continue;
             };
-            if let Ok(pt) = aead_open(&key, &nonce, ct, &eph_c) {
+            let res = aead_open(&key, &nonce, ct, &eph_c);
+            zeroize_bytes(&mut key);
+            if let Ok(pt) = res {
                 matched = Some((entry, pt));
                 break;
             }
@@ -1162,9 +1219,10 @@ impl MultiResponder {
 
         let eph_s_sk = StaticSecret::from(rand_bytes::<32>());
         let eph_s = PublicKey::from(&eph_s_sk).to_bytes();
-        let dh = x25519_dh(&eph_s_sk, &eph_c)?;
+        let mut dh = x25519_dh(&eph_s_sk, &eph_c)?;
 
         if !self.replay.lock().unwrap().check_and_insert(eph_c, now_secs) {
+            zeroize_bytes(&mut dh);
             return Err(CryptoError::Auth);
         }
 
@@ -1173,6 +1231,7 @@ impl MultiResponder {
         let resp_fields = encode_fields(&[VERSION], negotiated, None, None, &[])?;
         let min_total = 32 + NONCE_SIZE + 8 + 4 + resp_fields.len() + TAG_SIZE;
         if min_total > HS_MAX {
+            zeroize_bytes(&mut dh);
             return Err(CryptoError::Malformed);
         }
         let target_total = uniform_hs_len(min_total);
@@ -1185,17 +1244,33 @@ impl MultiResponder {
         let mut bind = [0u8; 64];
         bind[..32].copy_from_slice(&eph_c);
         bind[32..].copy_from_slice(&eph_s);
-        let resp_key = handshake_key(&entry.psk, &bind)?;
+        let mut resp_key = match handshake_key(&entry.psk, &bind) {
+            Ok(k) => k,
+            Err(e) => {
+                zeroize_bytes(&mut dh);
+                return Err(e);
+            }
+        };
         let resp_nonce = rand_bytes::<NONCE_SIZE>();
-        let resp_ct = aead_seal(&resp_key, &resp_nonce, &resp_pt, &eph_s)?;
+        let resp_ct_res = aead_seal(&resp_key, &resp_nonce, &resp_pt, &eph_s);
+        zeroize_bytes(&mut resp_key);
+        let resp_ct = match resp_ct_res {
+            Ok(ct) => ct,
+            Err(e) => {
+                zeroize_bytes(&mut dh);
+                return Err(e);
+            }
+        };
 
         let mut resp = Vec::with_capacity(target_total);
         resp.extend_from_slice(&eph_s);
         resp.extend_from_slice(&resp_nonce);
         resp.extend_from_slice(&resp_ct);
 
-        let session =
-            Session::derive_new(sid, false, &entry.psk, &dh, &eph_c, &eph_s, negotiated)?;
+        let session_res =
+            Session::derive_new(sid, false, &entry.psk, &dh, &eph_c, &eph_s, negotiated);
+        zeroize_bytes(&mut dh);
+        let session = session_res?;
         Ok((entry.binding_id.clone(), session, resp))
     }
 }
@@ -1213,6 +1288,12 @@ pub struct HybridInitiator {
     kem_ek: Vec<u8>,
 }
 
+impl Drop for HybridInitiator {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.psk);
+    }
+}
+
 impl HybridInitiator {
     pub fn new(
         psk: [u8; PSK_SIZE],
@@ -1228,11 +1309,17 @@ impl HybridInitiator {
         path_join: Option<PathJoin>,
         now_secs: i64,
     ) -> Result<(Self, HybridInit), CryptoError> {
+        if let Some(pj) = path_join.as_ref() {
+            if pj.path as usize >= MAX_PATHS {
+                return Err(CryptoError::InvalidPath);
+            }
+        }
         let caps = caps | Caps::CAP_PQ;
         let eph_sk = StaticSecret::from(rand_bytes::<32>());
         let eph_pk = PublicKey::from(&eph_sk).to_bytes();
-        let kem_seed = rand_bytes::<64>();
+        let mut kem_seed = rand_bytes::<64>();
         let kem_dk = Box::new(DecapsulationKey::<MlKem768>::from_seed(kem_seed.into()));
+        zeroize_bytes(&mut kem_seed);
         let kem_ek = kem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
 
         let fields = encode_fields(&[VERSION, VERSION], caps, path_join.as_ref(), None, &[])?;
@@ -1246,8 +1333,10 @@ impl HybridInitiator {
         aad.extend_from_slice(&eph_pk);
         aad.extend_from_slice(&kem_ek);
 
-        let key = hybrid_init_key(&psk, &eph_pk)?;
-        let sealed = aead_seal(&key, &nonce, &pt, &aad)?;
+        let mut key = hybrid_init_key(&psk, &eph_pk)?;
+        let sealed_res = aead_seal(&key, &nonce, &pt, &aad);
+        zeroize_bytes(&mut key);
+        let sealed = sealed_res?;
         debug_assert!(sealed.len() >= HYBRID_INIT_MIN_SEALED);
 
         let init = HybridInit {
@@ -1294,8 +1383,10 @@ impl HybridInitiator {
         aad.extend_from_slice(&reply.x25519);
         aad.extend_from_slice(&reply.kem_cipher);
 
-        let key = hybrid_reply_key(&self.psk, &self.eph_pk, &reply.x25519)?;
-        let pt = aead_open(&key, &reply.nonce, &reply.sealed, &aad)?;
+        let mut key = hybrid_reply_key(&self.psk, &self.eph_pk, &reply.x25519)?;
+        let pt_res = aead_open(&key, &reply.nonce, &reply.sealed, &aad);
+        zeroize_bytes(&mut key);
+        let pt = pt_res?;
         if pt.len() < 12 {
             return Err(CryptoError::Auth);
         }
@@ -1312,14 +1403,17 @@ impl HybridInitiator {
             return Err(CryptoError::Auth);
         }
 
-        let dh = x25519_dh(&self.eph_sk, &reply.x25519)?;
-        let kem_shared = self
-            .kem_dk
-            .decapsulate_slice(&reply.kem_cipher)
-            .map_err(|_| CryptoError::Auth)?;
+        let mut dh = x25519_dh(&self.eph_sk, &reply.x25519)?;
+        let kem_shared = match self.kem_dk.decapsulate_slice(&reply.kem_cipher) {
+            Ok(s) => s,
+            Err(_) => {
+                zeroize_bytes(&mut dh);
+                return Err(CryptoError::Auth);
+            }
+        };
 
         let negotiated = (self.caps & fields.caps) | Caps::CAP_PQ;
-        let mut session = Session::derive_new(
+        let session_res = Session::derive_new(
             sid,
             true,
             &self.psk,
@@ -1327,7 +1421,9 @@ impl HybridInitiator {
             &self.eph_pk,
             &reply.x25519,
             negotiated,
-        )?;
+        );
+        zeroize_bytes(&mut dh);
+        let mut session = session_res?;
         let mut transcript = Vec::with_capacity(18 + self.kem_ek.len() + reply.kem_cipher.len());
         transcript.extend_from_slice(b"tsubasa-hybrid-v1|");
         transcript.extend_from_slice(&self.kem_ek);
@@ -1383,10 +1479,12 @@ impl HybridMultiResponder {
 
         let mut matched: Option<(&PeerKeyEntry, Vec<u8>)> = None;
         for entry in &self.entries {
-            let Ok(key) = hybrid_init_key(&entry.psk, &init.x25519) else {
+            let Ok(mut key) = hybrid_init_key(&entry.psk, &init.x25519) else {
                 continue;
             };
-            if let Ok(pt) = aead_open(&key, &init.nonce, &init.sealed, &aad) {
+            let res = aead_open(&key, &init.nonce, &init.sealed, &aad);
+            zeroize_bytes(&mut key);
+            if let Ok(pt) = res {
                 matched = Some((entry, pt));
                 break;
             }
@@ -1413,7 +1511,7 @@ impl HybridMultiResponder {
             EncapsulationKey::<MlKem768>::new(ek_arr.into()).map_err(|_| CryptoError::Auth)?;
         let eph_s_sk = StaticSecret::from(rand_bytes::<32>());
         let eph_s = PublicKey::from(&eph_s_sk).to_bytes();
-        let dh = x25519_dh(&eph_s_sk, &init.x25519)?;
+        let mut dh = x25519_dh(&eph_s_sk, &init.x25519)?;
 
         if !self
             .replay
@@ -1421,6 +1519,7 @@ impl HybridMultiResponder {
             .unwrap()
             .check_and_insert(init.x25519, now_secs)
         {
+            zeroize_bytes(&mut dh);
             return Err(CryptoError::Auth);
         }
 
@@ -1436,7 +1535,14 @@ impl HybridMultiResponder {
         };
 
         let negotiated = (self.caps & fields.caps) | Caps::CAP_PQ;
-        let reply_fields = encode_fields(&[VERSION], negotiated, None, here_opt, spare_ports)?;
+        let reply_fields = match encode_fields(&[VERSION], negotiated, None, here_opt, spare_ports)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                zeroize_bytes(&mut dh);
+                return Err(e);
+            }
+        };
         let mut reply_pt = vec![0u8; 12 + reply_fields.len() + HYBRID_MIN_PAD];
         reply_pt[..8].copy_from_slice(&(now_secs as u64).to_be_bytes());
         reply_pt[8..12].copy_from_slice(&sid.to_be_bytes());
@@ -1446,11 +1552,25 @@ impl HybridMultiResponder {
         let mut reply_aad = Vec::with_capacity(32 + kem_cipher.len());
         reply_aad.extend_from_slice(&eph_s);
         reply_aad.extend_from_slice(&kem_cipher);
-        let reply_key = hybrid_reply_key(&entry.psk, &init.x25519, &eph_s)?;
-        let sealed = aead_seal(&reply_key, &reply_nonce, &reply_pt, &reply_aad)?;
+        let mut reply_key = match hybrid_reply_key(&entry.psk, &init.x25519, &eph_s) {
+            Ok(k) => k,
+            Err(e) => {
+                zeroize_bytes(&mut dh);
+                return Err(e);
+            }
+        };
+        let sealed_res = aead_seal(&reply_key, &reply_nonce, &reply_pt, &reply_aad);
+        zeroize_bytes(&mut reply_key);
+        let sealed = match sealed_res {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_bytes(&mut dh);
+                return Err(e);
+            }
+        };
         debug_assert!(sealed.len() >= HYBRID_REPLY_MIN_SEALED);
 
-        let mut session = Session::derive_new(
+        let session_res = Session::derive_new(
             sid,
             false,
             &entry.psk,
@@ -1458,7 +1578,9 @@ impl HybridMultiResponder {
             &init.x25519,
             &eph_s,
             negotiated,
-        )?;
+        );
+        zeroize_bytes(&mut dh);
+        let mut session = session_res?;
         let mut transcript = Vec::with_capacity(18 + init.kem_key.len() + kem_cipher.len());
         transcript.extend_from_slice(b"tsubasa-hybrid-v1|");
         transcript.extend_from_slice(&init.kem_key);
@@ -1694,8 +1816,9 @@ pub struct KemUpgradeExchange {
 
 impl KemUpgradeExchange {
     pub fn new_initiator() -> (Self, Vec<Vec<u8>>) {
-        let kem_seed = rand_bytes::<64>();
+        let mut kem_seed = rand_bytes::<64>();
         let dk = Box::new(DecapsulationKey::<MlKem768>::from_seed(kem_seed.into()));
+        zeroize_bytes(&mut kem_seed);
         let ek = dk.encapsulation_key().to_bytes().as_slice().to_vec();
         let piece_seed = gen_nonzero_u32();
         let frames = encode_kem_frames(KEM_KIND_EK, &ek, KEM_EK_K, piece_seed);
@@ -2068,6 +2191,140 @@ mod tests {
         assert_eq!(
             srv.open_packet(&pkt_late).expect("late pre wrap").1.num,
             (1u64 << 24) - 1
+        );
+    }
+
+    #[test]
+    fn path_join_rejects_out_of_range_path_ids() {
+        let psk = [0x33u8; PSK_SIZE];
+        let caps = Caps::CAP_PQ | Caps::CAP_STREAM | Caps::CAP_312;
+
+        // Initiator rejects path >= MAX_PATHS (16).
+        for bad_path in [MAX_PATHS as u8, 255] {
+            let res = HybridInitiator::new(
+                psk,
+                caps,
+                Some(PathJoin {
+                    sid: 42,
+                    path: bad_path,
+                    back: false,
+                }),
+            );
+            assert!(matches!(res, Err(CryptoError::InvalidPath)));
+
+            // Raw TLV encoder rejects invalid path.
+            assert_eq!(
+                encode_fields(
+                    &[VERSION, VERSION],
+                    caps,
+                    Some(&PathJoin {
+                        sid: 42,
+                        path: bad_path,
+                        back: true,
+                    }),
+                    None,
+                    &[],
+                )
+                .unwrap_err(),
+                CryptoError::InvalidPath
+            );
+
+            // Raw TLV decoder rejects invalid path bytes.
+            let mut raw = vec![
+                FIELD_VERSIONS,
+                2,
+                VERSION,
+                VERSION,
+                FIELD_CAPS,
+                8,
+            ];
+            raw.extend_from_slice(&caps.bits().to_le_bytes());
+            raw.extend_from_slice(&[FIELD_PATH, 5]);
+            raw.extend_from_slice(&42u32.to_be_bytes());
+            raw.push(bad_path);
+            raw.push(0x00);
+            assert!(matches!(
+                decode_fields(&raw),
+                Err(CryptoError::InvalidPath)
+            ));
+
+            // Responder rejects forged/peer HybridInit containing path >= MAX_PATHS with Auth.
+            let now = unix_now_secs();
+            let eph_sk = StaticSecret::from(rand_bytes::<32>());
+            let eph_pk = PublicKey::from(&eph_sk).to_bytes();
+            let mut kem_seed = rand_bytes::<64>();
+            let kem_dk = DecapsulationKey::<MlKem768>::from_seed(kem_seed.into());
+            zeroize_bytes(&mut kem_seed);
+            let kem_ek = kem_dk.encapsulation_key().to_bytes().as_slice().to_vec();
+
+            let mut pt = vec![0u8; 8 + raw.len() + HYBRID_MIN_PAD];
+            pt[..8].copy_from_slice(&(now as u64).to_be_bytes());
+            pt[8..8 + raw.len()].copy_from_slice(&raw);
+            let nonce = rand_bytes::<NONCE_SIZE>();
+            let mut aad = Vec::with_capacity(32 + kem_ek.len());
+            aad.extend_from_slice(&eph_pk);
+            aad.extend_from_slice(&kem_ek);
+            let mut key = hybrid_init_key(&psk, &eph_pk).expect("init key");
+            let sealed = aead_seal(&key, &nonce, &pt, &aad).expect("seal");
+            zeroize_bytes(&mut key);
+
+            let responder = HybridMultiResponder::new(
+                vec![PeerKeyEntry {
+                    binding_id: "b".to_string(),
+                    psk,
+                }],
+                caps,
+            );
+            let hi = HybridInit {
+                x25519: eph_pk,
+                kem_key: kem_ek,
+                nonce,
+                sealed,
+            };
+            assert_eq!(responder.respond_at(&hi, now, &[], |_, _| false).unwrap_err(), CryptoError::Auth);
+        }
+    }
+
+    #[test]
+    fn zeroize_helper_and_phase0_destruction_enforced() {
+        // Confirm `zeroize` feature wired Drop into Aes256Gcm and StaticSecret.
+        assert!(std::mem::needs_drop::<Aes256Gcm>());
+        assert!(std::mem::needs_drop::<StaticSecret>());
+
+        let mut buf32 = [0xA5u8; 32];
+        zeroize_bytes(&mut buf32);
+        assert_eq!(buf32, [0u8; 32]);
+
+        let mut buf64 = [0x5Au8; 64];
+        zeroize_bytes(&mut buf64);
+        assert_eq!(buf64, [0u8; 64]);
+
+        // Phase 0 destruction drops PhaseState and blocks all Phase 0 packets; upgrade rotates chain.
+        let psk = [0x22u8; PSK_SIZE];
+        let caps = Caps::CAP_PQ | Caps::CAP_STREAM | Caps::CAP_312;
+        let responder = MultiResponder::new(
+            vec![PeerKeyEntry {
+                binding_id: "z".to_string(),
+                psk,
+            }],
+            caps,
+        );
+        let (init, init_msg) = Initiator::start(psk, caps).expect("init");
+        let (_, mut srv, resp_msg) = responder.respond(&init_msg).expect("respond");
+        let cli = init.finish(&resp_msg).expect("finish");
+        let (p0_pkt, _) = cli.seal_path(0, true, &[TYPE_KEM, 1, 2, 3]);
+        let initial_chain = srv.chain;
+        assert!(srv.has_phase0());
+
+        srv.upgrade(&[0x77u8; 32], b"transcript").expect("upgrade");
+        assert_ne!(srv.chain, initial_chain);
+        assert_ne!(srv.chain, [0u8; 32]);
+
+        srv.destroy_phase0();
+        assert!(!srv.has_phase0());
+        assert_eq!(
+            srv.open_packet(&p0_pkt).unwrap_err(),
+            CryptoError::Phase0Destroyed
         );
     }
 }
