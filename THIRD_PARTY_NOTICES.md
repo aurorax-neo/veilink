@@ -1,8 +1,8 @@
 # 第三方组件与开源许可证声明
 
-Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-later**：GNU GPL 第 3 版或由您选择的 FSF 后续版本。完整 GPLv3 正文见 [LICENSE](LICENSE)，授权声明见 [NOTICE](NOTICE)。第三方代码保持各自的版权、许可证与免责声明，不能用根许可证覆盖或删除。
+Veilink 原创代码及文档（另有声明者除外）采用 **PolyForm-Noncommercial-1.0.0**（PolyForm Noncommercial License 1.0.0，非商业用途许可，条款地址：<https://polyformproject.org/licenses/noncommercial/1.0.0>）。完整许可正文见 [LICENSE](LICENSE)，授权与必备声明（含 `Required Notice:` 行）见 [NOTICE](NOTICE)。第三方代码保持各自的版权、许可证与免责声明，不能用根许可证覆盖或删除。
 
-本项目不运行 Xray、frp、mihomo 等外部代理内核二进制；后端自 `v0.4.14` 起已全部迁移至原生 Rust 实现（`backend/Cargo.toml`），不再包含或链接任何 Go 模块代码。
+本项目不运行 Xray、frp、mihomo 等外部代理内核二进制；后端自 `v0.4.14` 起已全部迁移至原生 Rust 实现（`backend/Cargo.toml`），零 CGO，不再包含或链接任何 Go 模块代码。
 
 ## 1. Rust 后端直接依赖许可核查
 
@@ -19,6 +19,7 @@ Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-late
 | `rusqlite`（含 `bundled` SQLite） | SQLite 数据库存储驱动 | MIT（SQLite 核心为 Public Domain） |
 | `x25519-dalek`、`ed25519-dalek` | X25519 密钥交换与 Ed25519 签名 | BSD-3-Clause |
 | `ml-kem`、`fips204` | ML-KEM-768 与 ML-DSA-65 后量子密码算法 | Apache-2.0 OR MIT |
+| `argon2` | Argon2id 密钥派生（用于 Tsubasa v2 密钥派生） | MIT OR Apache-2.0 |
 | `aes`、`aes-gcm`、`chacha20poly1305`、`ctr`、`hkdf`、`hmac`、`sha2`、`subtle` | 对称加密、AEAD、摘要与常时间比较 | Apache-2.0 OR MIT |
 | `blake3` | BLAKE3 哈希 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | `p256`、`rcgen` | ECDSA P-256 与自签/CA 证书生成 | Apache-2.0 OR MIT |
@@ -29,7 +30,8 @@ Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-late
 
 ## 2. 协议参考与实现说明
 
-- **协议设计参考**：VLESS、REALITY、VLESS Encryption、Vision、XHTTP 的握手报文格式与状态机转换对照 `Xray-core`、`clash-rs`、`meow-rs`、`mihomo` 的协议规范在 Rust 中独立编写，未嵌入上述外部项目的二进制或 Go 源码。
+- **Tsubasa v2 协议实现**：Veilink 中的 Tsubasa v2 协议栈参照上游项目 `AFK-in-RL/tsubasa`（`PolyForm-Noncommercial-1.0.0`）的协议设计与线格式在纯 Rust 中独立编写，未嵌入 Go 二进制或 CGO 依赖。任何分发副本必须按 PolyForm Noncommercial 1.0.0 要求保留上游声明：`Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)`。
+- **其他协议设计参考**：VLESS、REALITY、VLESS Encryption、Vision、XHTTP 的握手报文格式与状态机转换对照 `Xray-core`、`clash-rs`、`meow-rs`、`mihomo` 的协议规范在 Rust 中独立编写，未嵌入上述外部项目的二进制或 Go 源码。
 - **多路复用与 QUIC**：`yamux` 与 `h2` 直接使用对应开源 Rust crate；`smux` 与 `XUDP` 帧封装在 `backend/src/tunnel/` 中由 Rust 原生实现；Hysteria2 基于 `quinn` QUIC 传输层与标准 HTTP/3 `/auth` 握手协议实现。
 
 ## 3. 前端依赖与参考资料
@@ -52,9 +54,8 @@ Veilink 原创代码及文档（另有声明者除外）采用 **GPL-3.0-or-late
 
 以下是工程合规说明，不是法律意见或兼容性保证；应按实际代码、分发方式和适用法律复核，必要时咨询专业人士。
 
-1. **整体与组件许可分开**：MIT、BSD-3-Clause、Apache-2.0 通常允许与 GPLv3 作品组合，但仍须满足原许可的版权、许可副本、免责声明、修改标注及适用 NOTICE 等要求；Apache-2.0 与 GPLv3 的兼容性不表示它与 GPLv2-only 兼容。不能把所有依赖重新标成项目自己的 GPL 原创代码。
-2. **MPL 与 GPL 的组合路径**：对于未被标为 Incompatible With Secondary Licenses 的 MPL-2.0 Covered Software，MPL 第 3.3 条允许在符合条件的 Larger Work 中额外按次级许可证（包括 GPLv3）分发，使接收者可按 MPL 或相应次级许可证继续分发。须履行 MPL 的原有要求并保留来源和声明；这不是任意删除 MPL 或把上游项目整体改为 GPL 的授权。若后续发现实际采用 Exhibit B 或其他不兼容条件，应停止沿用此结论并重新审查。
-3. **源码分发**：保留适用版权、许可证及免责声明，清楚标注本地修改和日期。MPL 覆盖文件及其修改须按适用条款提供源码与许可告知，不应将复制的 MPL 内容混入标称纯原创的文件而不记录来源。
-4. **二进制、镜像和前端产物分发**：按 GPL 第 6 条适用方式向接收者提供与实际产物匹配的完整 Corresponding Source，包括所需源码、依赖版本、本地补丁及构建/安装脚本；网络下载可按第 6(d) 条提供等价的免费源码下载并在产物旁明确指引。仅给项目主页、上游链接或 `go.mod` 不自动满足对应源码义务。涉及 User Product 时还须评估安装信息要求。
-5. **随附法律材料**：分发时提供 `LICENSE`、`NOTICE`、本声明及实际组件的完整许可/版权材料；特别保留 gRPC 的 `NOTICE.txt`、REALITY 的 `LICENSE` 与 `LICENSE-Go`、Xray BBR 的 MPL 文本和 QUIC 的 MIT 文本。MPL 可执行形式分发须告知接收者对应 Covered Software 源码如何取得；二进制条款不得限制其源码权利。本索引不是这些完整法律文件的替代品，也不表示镜像已经包含它们。
-6. **使用不等于分发**：GPL 不以单纯运行或无副本转移的网络交互为由自动要求公开私有修改；实际转交镜像、二进制或浏览器前端代码则须评估分发义务。基础镜像、系统软件与独立聚合组件仍分别适用其许可证。未经实际发布审计，不应声称整个镜像已完成法律合规。
+1. **非商业许可边界与组件许可分开**：Veilink 自身源码与派生作品受 **PolyForm Noncommercial License 1.0.0** 约束，仅允许非商业用途（个人研究/测试或符合条款的非营利/教育/公共机构使用）。MIT、BSD-3-Clause、ISC、Apache-2.0、CC0-1.0 等宽松许可依赖可组合进本项目，但仍须保留其原有版权、许可副本与免责声明，不能把第三方依赖重新标成项目自己的 PolyForm 原创代码。
+2. **未修改 `MPL-2.0` 组件（`webpki-roots`）与 Larger Work 规则**：`webpki-roots` 采用 `MPL-2.0`，本项目仅作为未修改的上游 crate 依赖链接进更大的作品（Larger Work）。根据 MPL-2.0 第 3.3 条，Larger Work 的整体（即 Veilink 的非 MPL 原创代码与组合可执行文件）可以按其他条款（此处为 `PolyForm-Noncommercial-1.0.0`）分发，前提是履行 MPL-2.0 对 Covered Software（`webpki-roots`）的源码获取告知、许可证副本与版权保留义务，且不得限制接收者依 MPL-2.0 获取或使用该未修改组件本身。如未来直接修改或拷贝 MPL-2.0 源码文件，须单独提供其源码及修改告知。
+3. **必备声明（Notices）传播义务**：根据 PolyForm Noncommercial 1.0.0 的 `Notices` 条款，向任何第三方分发本软件（源码、二进制或容器镜像）的任何部分时，必须同步提供 `LICENSE` 完整文本（或 URL `https://polyformproject.org/licenses/noncommercial/1.0.0`）以及 [NOTICE](NOTICE) 中全部以 `Required Notice:` 开头的纯文本行（包括 Veilink Authors 与 `AFK-in-RL` 两条声明）。
+4. **随附法律材料与制品检查**：分发源码包、可执行二进制或容器镜像时，应随附 `LICENSE`、`NOTICE`、本声明及实际组件所需的完整许可/版权文本（如 `MIT`、`Apache-2.0`、`BSD-3-Clause`、`MPL-2.0`），并在可执行形式分发中告知接收者 `webpki-roots` 等 MPL-2.0 Covered Software 对应源码的获取方式（crates.io / 上游仓库）。本索引不是完整法律文件的替代品，也不表示发布镜像已自动包含全部法律材料。
+5. **基础镜像与聚合组件**：若构建包含操作系统基础镜像或独立工具链的容器镜像，基础镜像与系统软件仍分别适用其各自许可证（如 GPL/LGPL/MIT 等），发布前须另行核验。未经实际发布审计，不应声称整个镜像已完成法律合规。

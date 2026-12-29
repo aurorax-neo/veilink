@@ -596,3 +596,39 @@ test('SVG topology nodes and mouse-clicked focusables never render native UA blu
   assert.match(proxiesView, /if \(hasActiveTextSelection\(\)\) return/)
   assert.doesNotMatch(topoCanvas, /<title>/, 'TopologyCanvas SVG must not render native OS <title> tooltips over cards/edges')
 })
+
+test('repository license migrated to PolyForm-Noncommercial-1.0.0 with upstream Tsubasa Required Notice', () => {
+  const license = read('../../LICENSE')
+  const notice = read('../../NOTICE')
+  const thirdParty = read('../../THIRD_PARTY_NOTICES.md')
+  const readme = read('../../README.md')
+  const cargoToml = read('../../backend/Cargo.toml')
+
+  assert.ok(
+    license.startsWith('# PolyForm Noncommercial License 1.0.0'),
+    'LICENSE must start with "# PolyForm Noncommercial License 1.0.0"',
+  )
+  assert.match(license, /<https:\/\/polyformproject\.org\/licenses\/noncommercial\/1\.0\.0>/)
+  assert.doesNotMatch(license, /GNU GENERAL PUBLIC LICENSE/)
+
+  assert.match(
+    notice,
+    /^Required Notice: Copyright 2026 Veilink Authors \(https:\/\/github\.com\/aurorax-neo\/veilink\)$/m,
+  )
+  assert.match(
+    notice,
+    /^Required Notice: Copyright 2026 AFK-in-RL \(https:\/\/github\.com\/AFK-in-RL\)$/m,
+  )
+  assert.match(notice, /SPDX-License-Identifier: PolyForm-Noncommercial-1\.0\.0/)
+  assert.doesNotMatch(notice, /internal\/tunnel\/hysteria_bbr\.go/)
+  assert.doesNotMatch(notice, /sing-mux/)
+
+  assert.match(thirdParty, /PolyForm-Noncommercial-1\.0\.0/)
+  assert.match(thirdParty, /argon2[\s\S]*MIT OR Apache-2\.0/)
+  assert.match(thirdParty, /AFK-in-RL\/tsubasa/)
+
+  assert.match(readme, /PolyForm-Noncommercial-1\.0\.0/)
+
+  assert.match(cargoToml, /license\s*=\s*"PolyForm-Noncommercial-1\.0\.0"/)
+  assert.match(cargoToml, /argon2\s*=\s*"0\.5"/)
+})

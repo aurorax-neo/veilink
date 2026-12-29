@@ -550,6 +550,6 @@ git diff --check
 
 ## 许可证与第三方组件
 
-Veilink 原创代码和文档（另有声明者除外）采用 [GPL-3.0-or-later](LICENSE)，授权声明见 [NOTICE](NOTICE)。
+Veilink 原创代码和文档（另有声明者除外）采用 [PolyForm-Noncommercial-1.0.0](LICENSE)（非商业用途许可），授权及必备 `Required Notice:` 声明见 [NOTICE](NOTICE)。
 
-第三方组件保留各自许可。依赖版本、MPL-2.0 覆盖文件、上游来源、对应源码获取及分发义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+第三方组件保留各自许可。依赖版本、未修改 `MPL-2.0` 组件（`webpki-roots`）的 Larger Work 合规说明、上游 `AFK-in-RL/tsubasa` 归属及分发义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
