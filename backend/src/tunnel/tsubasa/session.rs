@@ -42,6 +42,12 @@ const CTRL_CHAN_CAP: usize = 256;
 const ACCEPT_CHAN_CAP: usize = 128;
 const MAX_PENDING_OBFS: usize = 256;
 const PENDING_OBFS_TTL: Duration = Duration::from_secs(10);
+const PEER_HINT_MAX_ENTRIES: usize = 4096;
+const FALLBACK_DNS_REFRESH_SECS: u64 = 300;
+const FALLBACK_DNS_RETRY_SECS: u64 = 15;
+const UNAUTH_RATE_WINDOW: Duration = Duration::from_secs(1);
+const UNAUTH_MAX_PER_IP_PER_SEC: u32 = 128;
+const UNAUTH_LIMITER_MAX_IPS: usize = 4096;
 const OBFS_CT_RESEND_MS: u64 = 180;
 const KEYRING_REFRESH_MS: u64 = 100;
 const MUX_TICK_MS: u64 = 15;
@@ -465,6 +471,19 @@ impl SessionShared {
     }
 }
 
+fn classify_fallback_spec(
+    spec: Option<(String, u16)>,
+) -> (Option<SocketAddr>, Option<(String, u16)>) {
+    let Some((host, port)) = spec else {
+        return (None, None);
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        (Some(SocketAddr::new(ip, port)), None)
+    } else {
+        (None, Some((host, port)))
+    }
+}
+
 struct PendingObfsSession {
     created_at: Instant,
     binding: Binding,
@@ -476,7 +495,8 @@ struct PendingObfsSession {
     closed: AtomicBool,
 }
 
-type ActiveServerSessionMap = RwLock<HashMap<(String, u32), Arc<ServerSessionInner>>>;
+type ActiveServerSessionMap = RwLock<HashMap<String, HashMap<u32, Arc<ServerSessionInner>>>>;
+type PendingObfsMap = HashMap<String, HashMap<u32, Arc<PendingObfsSession>>>;
 
 fn close_and_evict_server_session(
     shared: &SessionShared,
@@ -489,17 +509,25 @@ fn close_and_evict_server_session(
     shared.close_and_abort(mux);
     if let Some(map_arc) = active_sessions.upgrade() {
         let mut g = map_arc.write();
-        let key = (binding_id.to_string(), sid);
-        if g.get(&key)
-            .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(&cur.pub_handle), pub_ptr))
-        {
-            g.remove(&key);
+        let mut empty_bucket = false;
+        if let Some(bucket) = g.get_mut(binding_id) {
+            if bucket
+                .get(&sid)
+                .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(&cur.pub_handle), pub_ptr))
+            {
+                bucket.remove(&sid);
+            }
+            empty_bucket = bucket.is_empty();
+        }
+        if empty_bucket {
+            g.remove(binding_id);
         }
     }
 }
 
 struct ServerSessionInner {
     sid: u32,
+    binding_id_arc: Arc<str>,
     binding: Binding,
     codec: WireCodec,
     shared: Arc<SessionShared>,
@@ -612,18 +640,95 @@ struct ServerEndpointState {
     spare_ports: Vec<u16>,
     bindings_ref: Arc<RwLock<Vec<Binding>>>,
     keyring: RwLock<Arc<KeyringState>>,
-    pending_obfs: Mutex<HashMap<(String, u32), Arc<PendingObfsSession>>>,
+    pending_obfs: Mutex<PendingObfsMap>,
     active_sessions: Arc<ActiveServerSessionMap>,
+    peer_hints: RwLock<HashMap<SocketAddr, (Arc<str>, u32)>>,
+    unauth_limiter: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     accept_tx: mpsc::Sender<Arc<TsubasaServerSession>>,
     closed: AtomicBool,
+    #[cfg(test)]
+    peer_hint_hits: AtomicU64,
+    #[cfg(test)]
+    binding_scan_count: AtomicU64,
 }
 
 impl ServerEndpointState {
     fn has_active_session(&self, binding_id: &str, sid: u32) -> bool {
         let guard = self.active_sessions.read();
         guard
-            .get(&(binding_id.to_string(), sid))
+            .get(binding_id)
+            .and_then(|b| b.get(&sid))
             .is_some_and(|s| !s.shared.closed.load(Ordering::Acquire))
+    }
+
+    fn record_peer_hint(&self, peer_addr: SocketAddr, binding_id: Arc<str>, sid: u32) {
+        let mut hints = self.peer_hints.write();
+        if !hints.contains_key(&peer_addr) && hints.len() >= PEER_HINT_MAX_ENTRIES {
+            if let Some(evict_key) = hints.keys().next().copied() {
+                hints.remove(&evict_key);
+            }
+        }
+        hints.insert(peer_addr, (binding_id, sid));
+    }
+
+    fn allow_unauth_handshake(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut lim = self.unauth_limiter.lock();
+        if !lim.contains_key(&ip) && lim.len() >= UNAUTH_LIMITER_MAX_IPS {
+            lim.retain(|_, (start, _)| now.saturating_duration_since(*start) < UNAUTH_RATE_WINDOW);
+            if lim.len() >= UNAUTH_LIMITER_MAX_IPS {
+                if let Some(evict) = lim.keys().next().copied() {
+                    lim.remove(&evict);
+                }
+            }
+        }
+        let entry = lim.entry(ip).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= UNAUTH_RATE_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < UNAUTH_MAX_PER_IP_PER_SEC {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ingest_authenticated_packet(
+        &self,
+        sess: &Arc<ServerSessionInner>,
+        sock_idx: usize,
+        peer_addr: SocketAddr,
+        plain: &[u8],
+        meta_path: u8,
+        meta_num: u64,
+        dgram_len: usize,
+    ) {
+        let now = mono_now_ms();
+        {
+            let mut sched = sess.shared.scheduler.lock();
+            if !sched.is_path_active(meta_path) {
+                sched.activate_path(meta_path, self.spare_ports[sock_idx], now);
+            }
+        }
+        let is_latest = sess.shared.ingest_plaintext(
+            plain,
+            meta_path,
+            meta_num,
+            dgram_len,
+            now,
+            &sess.mux,
+            &sess.ctrl_tx,
+        );
+        if is_latest || sess.route_for_path(meta_path).is_none() {
+            sess.set_route(
+                meta_path,
+                ServerPathRoute {
+                    sock_idx,
+                    peer_addr,
+                },
+            );
+        }
     }
 
     fn spawn_server_session(
@@ -680,6 +785,7 @@ impl ServerEndpointState {
 
         let inner = Arc::new(ServerSessionInner {
             sid,
+            binding_id_arc: Arc::from(binding.id.as_str()),
             binding,
             codec: codec.clone(),
             shared: shared.clone(),
@@ -857,9 +963,18 @@ impl ServerEndpointState {
             }
             if let Some(map_arc) = inner_tick.active_sessions.upgrade() {
                 let mut g = map_arc.write();
-                let key = (inner_tick.binding.id.clone(), inner_tick.sid);
-                if g.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &inner_tick)) {
-                    g.remove(&key);
+                let mut empty_bucket = false;
+                if let Some(bucket) = g.get_mut(inner_tick.binding.id.as_str()) {
+                    if bucket
+                        .get(&inner_tick.sid)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &inner_tick))
+                    {
+                        bucket.remove(&inner_tick.sid);
+                    }
+                    empty_bucket = bucket.is_empty();
+                }
+                if empty_bucket {
+                    g.remove(inner_tick.binding.id.as_str());
                 }
             }
         });
@@ -883,7 +998,11 @@ impl ServerEndpointState {
         let bid = binding.id.clone();
         let inner = self.spawn_server_session(binding, codec, session, route);
         let pub_sess = inner.pub_handle.clone();
-        self.active_sessions.write().insert((bid, sid), inner.clone());
+        self.active_sessions
+            .write()
+            .entry(bid)
+            .or_default()
+            .insert(sid, inner.clone());
         if self.accept_tx.try_send(pub_sess).is_err() {
             inner.close();
             return None;
@@ -901,54 +1020,41 @@ impl ServerEndpointState {
         let kr = self.keyring.read().clone();
         if kr.entries.is_empty() {
             if let Some(pr) = probe_relay {
-                pr.forward(peer_addr, dgram).await;
+                if self.allow_unauth_handshake(peer_addr.ip()) {
+                    pr.forward_with_sock(peer_addr, dgram, &self.sockets[sock_idx])
+                        .await;
+                }
             }
             return;
         }
 
-        // 1. Fast path: existing active Phase 1 session lookup across configured bindings.
-        for entry in &kr.entries {
-            if let Some(sid) = entry.codec.peek_sid(dgram) {
-                let active_opt = self
+        // 1a. O(1) fast path: try peer_addr hint cached after prior AEAD success.
+        let hint_opt = self.peer_hints.read().get(&peer_addr).cloned();
+        if let Some((bid_arc, sid)) = hint_opt {
+            if kr.by_binding.contains_key(&*bid_arc) {
+                let sess_opt = self
                     .active_sessions
                     .read()
-                    .get(&(entry.binding.id.clone(), sid))
+                    .get(&*bid_arc)
+                    .and_then(|b| b.get(&sid))
                     .cloned();
-                if let Some(sess) = active_opt {
+                if let Some(sess) = sess_opt {
                     if !sess.shared.closed.load(Ordering::Acquire) {
-                        if let Some(unwrapped) = entry.codec.unwrap_data(dgram) {
+                        if let Some(unwrapped) = sess.codec.unwrap_data(dgram) {
                             let opened = sess.shared.crypto.lock().open_packet(&unwrapped);
                             if let Ok((plain, meta)) = opened {
                                 if meta.upgraded {
-                                    let now = mono_now_ms();
-                                    {
-                                        let mut sched = sess.shared.scheduler.lock();
-                                        if !sched.is_path_active(meta.path) {
-                                            sched.activate_path(
-                                                meta.path,
-                                                self.spare_ports[sock_idx],
-                                                now,
-                                            );
-                                        }
-                                    }
-                                    let is_latest = sess.shared.ingest_plaintext(
+                                    #[cfg(test)]
+                                    self.peer_hint_hits.fetch_add(1, Ordering::Relaxed);
+                                    self.ingest_authenticated_packet(
+                                        &sess,
+                                        sock_idx,
+                                        peer_addr,
                                         &plain,
                                         meta.path,
                                         meta.num,
                                         dgram.len(),
-                                        now,
-                                        &sess.mux,
-                                        &sess.ctrl_tx,
                                     );
-                                    if is_latest || sess.route_for_path(meta.path).is_none() {
-                                        sess.set_route(
-                                            meta.path,
-                                            ServerPathRoute {
-                                                sock_idx,
-                                                peer_addr,
-                                            },
-                                        );
-                                    }
                                     return;
                                 }
                             }
@@ -958,12 +1064,60 @@ impl ServerEndpointState {
             }
         }
 
+        // 1b. Fallback active Phase 1 lookup (single read lock, zero String cloning).
+        #[cfg(test)]
+        self.binding_scan_count.fetch_add(1, Ordering::Relaxed);
+        let candidates: Vec<(Arc<ServerSessionInner>, WireCodec)> = {
+            let active_guard = self.active_sessions.read();
+            let mut out = Vec::new();
+            for entry in &kr.entries {
+                if let Some(sid) = entry.codec.peek_sid(dgram) {
+                    if let Some(sess) = active_guard
+                        .get(entry.binding.id.as_str())
+                        .and_then(|b| b.get(&sid))
+                        .cloned()
+                    {
+                        if !sess.shared.closed.load(Ordering::Acquire) {
+                            out.push((sess, entry.codec.clone()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for (sess, codec) in candidates {
+            if let Some(unwrapped) = codec.unwrap_data(dgram) {
+                let opened = sess.shared.crypto.lock().open_packet(&unwrapped);
+                if let Ok((plain, meta)) = opened {
+                    if meta.upgraded {
+                        self.record_peer_hint(peer_addr, sess.binding_id_arc.clone(), sess.sid);
+                        self.ingest_authenticated_packet(
+                            &sess,
+                            sock_idx,
+                            peer_addr,
+                            &plain,
+                            meta.path,
+                            meta.num,
+                            dgram.len(),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Bound unauthenticated handshake/probe processing rate per source IP.
+        if !self.allow_unauth_handshake(peer_addr.ip()) {
+            return;
+        }
+
         if self.is_quic {
             // 2. QUIC mimicry handshake or ProbeRelay forwarding.
             let outcome = {
                 let Some(ref acceptor) = kr.quic_acceptor else {
                     if let Some(pr) = probe_relay {
-                        pr.forward(peer_addr, dgram).await;
+                        pr.forward_with_sock(peer_addr, dgram, &self.sockets[sock_idx])
+                            .await;
                     }
                     return;
                 };
@@ -1003,7 +1157,8 @@ impl ServerEndpointState {
                 AcceptOutcome::Stranger(dgrams) => {
                     if let Some(pr) = probe_relay {
                         for dg in dgrams {
-                            pr.forward(peer_addr, &dg).await;
+                            pr.forward_with_sock(peer_addr, &dg, &self.sockets[sock_idx])
+                                .await;
                         }
                     }
                 }
@@ -1011,134 +1166,154 @@ impl ServerEndpointState {
             return;
         }
 
-        // 3. Obfs Phase 0 TYPE_KEM upgrade packets for pending sessions.
-        for entry in &kr.entries {
-            if let Some(sid) = entry.codec.peek_sid(dgram) {
-                let pend_opt = self
-                    .pending_obfs
-                    .lock()
-                    .get(&(entry.binding.id.clone(), sid))
-                    .cloned();
-                if let Some(pend) = pend_opt {
-                    if pend.closed.load(Ordering::Acquire) {
-                        continue;
+        // 3. Obfs Phase 0 TYPE_KEM upgrade packets for pending sessions (single lock, zero String clones).
+        let pending_candidates: Vec<(Arc<PendingObfsSession>, WireCodec)> = {
+            let pend_guard = self.pending_obfs.lock();
+            let mut out = Vec::new();
+            for entry in &kr.entries {
+                if let Some(sid) = entry.codec.peek_sid(dgram) {
+                    if let Some(pend) = pend_guard
+                        .get(entry.binding.id.as_str())
+                        .and_then(|b| b.get(&sid))
+                        .cloned()
+                    {
+                        if !pend.closed.load(Ordering::Acquire) {
+                            out.push((pend, entry.codec.clone()));
+                        }
                     }
-                    if let Some(unwrapped) = entry.codec.unwrap_data(dgram) {
-                        let opened = {
-                            let mut g = pend.crypto.lock();
-                            g.as_mut().and_then(|s| s.open_packet(&unwrapped).ok())
+                }
+            }
+            out
+        };
+        for (pend, codec) in pending_candidates {
+            if let Some(unwrapped) = codec.unwrap_data(dgram) {
+                let opened = {
+                    let mut g = pend.crypto.lock();
+                    g.as_mut().and_then(|s| s.open_packet(&unwrapped).ok())
+                };
+                if let Some((plain, meta)) = opened {
+                    if meta.upgraded {
+                        // First valid Phase 1 packet promotes session and destroys Phase 0!
+                        let removed = {
+                            let mut pg = self.pending_obfs.lock();
+                            let mut rem = None;
+                            let mut empty_bucket = false;
+                            if let Some(bucket) = pg.get_mut(pend.binding.id.as_str()) {
+                                if let Some(sid) = codec.peek_sid(dgram) {
+                                    if bucket
+                                        .get(&sid)
+                                        .is_some_and(|cur| Arc::ptr_eq(cur, &pend))
+                                    {
+                                        rem = bucket.remove(&sid);
+                                    }
+                                }
+                                empty_bucket = bucket.is_empty();
+                            }
+                            if empty_bucket {
+                                pg.remove(pend.binding.id.as_str());
+                            }
+                            rem
                         };
-                        if let Some((plain, meta)) = opened {
-                            if meta.upgraded {
-                                // First valid Phase 1 packet promotes session and destroys Phase 0!
-                                let removed = self
-                                    .pending_obfs
+                        if let Some(p) = removed {
+                            let sess_opt = p.crypto.lock().take();
+                            if let Some(mut sess) = sess_opt {
+                                sess.destroy_phase0();
+                                if let Some(promoted) = self.promote_session(
+                                    p.binding.clone(),
+                                    p.codec.clone(),
+                                    sess,
+                                    ServerPathRoute {
+                                        sock_idx,
+                                        peer_addr,
+                                    },
+                                ) {
+                                    self.record_peer_hint(
+                                        peer_addr,
+                                        promoted.binding_id_arc.clone(),
+                                        promoted.sid,
+                                    );
+                                    let now = mono_now_ms();
+                                    promoted.shared.ingest_plaintext(
+                                        &plain,
+                                        meta.path,
+                                        meta.num,
+                                        dgram.len(),
+                                        now,
+                                        &promoted.mux,
+                                        &promoted.ctrl_tx,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if !plain.is_empty() && (plain[0] & FRAME_TYPE_MASK) == TYPE_KEM {
+                        let step = pend.kem.lock().ingest(&plain);
+                        match step {
+                            Ok(KemStep::Reply {
+                                frames,
+                                shared,
+                                transcript,
+                            }) => {
+                                let upgraded_ok = pend
+                                    .crypto
                                     .lock()
-                                    .remove(&(entry.binding.id.clone(), sid));
-                                if let Some(p) = removed {
-                                    let sess_opt = p.crypto.lock().take();
-                                    if let Some(mut sess) = sess_opt {
-                                        sess.destroy_phase0();
-                                        if let Some(promoted) = self.promote_session(
-                                            p.binding.clone(),
-                                            p.codec.clone(),
-                                            sess,
-                                            ServerPathRoute {
-                                                sock_idx,
-                                                peer_addr,
-                                            },
-                                        ) {
-                                            let now = mono_now_ms();
-                                            promoted.shared.ingest_plaintext(
-                                                &plain,
-                                                meta.path,
-                                                meta.num,
-                                                dgram.len(),
-                                                now,
-                                                &promoted.mux,
-                                                &promoted.ctrl_tx,
-                                            );
+                                    .as_mut()
+                                    .is_some_and(|s| s.upgrade(&shared, &transcript).is_ok());
+                                if upgraded_ok {
+                                    *pend.ct_frames.lock() = Some(frames.clone());
+                                    pend.last_ct_send_ms
+                                        .store(mono_now_ms(), Ordering::Relaxed);
+                                    if let Some(sock) = self.sockets.get(sock_idx) {
+                                        for f in frames {
+                                            let sealed_opt = pend
+                                                .crypto
+                                                .lock()
+                                                .as_ref()
+                                                .map(|s| s.seal_path(0, true, &f));
+                                            if let Some((sealed, _)) = sealed_opt {
+                                                if let Some(wire) = pend.codec.wrap_data(&sealed) {
+                                                    let _ = sock.send_to(&wire, peer_addr).await;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 return;
                             }
-                            if !plain.is_empty() && (plain[0] & FRAME_TYPE_MASK) == TYPE_KEM {
-                                let step = pend.kem.lock().ingest(&plain);
-                                match step {
-                                    Ok(KemStep::Reply {
-                                        frames,
-                                        shared,
-                                        transcript,
-                                    }) => {
-                                        let upgraded_ok = pend
+                            Ok(KemStep::NeedMore) => {
+                                let maybe_resend = {
+                                    let now = mono_now_ms();
+                                    let last = pend.last_ct_send_ms.load(Ordering::Relaxed);
+                                    if now.saturating_sub(last) >= OBFS_CT_RESEND_MS {
+                                        let cached = pend.ct_frames.lock().clone();
+                                        if cached.is_some() {
+                                            pend.last_ct_send_ms.store(now, Ordering::Relaxed);
+                                        }
+                                        cached
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let (Some(frames), Some(sock)) =
+                                    (maybe_resend, self.sockets.get(sock_idx))
+                                {
+                                    for f in frames {
+                                        let sealed_opt = pend
                                             .crypto
                                             .lock()
-                                            .as_mut()
-                                            .is_some_and(|s| s.upgrade(&shared, &transcript).is_ok());
-                                        if upgraded_ok {
-                                            *pend.ct_frames.lock() = Some(frames.clone());
-                                            pend.last_ct_send_ms
-                                                .store(mono_now_ms(), Ordering::Relaxed);
-                                            if let Some(sock) = self.sockets.get(sock_idx) {
-                                                for f in frames {
-                                                    let sealed_opt = pend
-                                                        .crypto
-                                                        .lock()
-                                                        .as_ref()
-                                                        .map(|s| s.seal_path(0, true, &f));
-                                                    if let Some((sealed, _)) = sealed_opt {
-                                                        if let Some(wire) =
-                                                            pend.codec.wrap_data(&sealed)
-                                                        {
-                                                            let _ =
-                                                                sock.send_to(&wire, peer_addr).await;
-                                                        }
-                                                    }
-                                                }
+                                            .as_ref()
+                                            .map(|s| s.seal_path(0, true, &f));
+                                        if let Some((sealed, _)) = sealed_opt {
+                                            if let Some(wire) = pend.codec.wrap_data(&sealed) {
+                                                let _ = sock.send_to(&wire, peer_addr).await;
                                             }
                                         }
-                                        return;
                                     }
-                                    Ok(KemStep::NeedMore) => {
-                                        let maybe_resend = {
-                                            let now = mono_now_ms();
-                                            let last = pend.last_ct_send_ms.load(Ordering::Relaxed);
-                                            if now.saturating_sub(last) >= OBFS_CT_RESEND_MS {
-                                                let cached = pend.ct_frames.lock().clone();
-                                                if cached.is_some() {
-                                                    pend.last_ct_send_ms
-                                                        .store(now, Ordering::Relaxed);
-                                                }
-                                                cached
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        if let (Some(frames), Some(sock)) =
-                                            (maybe_resend, self.sockets.get(sock_idx))
-                                        {
-                                            for f in frames {
-                                                let sealed_opt = pend
-                                                    .crypto
-                                                    .lock()
-                                                    .as_ref()
-                                                    .map(|s| s.seal_path(0, true, &f));
-                                                if let Some((sealed, _)) = sealed_opt {
-                                                    if let Some(wire) =
-                                                        pend.codec.wrap_data(&sealed)
-                                                    {
-                                                        let _ =
-                                                            sock.send_to(&wire, peer_addr).await;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        return;
-                                    }
-                                    Ok(KemStep::Ready { .. }) | Err(_) => return,
                                 }
+                                return;
                             }
+                            Ok(KemStep::Ready { .. }) | Err(_) => return,
                         }
                     }
                 }
@@ -1183,17 +1358,38 @@ impl ServerEndpointState {
                 });
                 {
                     let mut guard = self.pending_obfs.lock();
-                    guard.retain(|_, p| p.created_at.elapsed() < PENDING_OBFS_TTL && !p.closed.load(Ordering::Acquire));
-                    if guard.len() >= MAX_PENDING_OBFS {
-                        if let Some(oldest) = guard
-                            .iter()
-                            .min_by_key(|(_, p)| p.created_at)
-                            .map(|(k, _)| k.clone())
-                        {
-                            guard.remove(&oldest);
+                    let mut total = 0usize;
+                    let mut oldest_key: Option<(String, u32, Instant)> = None;
+                    guard.retain(|bid_k, bucket| {
+                        bucket.retain(|sid_k, p| {
+                            let keep = p.created_at.elapsed() < PENDING_OBFS_TTL
+                                && !p.closed.load(Ordering::Acquire);
+                            if keep {
+                                total += 1;
+                                if oldest_key
+                                    .as_ref()
+                                    .is_none_or(|(_, _, ts)| p.created_at < *ts)
+                                {
+                                    oldest_key = Some((bid_k.clone(), *sid_k, p.created_at));
+                                }
+                            }
+                            keep
+                        });
+                        !bucket.is_empty()
+                    });
+                    if total >= MAX_PENDING_OBFS {
+                        if let Some((ob, os, _)) = oldest_key {
+                            let mut empty_bucket = false;
+                            if let Some(bucket) = guard.get_mut(&ob) {
+                                bucket.remove(&os);
+                                empty_bucket = bucket.is_empty();
+                            }
+                            if empty_bucket {
+                                guard.remove(&ob);
+                            }
                         }
                     }
-                    guard.insert((bid, sid), pend);
+                    guard.entry(bid).or_default().insert(sid, pend);
                 }
                 let wire_resp = matched_full.wrap(&resp);
                 if let Some(sock) = self.sockets.get(sock_idx) {
@@ -1273,11 +1469,17 @@ impl TsubasaServerEndpoint {
             keyring: RwLock::new(Arc::new(KeyringState::empty())),
             pending_obfs: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            peer_hints: RwLock::new(HashMap::new()),
+            unauth_limiter: Mutex::new(HashMap::new()),
             accept_tx,
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            peer_hint_hits: AtomicU64::new(0),
+            #[cfg(test)]
+            binding_scan_count: AtomicU64::new(0),
         });
 
-        let mut aborts = Vec::with_capacity(tokio_socks.len() + 1);
+        let mut aborts = Vec::with_capacity(tokio_socks.len() + 2);
 
         // Supervisor task: derives/rebuilds keyring dynamically and evicts removed/rotated bindings.
         let sup_state = state.clone();
@@ -1302,23 +1504,39 @@ impl TsubasaServerEndpoint {
                                 .collect();
                             let evict_active: Vec<Arc<ServerSessionInner>> = {
                                 let mut g = sup_state.active_sessions.write();
-                                let drop_keys: Vec<(String, u32)> = g
-                                    .iter()
-                                    .filter(|((bid, _), s)| {
-                                        keep.get(bid).is_none_or(|u| u != &s.binding.uuid)
-                                    })
-                                    .map(|(k, _)| k.clone())
-                                    .collect();
-                                drop_keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+                                let mut evicted = Vec::new();
+                                g.retain(|bid, bucket| {
+                                    let expected_uuid = keep.get(bid);
+                                    bucket.retain(|_, s| {
+                                        if expected_uuid.is_some_and(|u| u == &s.binding.uuid) {
+                                            true
+                                        } else {
+                                            evicted.push(s.clone());
+                                            false
+                                        }
+                                    });
+                                    !bucket.is_empty()
+                                });
+                                evicted
                             };
+                            if !evict_active.is_empty() {
+                                sup_state
+                                    .peer_hints
+                                    .write()
+                                    .retain(|_, (bid, _)| keep.contains_key(&**bid));
+                            }
                             for s in evict_active {
                                 s.close();
                             }
                             {
                                 let mut pg = sup_state.pending_obfs.lock();
-                                pg.retain(|(bid, _), p| {
-                                    keep.get(bid).is_some_and(|u| u == &p.binding.uuid)
-                                        && p.created_at.elapsed() < PENDING_OBFS_TTL
+                                pg.retain(|bid, bucket| {
+                                    let expected_uuid = keep.get(bid);
+                                    bucket.retain(|_, p| {
+                                        expected_uuid.is_some_and(|u| u == &p.binding.uuid)
+                                            && p.created_at.elapsed() < PENDING_OBFS_TTL
+                                    });
+                                    !bucket.is_empty()
                                 });
                             }
                             if snap.is_empty() {
@@ -1328,22 +1546,29 @@ impl TsubasaServerEndpoint {
                                 *sup_state.keyring.write() = Arc::new(next_kr);
                             }
                         } else {
-                            sup_state
-                                .pending_obfs
-                                .lock()
-                                .retain(|_, p| p.created_at.elapsed() < PENDING_OBFS_TTL);
+                            sup_state.pending_obfs.lock().retain(|_, bucket| {
+                                bucket.retain(|_, p| p.created_at.elapsed() < PENDING_OBFS_TTL);
+                                !bucket.is_empty()
+                            });
                         }
                         {
                             let stale: Vec<Arc<ServerSessionInner>> = {
                                 let mut g = sup_state.active_sessions.write();
-                                let drop_keys: Vec<(String, u32)> = g
-                                    .iter()
-                                    .filter(|(_, s)| {
-                                        s.shared.closed.load(Ordering::Acquire) || s.mux.is_closed()
-                                    })
-                                    .map(|(k, _)| k.clone())
-                                    .collect();
-                                drop_keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+                                let mut evicted = Vec::new();
+                                g.retain(|_, bucket| {
+                                    bucket.retain(|_, s| {
+                                        if s.shared.closed.load(Ordering::Acquire)
+                                            || s.mux.is_closed()
+                                        {
+                                            evicted.push(s.clone());
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                    !bucket.is_empty()
+                                });
+                                evicted
                             };
                             for s in stale {
                                 s.close();
@@ -1356,11 +1581,12 @@ impl TsubasaServerEndpoint {
                                     .active_sessions
                                     .write()
                                     .drain()
-                                    .map(|(_, v)| v)
+                                    .flat_map(|(_, bucket)| bucket.into_values())
                                     .collect();
                                 for s in all {
                                     s.close();
                                 }
+                                sup_state.peer_hints.write().clear();
                                 break;
                             }
                             _ = interval.tick() => {}
@@ -1370,20 +1596,65 @@ impl TsubasaServerEndpoint {
                 .abort_handle(),
         );
 
-        // One receive task per bound UDP port.
-        let fallback_addr = fallback_spec.and_then(|(h, p)| {
-            std::net::ToSocketAddrs::to_socket_addrs(&(h.as_str(), p))
-                .ok()
-                .and_then(|mut it| it.next())
-        });
+        // Single endpoint-wide ProbeRelay shared across all 1..=16 bound UDP ports.
+        let (initial_fallback, dns_fallback_spec) = if is_quic {
+            classify_fallback_spec(fallback_spec)
+        } else {
+            (None, None)
+        };
+        let shared_probe_relay = if is_quic {
+            Some(Arc::new(ProbeRelay::new_shared(initial_fallback)))
+        } else {
+            None
+        };
+
+        // Resolve hostname fallback_site asynchronously (and refresh periodically) without blocking bind.
+        if let (Some((fb_host, fb_port)), Some(relay)) =
+            (dns_fallback_spec, shared_probe_relay.clone())
+        {
+            let mut dns_stop = stop_rx.clone();
+            aborts.push(
+                handle
+                    .spawn(async move {
+                        let mut has_resolved = false;
+                        loop {
+                            match tokio::net::lookup_host((fb_host.as_str(), fb_port)).await {
+                                Ok(mut addrs) => {
+                                    if let Some(addr) = addrs.next() {
+                                        relay.set_fallback(Some(addr));
+                                        has_resolved = true;
+                                    } else {
+                                        eprintln!(
+                                            "tsubasa fallback_site DNS lookup returned no addresses for {fb_host}:{fb_port}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "tsubasa fallback_site DNS lookup failed for {fb_host}:{fb_port}: {err}"
+                                    );
+                                }
+                            }
+                            let wait = if has_resolved {
+                                Duration::from_secs(FALLBACK_DNS_REFRESH_SECS)
+                            } else {
+                                Duration::from_secs(FALLBACK_DNS_RETRY_SECS)
+                            };
+                            tokio::select! {
+                                _ = dns_stop.changed() => break,
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            );
+        }
+
+        // One receive task per bound UDP port, sharing the single ProbeRelay.
         for (sock_idx, sock) in tokio_socks.into_iter().enumerate() {
             let rx_state = state.clone();
             let mut rx_stop = stop_rx.clone();
-            let probe_relay = if is_quic {
-                Some(ProbeRelay::new(fallback_addr, sock.clone()))
-            } else {
-                None
-            };
+            let probe_relay = shared_probe_relay.clone();
             aborts.push(
                 handle
                     .spawn(async move {
@@ -1394,7 +1665,7 @@ impl TsubasaServerEndpoint {
                                 res = sock.recv_from(&mut buf) => {
                                     let Ok((n, peer)) = res else { break };
                                     rx_state
-                                        .handle_datagram(sock_idx, peer, &buf[..n], probe_relay.as_ref())
+                                        .handle_datagram(sock_idx, peer, &buf[..n], probe_relay.as_deref())
                                         .await;
                                 }
                             }
@@ -1422,7 +1693,12 @@ impl TsubasaServerEndpoint {
 
     #[cfg(test)]
     pub(crate) fn active_session_count(&self) -> usize {
-        self.state.active_sessions.read().len()
+        self.state
+            .active_sessions
+            .read()
+            .values()
+            .map(|b| b.len())
+            .sum()
     }
 
     pub fn close(&self) {
@@ -1432,12 +1708,13 @@ impl TsubasaServerEndpoint {
             .active_sessions
             .write()
             .drain()
-            .map(|(_, v)| v)
+            .flat_map(|(_, b)| b.into_values())
             .collect();
         for s in all {
             s.close();
         }
         self.state.pending_obfs.lock().clear();
+        self.state.peer_hints.write().clear();
         for t in self.aborts.lock().drain(..) {
             t.abort();
         }
@@ -3445,7 +3722,9 @@ mod tests {
         ep.state
             .active_sessions
             .write()
-            .insert((binding.id.clone(), sid_a), inner_a.clone());
+            .entry(binding.id.clone())
+            .or_default()
+            .insert(sid_a, inner_a.clone());
 
         // Overwrite map slot with a different Arc<ServerSessionInner> under the same key.
         let (_, init_msg2) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
@@ -3456,7 +3735,9 @@ mod tests {
         ep.state
             .active_sessions
             .write()
-            .insert((binding.id.clone(), sid_a), inner_b.clone());
+            .entry(binding.id.clone())
+            .or_default()
+            .insert(sid_a, inner_b.clone());
 
         // Closing inner_a must NOT evict inner_b.
         inner_a.close();
@@ -3464,15 +3745,15 @@ mod tests {
             ep.state
                 .active_sessions
                 .read()
-                .get(&(binding.id.clone(), sid_a))
+                .get(binding.id.as_str())
+                .and_then(|b| b.get(&sid_a))
                 .is_some_and(|cur| Arc::ptr_eq(cur, &inner_b)),
             "ptr_eq check must preserve newer session on sid collision"
         );
         // Clean up the synthetic collision slot (`inner_b.sid != sid_a`).
-        ep.state
-            .active_sessions
-            .write()
-            .remove(&(binding.id.clone(), sid_a));
+        if let Some(bucket) = ep.state.active_sessions.write().get_mut(binding.id.as_str()) {
+            bucket.remove(&sid_a);
+        }
         inner_b.close();
 
         // Closing the real accepted session immediately empties active_sessions with no sleep.
@@ -3520,8 +3801,12 @@ mod tests {
             keyring: parking_lot::RwLock::new(Arc::new(super::KeyringState::empty())),
             pending_obfs: parking_lot::Mutex::new(HashMap::new()),
             active_sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            peer_hints: parking_lot::RwLock::new(HashMap::new()),
+            unauth_limiter: parking_lot::Mutex::new(HashMap::new()),
             accept_tx,
             closed: std::sync::atomic::AtomicBool::new(false),
+            peer_hint_hits: std::sync::atomic::AtomicU64::new(0),
+            binding_scan_count: std::sync::atomic::AtomicU64::new(0),
         });
 
         let psk = [0x33u8; super::PSK_SIZE];
@@ -3544,7 +3829,10 @@ mod tests {
         let p1 = state
             .promote_session(binding.clone(), codec.clone(), s1, route)
             .expect("first promote fills queue");
-        assert_eq!(state.active_sessions.read().len(), 1);
+        assert_eq!(
+            state.active_sessions.read().values().map(|b| b.len()).sum::<usize>(),
+            1
+        );
 
         // 2) Full queue must reject, close immediately, and leave active_sessions unchanged.
         let (_, init2) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
@@ -3552,7 +3840,10 @@ mod tests {
         assert!(state
             .promote_session(binding.clone(), codec.clone(), s2, route)
             .is_none());
-        assert_eq!(state.active_sessions.read().len(), 1);
+        assert_eq!(
+            state.active_sessions.read().values().map(|b| b.len()).sum::<usize>(),
+            1
+        );
 
         // 3) Closed receiver must also reject, close immediately, and leave active_sessions clean.
         drop(accept_rx);
@@ -3643,5 +3934,157 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
             drop(foreign);
         }
+    }
+
+    #[test]
+    fn classify_fallback_spec_avoids_sync_dns_for_ip_literals_and_hostnames() {
+        assert_eq!(super::classify_fallback_spec(None), (None, None));
+        assert_eq!(
+            super::classify_fallback_spec(Some(("127.0.0.1".to_string(), 8443))),
+            (Some("127.0.0.1:8443".parse().unwrap()), None)
+        );
+        assert_eq!(
+            super::classify_fallback_spec(Some(("::1".to_string(), 8443))),
+            (Some("[::1]:8443".parse().unwrap()), None)
+        );
+        assert_eq!(
+            super::classify_fallback_spec(Some(("example.com".to_string(), 443))),
+            (None, Some(("example.com".to_string(), 443)))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_datagram_uses_peer_hint_fast_path_and_falls_back_on_nat_rebind() {
+        let srv_port = reserve_udp_range(1);
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "fix4-peer-hint-fast-path-password".to_string(),
+                look: "obfs".to_string(),
+                obfs_prefix: "plain".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let b1 = make_test_binding("b-hint-1", "11111111-2222-3333-4444-555555555555");
+        let b2 = make_test_binding("b-hint-2", "66666666-7777-8888-9999-000000000000");
+        let bindings = vec![b1.clone(), b2];
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(bindings.clone()));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let kr = super::rebuild_keyring(&local, &bindings).await.unwrap();
+        *ep.state.keyring.write() = Arc::new(kr);
+
+        let base_psk = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .unwrap();
+        let psk = super::derive_binding_psk(&base_psk, &b1.uuid);
+        let (init, init_msg) = super::Initiator::start(psk, super::BASE_CAPS).unwrap();
+        let resp = super::MultiResponder::new(
+            vec![super::PeerKeyEntry {
+                binding_id: b1.id.clone(),
+                psk,
+            }],
+            super::BASE_CAPS,
+        );
+        let (_, mut srv_crypto, resp_msg) = resp.respond(&init_msg).unwrap();
+        let mut cli_crypto = init.finish(&resp_msg).unwrap();
+
+        // Upgrade both sides to Phase 1 directly to test authenticated steady-state packets.
+        let (mut cli_kem, ek_frames) = super::KemUpgradeExchange::new_initiator();
+        let mut srv_kem = super::KemUpgradeExchange::new_responder();
+        let mut ct_frames = Vec::new();
+        for f in ek_frames {
+            if let super::KemStep::Reply {
+                frames,
+                shared,
+                transcript,
+            } = srv_kem.ingest(&f).unwrap()
+            {
+                srv_crypto.upgrade(&shared, &transcript).unwrap();
+                ct_frames = frames;
+            }
+        }
+        for f in ct_frames {
+            if let super::KemStep::Ready { shared, transcript } = cli_kem.ingest(&f).unwrap() {
+                cli_crypto.upgrade(&shared, &transcript).unwrap();
+            }
+        }
+        srv_crypto.destroy_phase0();
+        cli_crypto.destroy_phase0();
+
+        let srv_codec = super::WireCodec::new(&psk, false, super::ObfsMode::Plain, false);
+        let cli_codec = super::WireCodec::new(&psk, false, super::ObfsMode::Plain, true);
+        let peer_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_spoof: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let peer_rebind: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+        let route_a = super::ServerPathRoute {
+            sock_idx: 0,
+            peer_addr: peer_a,
+        };
+        let _inner = ep
+            .state
+            .promote_session(b1.clone(), srv_codec, srv_crypto, route_a)
+            .expect("promote session");
+
+        let make_ka = |cli: &mut super::Session, codec: &super::WireCodec| -> Vec<u8> {
+            let (sealed, _) = cli.seal_path(0, false, &[super::TYPE_KEEPALIVE]);
+            codec.wrap_data(&sealed).unwrap()
+        };
+
+        // 1) First packet from peer_a misses hint -> scans bindings -> AEAD succeeds -> populates hint.
+        let pkt1 = make_ka(&mut cli_crypto, &cli_codec);
+        ep.state.handle_datagram(0, peer_a, &pkt1, None).await;
+        assert_eq!(ep.state.binding_scan_count.load(Ordering::Relaxed), 1);
+        assert_eq!(ep.state.peer_hint_hits.load(Ordering::Relaxed), 0);
+
+        // 2) Steady-state packet from peer_a hits O(1) peer_hint without scanning bindings!
+        let pkt2 = make_ka(&mut cli_crypto, &cli_codec);
+        ep.state.handle_datagram(0, peer_a, &pkt2, None).await;
+        assert_eq!(ep.state.peer_hint_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(ep.state.binding_scan_count.load(Ordering::Relaxed), 1);
+
+        // 3) Spoofed packet from peer_spoof with valid sid but bad AEAD tag must NOT insert peer_hint.
+        let mut spoof = make_ka(&mut cli_crypto, &cli_codec);
+        let last = spoof.len() - 1;
+        spoof[last] ^= 0xff;
+        ep.state.handle_datagram(0, peer_spoof, &spoof, None).await;
+        assert!(
+            !ep.state.peer_hints.read().contains_key(&peer_spoof),
+            "unauthenticated packet must never poison peer_hints"
+        );
+
+        // 4) NAT source-port change to peer_rebind misses hint, falls back to scan, rebinds hint.
+        let pkt3 = make_ka(&mut cli_crypto, &cli_codec);
+        let scans_before = ep.state.binding_scan_count.load(Ordering::Relaxed);
+        ep.state.handle_datagram(0, peer_rebind, &pkt3, None).await;
+        assert_eq!(
+            ep.state.binding_scan_count.load(Ordering::Relaxed),
+            scans_before + 1
+        );
+        assert!(ep.state.peer_hints.read().contains_key(&peer_rebind));
+
+        // 5) Subsequent packet from peer_rebind hits O(1) peer_hint again.
+        let pkt4 = make_ka(&mut cli_crypto, &cli_codec);
+        let hits_before = ep.state.peer_hint_hits.load(Ordering::Relaxed);
+        let scans_after_rebind = ep.state.binding_scan_count.load(Ordering::Relaxed);
+        ep.state.handle_datagram(0, peer_rebind, &pkt4, None).await;
+        assert_eq!(
+            ep.state.peer_hint_hits.load(Ordering::Relaxed),
+            hits_before + 1
+        );
+        assert_eq!(
+            ep.state.binding_scan_count.load(Ordering::Relaxed),
+            scans_after_rebind
+        );
+
+        let _ = stop_tx.send(true);
+        ep.close();
     }
 }

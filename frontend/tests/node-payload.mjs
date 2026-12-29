@@ -595,6 +595,23 @@ test('Tsubasa quic & obfs payloads normalize domains, reject overflow & invalid 
     /65535/,
   )
 
+  // Disabled custom ConnectEndpoint with port overflow must also be rejected (matches backend store.rs)
+  const multiDisabledOverflow = structuredClone(multiOverflow)
+  multiDisabledOverflow.tunnels[0].customEndpoints = [
+    { id: 'ep-ok', name: 'Primary', host: 'ts.example.com', port: 443, enabled: true },
+    { id: 'ep-dis-hi', name: 'DisabledHigh', host: 'ts.example.com', port: 65535, enabled: false },
+  ]
+  assert.throws(
+    () =>
+      payload.buildMultiNodeSavePayload(
+        'server',
+        multiDisabledOverflow.meta,
+        multiDisabledOverflow.sharedEndpoints,
+        multiDisabledOverflow.tunnels,
+      ),
+    /65535/,
+  )
+
   // 4. Same-gateway UDP range overlap rejected (Hysteria2 :445 vs Tsubasa :443..446), while TCP :443 + Tsubasa UDP :443..446 allowed
   const multi = payload.nodeToMultiDraft(undefined, 'gw-coexist')
   multi.meta.name = 'Coexist GW'
@@ -722,4 +739,108 @@ test('Tsubasa quic & obfs payloads normalize domains, reject overflow & invalid 
   switchedHy2.password = 'hy2-secret'
   const hy2Out = payload.buildNodeSavePayload('server', switchedHy2, endpoints, originalTunnel)
   assert.equal(hy2Out.tunnel.tsubasa, undefined)
+})
+
+test('Pre-upgrade sessionStorage draft backfill fills missing tsubasa fields without throwing', () => {
+  const { payload } = loadModules()
+  const preUpgrade = [
+    {
+      id: 'primary',
+      name: '',
+      enabled: true,
+      endpointMode: 'inherit',
+      customEndpoints: [],
+      options: { mode: 'random', authentication: 'x25519', ttl: 30 },
+      originalTunnel: {},
+      config: {
+        id: '',
+        name: 'Legacy Draft',
+        mode: 'online',
+        address: '',
+        port: '443',
+        listenPort: '443',
+        protocol: 'vless',
+        transport: 'tcp',
+        security: 'tls',
+        flow: '',
+        enc: '',
+        cert: DEMO_CERT,
+        key: DEMO_KEY,
+        ca: '',
+        listen: '0.0.0.0',
+        dest: '',
+        privateKey: '',
+        shortIDs: '',
+        names: '',
+        password: 'tsubasa-secret-key-43chars-example-01234567',
+      },
+    },
+    {
+      id: 'ts-existing',
+      name: 'Existing Obfs',
+      enabled: true,
+      endpointMode: 'inherit',
+      customEndpoints: [],
+      options: { mode: 'random', authentication: 'x25519', ttl: 30 },
+      originalTunnel: {},
+      config: {
+        id: '',
+        name: 'Existing Obfs',
+        mode: 'online',
+        address: '',
+        port: '8443',
+        listenPort: '8443',
+        protocol: 'tsubasa',
+        transport: 'quic',
+        security: 'tls',
+        flow: '',
+        enc: '',
+        cert: '',
+        key: '',
+        ca: '',
+        listen: '0.0.0.0',
+        dest: '',
+        privateKey: '',
+        shortIDs: '',
+        names: '',
+        password: 'tsubasa-secret-key-43chars-example-01234567',
+        tsubasaLook: 'obfs',
+        tsubasaObfsPrefix: 'tls',
+        tsubasaLookDomain: '',
+        tsubasaFallbackSite: '',
+        tsubasaPortCount: 4,
+        tsubasaPaths: 2,
+        tsubasaFec: false,
+        tsubasaMaxRate: '200Mbps',
+      },
+    },
+  ]
+
+  const restored = payload.backfillTunnelDraftEntries(preUpgrade)
+  assert.equal(restored[0].config.tsubasaLook, 'quic')
+  assert.equal(restored[0].config.tsubasaObfsPrefix, 'plain')
+  assert.equal(restored[0].config.tsubasaLookDomain, '')
+  assert.equal(restored[0].config.tsubasaFallbackSite, '')
+  assert.equal(restored[0].config.tsubasaPortCount, 1)
+  assert.equal(restored[0].config.tsubasaPaths, 0)
+  assert.equal(restored[0].config.tsubasaFec, true)
+  assert.equal(restored[0].config.tsubasaMaxRate, '')
+
+  // Existing explicit values are preserved intact
+  assert.equal(restored[1].config.tsubasaLook, 'obfs')
+  assert.equal(restored[1].config.tsubasaObfsPrefix, 'tls')
+  assert.equal(restored[1].config.tsubasaPortCount, 4)
+  assert.equal(restored[1].config.tsubasaPaths, 2)
+  assert.equal(restored[1].config.tsubasaFec, false)
+  assert.equal(restored[1].config.tsubasaMaxRate, '200Mbps')
+
+  // Switching pre-upgrade draft to Tsubasa must validate cleanly rather than throw TypeError on undefined.trim()
+  restored[0].config.protocol = 'tsubasa'
+  restored[0].config.transport = 'quic'
+  const meta = { id: '', name: 'Restored GW', mode: 'online', address: '', port: '443' }
+  const endpoints = [{ id: 'ep1', name: 'Primary', host: 'gw.example.com', port: 443, enabled: true }]
+  assert.throws(
+    () => payload.buildMultiNodeSavePayload('server', meta, endpoints, [restored[0]]),
+    /look_domain/,
+  )
 })

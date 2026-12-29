@@ -3582,6 +3582,42 @@ type Hy2UdpRouteMap = Arc<
     >,
 >;
 
+type TsubasaUdpRouteMap = Arc<
+    Mutex<
+        HashMap<
+            (String, u32),
+            (
+                SocketAddr,
+                Arc<tokio::net::UdpSocket>,
+                String,
+                Arc<MappingTraffic>,
+                LiveLimiter,
+            ),
+        >,
+    >,
+>;
+
+async fn forward_tsubasa_udp_datagram(
+    udp_routes: &TsubasaUdpRouteMap,
+    binding_id: &str,
+    sid: u32,
+    payload: &[u8],
+) -> bool {
+    let route = udp_routes
+        .lock()
+        .unwrap()
+        .get(&(binding_id.to_string(), sid))
+        .cloned();
+    if let Some((peer_sa, sock, _mid, t_cnt, dn_lim)) = route {
+        dn_lim.wait(payload.len()).await;
+        t_cnt.add(0, payload.len());
+        let _ = sock.send_to(payload, peer_sa).await;
+        true
+    } else {
+        false
+    }
+}
+
 struct ServerMappingHandle {
     listen_key: (String, i64, String, u8),
     route: Arc<parking_lot::RwLock<Mapping>>,
@@ -3618,7 +3654,7 @@ struct ServerRuntime {
     hy2_sessions: Arc<Mutex<HashMap<String, Vec<Arc<hysteria2::Hy2ServerSession>>>>>,
     hy2_udp_routes: Hy2UdpRouteMap,
     tsubasa_sessions: Arc<Mutex<HashMap<String, Vec<Arc<tsubasa::session::TsubasaServerSession>>>>>,
-    tsubasa_udp_routes: Hy2UdpRouteMap,
+    tsubasa_udp_routes: TsubasaUdpRouteMap,
     app_req_seq: Arc<AtomicU32>,
     hy2_udp_sid_seq: Arc<AtomicU32>,
     tsubasa_udp_sid_seq: Arc<AtomicU32>,
@@ -5058,12 +5094,13 @@ fn start_server_transport(
                                             dg_res = dgram_sess.recv_datagram() => {
                                                 let Ok(dg) = dg_res else { break };
                                                 if let Some((sid, _addr, payload)) = defrag.push(&dg) {
-                                                    let route = udp_routes.lock().unwrap().get(&sid).cloned();
-                                                    if let Some((peer_sa, sock, _mid, t_cnt, dn_lim)) = route {
-                                                        dn_lim.wait(payload.len()).await;
-                                                        t_cnt.add(0, payload.len());
-                                                        let _ = sock.send_to(&payload, peer_sa).await;
-                                                    }
+                                                    let _ = forward_tsubasa_udp_datagram(
+                                                        &udp_routes,
+                                                        &dgram_sess.binding.id,
+                                                        sid,
+                                                        &payload,
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                         }
@@ -5662,8 +5699,12 @@ fn start_server_mapping(
                                     }
                                     if !peer_ts_sids.is_empty() {
                                         let mut trg = ts_routes_u.lock().unwrap();
-                                        for (_, (sid, _)) in peer_ts_sids.drain() {
-                                            trg.remove(&sid);
+                                        if let Some((ref old_bid, _, _, _, _)) = last_target {
+                                            for (_, (sid, _)) in peer_ts_sids.drain() {
+                                                trg.remove(&(old_bid.clone(), sid));
+                                            }
+                                        } else {
+                                            peer_ts_sids.clear();
                                         }
                                     }
                                     last_target = Some(cur_t);
@@ -5768,7 +5809,7 @@ fn start_server_mapping(
                                         if !expired_sids.is_empty() {
                                             let mut rg = ts_routes_u.lock().unwrap();
                                             for sid in expired_sids {
-                                                rg.remove(&sid);
+                                                rg.remove(&(cur_bid.clone(), sid));
                                             }
                                         }
                                     }
@@ -5789,7 +5830,7 @@ fn start_server_mapping(
                                             }
                                             peer_ts_sids.insert(peer_addr, (sid, now_inst));
                                             ts_routes_u.lock().unwrap().insert(
-                                                sid,
+                                                (cur_bid.clone(), sid),
                                                 (
                                                     peer_addr,
                                                     udp_sock.clone(),
@@ -13332,5 +13373,52 @@ mod tests {
         let _ = cli_rt.close();
         let _ = srv_rt.close();
         ssh_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tsubasa_udp_route_drops_cross_binding_sid_spoof() {
+        let visitor_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let visitor_b_addr = visitor_b.local_addr().unwrap();
+        let mapping_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let traffic_b = MappingTraffic::new(true);
+        let limiter_b = BandwidthLimiter::new(0);
+        let routes: TsubasaUdpRouteMap = Arc::new(Mutex::new(HashMap::new()));
+        let sid = 7u32;
+        routes.lock().unwrap().insert(
+            ("binding-b".to_string(), sid),
+            (
+                visitor_b_addr,
+                mapping_sock,
+                "map-b".to_string(),
+                traffic_b.clone(),
+                limiter_b,
+            ),
+        );
+
+        let delivered_spoof =
+            forward_tsubasa_udp_datagram(&routes, "binding-a", sid, b"spoofed").await;
+        assert!(
+            !delivered_spoof,
+            "datagram from binding-a must never match binding-b's UDP route sid"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), visitor_b.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "visitor-b must not receive spoofed UDP reply from binding-a"
+        );
+        assert_eq!(traffic_b.down.load(Ordering::Relaxed), 0);
+
+        let delivered_legit =
+            forward_tsubasa_udp_datagram(&routes, "binding-b", sid, b"legit").await;
+        assert!(delivered_legit, "datagram from binding-b must forward to visitor-b");
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), visitor_b.recv_from(&mut buf))
+                .await
+                .expect("expected legit UDP reply")
+                .unwrap();
+        assert_eq!(&buf[..n], b"legit");
+        assert_eq!(traffic_b.down.load(Ordering::Relaxed), 5);
     }
 }

@@ -385,6 +385,39 @@ function tunnelConfigToNodeDraft(
   return { draft, options }
 }
 
+export const TSUBASA_DRAFT_DEFAULTS = {
+  tsubasaLook: 'quic' as const,
+  tsubasaObfsPrefix: 'plain' as const,
+  tsubasaLookDomain: '',
+  tsubasaFallbackSite: '',
+  tsubasaPortCount: 1,
+  tsubasaPaths: 0,
+  tsubasaFec: true,
+  tsubasaMaxRate: '',
+}
+
+export function backfillTunnelDraftEntries(entries: TunnelDraftEntry[]): TunnelDraftEntry[] {
+  return entries.map((entry) => {
+    const cfg = (entry?.config ?? {}) as Partial<NodeDraft>
+    return {
+      ...entry,
+      config: {
+        ...TSUBASA_DRAFT_DEFAULTS,
+        ...cfg,
+        tsubasaLook: cfg.tsubasaLook === 'obfs' || cfg.tsubasaLook === 'quic' ? cfg.tsubasaLook : 'quic',
+        tsubasaObfsPrefix: cfg.tsubasaObfsPrefix === 'tls' || cfg.tsubasaObfsPrefix === 'plain' ? cfg.tsubasaObfsPrefix : 'plain',
+        tsubasaLookDomain: typeof cfg.tsubasaLookDomain === 'string' ? cfg.tsubasaLookDomain : '',
+        tsubasaFallbackSite: typeof cfg.tsubasaFallbackSite === 'string' ? cfg.tsubasaFallbackSite : '',
+        tsubasaPortCount:
+          typeof cfg.tsubasaPortCount === 'number' && Number.isFinite(cfg.tsubasaPortCount) ? cfg.tsubasaPortCount : 1,
+        tsubasaPaths: typeof cfg.tsubasaPaths === 'number' && Number.isFinite(cfg.tsubasaPaths) ? cfg.tsubasaPaths : 0,
+        tsubasaFec: typeof cfg.tsubasaFec === 'boolean' ? cfg.tsubasaFec : true,
+        tsubasaMaxRate: typeof cfg.tsubasaMaxRate === 'string' ? cfg.tsubasaMaxRate : '',
+      } as NodeDraft,
+    }
+  })
+}
+
 export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
   draft: NodeDraft
   endpoints: ConnectEndpoint[]
@@ -774,7 +807,6 @@ function buildSingleTunnelConfig(
       throw new Error(`Tsubasa 监听端口范围 :${listenPort}–${listenPort + portCount - 1} 超出 65535 上限。`)
     }
     for (const ep of workingEndpoints) {
-      if (!ep.enabled) continue
       const epPort = Number(ep.port)
       if (Number.isInteger(epPort) && epPort > 0 && epPort + portCount - 1 > 65535) {
         throw new Error(`Tsubasa 连接入口「${ep.name}」端口范围 :${epPort}–${epPort + portCount - 1} 超出 65535 上限。`)

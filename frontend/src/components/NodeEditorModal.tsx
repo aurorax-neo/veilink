@@ -3,6 +3,7 @@ import { Plus, Sparkles, Trash2, Upload } from 'lucide-react'
 import { api } from '../api'
 import { endpoint as formatEndpoint, listenOverlap, PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
 import {
+  backfillTunnelDraftEntries,
   buildMultiNodeSavePayload,
   createNewTunnelDraftEntry,
   effectiveXhttpMode,
@@ -144,7 +145,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       if (parsed?.meta) setMeta(parsed.meta)
       if (Array.isArray(parsed?.sharedEndpoints) && parsed.sharedEndpoints.length) setSharedEndpoints(parsed.sharedEndpoints)
       if (Array.isArray(parsed?.tunnels) && parsed.tunnels.length) {
-        setTunnels(parsed.tunnels)
+        setTunnels(backfillTunnelDraftEntries(parsed.tunnels))
         setActiveIdx(0)
       }
       setHasSavedDraft(false)

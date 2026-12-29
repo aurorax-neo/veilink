@@ -1700,6 +1700,8 @@ impl QuicDataShaper {
 // RFC 9000 <= 3x Anti-Amplification ProbeRelay
 // ---------------------------------------------------------------------------
 
+type ProbeFlowKey = (SocketAddr, Option<SocketAddr>);
+
 struct ProbeFlow {
     upstream: Arc<UdpSocket>,
     reader: JoinHandle<()>,
@@ -1776,29 +1778,59 @@ impl ProbeFlow {
 }
 
 pub struct ProbeRelay {
-    fallback: Option<SocketAddr>,
-    reply_sock: Arc<UdpSocket>,
-    flows: Arc<Mutex<HashMap<SocketAddr, ProbeFlow>>>,
+    fallback: Arc<parking_lot::RwLock<Option<SocketAddr>>>,
+    default_reply_sock: Option<Arc<UdpSocket>>,
+    flows: Arc<Mutex<HashMap<ProbeFlowKey, ProbeFlow>>>,
 }
 
 impl ProbeRelay {
     pub fn new(fallback: Option<SocketAddr>, reply_sock: Arc<UdpSocket>) -> Self {
         Self {
-            fallback,
-            reply_sock,
+            fallback: Arc::new(parking_lot::RwLock::new(fallback)),
+            default_reply_sock: Some(reply_sock),
             flows: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    pub fn new_shared(fallback: Option<SocketAddr>) -> Self {
+        Self {
+            fallback: Arc::new(parking_lot::RwLock::new(fallback)),
+            default_reply_sock: None,
+            flows: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_fallback(&self, addr: Option<SocketAddr>) {
+        *self.fallback.write() = addr;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flow_count(&self) -> usize {
+        self.flows.lock().unwrap().len()
+    }
+
     pub async fn forward(&self, peer_addr: SocketAddr, dgram: &[u8]) {
-        let Some(fallback) = self.fallback else {
+        let Some(ref reply_sock) = self.default_reply_sock else {
             return;
         };
+        self.forward_with_sock(peer_addr, dgram, reply_sock).await;
+    }
+
+    pub async fn forward_with_sock(
+        &self,
+        peer_addr: SocketAddr,
+        dgram: &[u8],
+        reply_sock: &Arc<UdpSocket>,
+    ) {
+        let Some(fallback) = *self.fallback.read() else {
+            return;
+        };
+        let key: ProbeFlowKey = (peer_addr, reply_sock.local_addr().ok());
 
         let existing = {
             let mut flows = self.flows.lock().unwrap();
             flows.retain(|_, f| f.last_seen.elapsed() < PROBE_IDLE_TIMEOUT);
-            if flows.contains_key(&peer_addr) {
+            if flows.contains_key(&key) {
                 true
             } else if flows.len() >= PROBE_MAX_FLOWS {
                 return;
@@ -1827,7 +1859,7 @@ impl ProbeRelay {
         let (upstream, to_flush) = {
             let mut flows = self.flows.lock().unwrap();
             flows.retain(|_, f| f.last_seen.elapsed() < PROBE_IDLE_TIMEOUT);
-            if !flows.contains_key(&peer_addr) {
+            if !flows.contains_key(&key) {
                 let Some(upstream) = new_upstream else {
                     return;
                 };
@@ -1836,12 +1868,13 @@ impl ProbeRelay {
                 }
                 let reader = spawn_probe_reader(
                     Arc::downgrade(&self.flows),
+                    key,
                     upstream.clone(),
-                    self.reply_sock.clone(),
+                    reply_sock.clone(),
                     peer_addr,
                 );
                 flows.insert(
-                    peer_addr,
+                    key,
                     ProbeFlow {
                         upstream,
                         reader,
@@ -1857,7 +1890,7 @@ impl ProbeRelay {
                 );
             }
 
-            let flow = flows.get_mut(&peer_addr).unwrap();
+            let flow = flows.get_mut(&key).unwrap();
             flow.last_seen = Instant::now();
             flow.received_bytes = flow.received_bytes.saturating_add(dgram.len());
 
@@ -1880,14 +1913,15 @@ impl ProbeRelay {
 
         // Flush held datagrams before forwarding the triggering packet to preserve reply order.
         for pkt in to_flush {
-            let _ = self.reply_sock.send_to(&pkt, peer_addr).await;
+            let _ = reply_sock.send_to(&pkt, peer_addr).await;
         }
         let _ = upstream.send(dgram).await;
     }
 }
 
 fn spawn_probe_reader(
-    flows_weak: Weak<Mutex<HashMap<SocketAddr, ProbeFlow>>>,
+    flows_weak: Weak<Mutex<HashMap<ProbeFlowKey, ProbeFlow>>>,
+    key: ProbeFlowKey,
     upstream: Arc<UdpSocket>,
     reply_sock: Arc<UdpSocket>,
     peer_addr: SocketAddr,
@@ -1900,7 +1934,7 @@ fn spawn_probe_reader(
                     break;
                 };
                 let mut flows = flows_arc.lock().unwrap();
-                let Some(flow) = flows.get(&peer_addr) else {
+                let Some(flow) = flows.get(&key) else {
                     break;
                 };
                 if !Arc::ptr_eq(&flow.upstream, &upstream) {
@@ -1908,7 +1942,7 @@ fn spawn_probe_reader(
                 }
                 let elapsed = flow.last_seen.elapsed();
                 if elapsed >= PROBE_IDLE_TIMEOUT {
-                    flows.remove(&peer_addr);
+                    flows.remove(&key);
                     break;
                 }
                 PROBE_IDLE_TIMEOUT - elapsed
@@ -1921,10 +1955,10 @@ fn spawn_probe_reader(
                     if let Some(flows_arc) = flows_weak.upgrade() {
                         let mut flows = flows_arc.lock().unwrap();
                         if flows
-                            .get(&peer_addr)
+                            .get(&key)
                             .is_some_and(|f| Arc::ptr_eq(&f.upstream, &upstream))
                         {
-                            flows.remove(&peer_addr);
+                            flows.remove(&key);
                         }
                     }
                     break;
@@ -1932,11 +1966,11 @@ fn spawn_probe_reader(
                 Err(_) => {
                     if let Some(flows_arc) = flows_weak.upgrade() {
                         let mut flows = flows_arc.lock().unwrap();
-                        if flows.get(&peer_addr).is_some_and(|f| {
+                        if flows.get(&key).is_some_and(|f| {
                             Arc::ptr_eq(&f.upstream, &upstream)
                                 && f.last_seen.elapsed() >= PROBE_IDLE_TIMEOUT
                         }) {
-                            flows.remove(&peer_addr);
+                            flows.remove(&key);
                             break;
                         }
                     } else {
@@ -1952,7 +1986,7 @@ fn spawn_probe_reader(
                     break;
                 };
                 let mut flows = flows_arc.lock().unwrap();
-                let Some(flow) = flows.get_mut(&peer_addr) else {
+                let Some(flow) = flows.get_mut(&key) else {
                     break;
                 };
                 if !Arc::ptr_eq(&flow.upstream, &upstream) {
@@ -2325,15 +2359,16 @@ mod tests {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
         let upstream_addr = upstream.local_addr().unwrap();
         let reply_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind listener"));
-        let relay = ProbeRelay::new(Some(upstream_addr), reply_sock);
+        let relay = ProbeRelay::new(Some(upstream_addr), reply_sock.clone());
         let prober_addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let flow_key = (prober_addr, reply_sock.local_addr().ok());
 
         // Single 400B Initial gives a 1,200B unvalidated budget; upstream will send 70 x 1,200B
         // covering forwarded (1st), held (up to 64 KiB), and dropped (> 64 KiB) packets.
         let initial = make_long_header_initial(&[0xaa; 8], &[], 400);
         relay.forward(prober_addr, &initial).await;
 
-        let t0 = relay.flows.lock().unwrap().get(&prober_addr).unwrap().last_seen;
+        let t0 = relay.flows.lock().unwrap().get(&flow_key).unwrap().last_seen;
         tokio::time::sleep(Duration::from_millis(60)).await;
 
         let mut buf = [0u8; 2048];
@@ -2348,7 +2383,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
             let flows = relay.flows.lock().unwrap();
-            let flow = flows.get(&prober_addr).expect("flow still present before timeout");
+            let flow = flows.get(&flow_key).expect("flow still present before timeout");
             assert!(!flow.validated);
             assert_eq!(flow.sent_bytes, 1200);
             assert!(flow.held_bytes <= PROBE_MAX_HELD_BYTES);
@@ -2358,13 +2393,13 @@ mod tests {
         // Once idle lifetime elapses, the next unvalidated upstream packet evicts the flow.
         {
             let mut flows = relay.flows.lock().unwrap();
-            flows.get_mut(&prober_addr).unwrap().last_seen =
+            flows.get_mut(&flow_key).unwrap().last_seen =
                 Instant::now() - PROBE_IDLE_TIMEOUT - Duration::from_secs(1);
         }
         let resp = make_long_header_initial(&[], &s_cid, 1200);
         upstream.send_to(&resp, relay_ep).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(!relay.flows.lock().unwrap().contains_key(&prober_addr));
+        assert!(!relay.flows.lock().unwrap().contains_key(&flow_key));
     }
 
     #[tokio::test]
@@ -2468,5 +2503,141 @@ mod tests {
         let mut buf = [0u8; 2048];
         let res = tokio::time::timeout(Duration::from_millis(150), prober.recv_from(&mut buf)).await;
         assert!(res.is_err(), "expected silent drop with 0 bytes sent");
+    }
+
+    #[tokio::test]
+    async fn shared_probe_relay_routes_per_port_and_shares_flow_cap() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream.local_addr().unwrap();
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind sock_a"));
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind sock_b"));
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let (keep_tx, mut keep_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let s_cid: [u8; 8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+            for _ in 0..2 {
+                let (_, relay_ep) =
+                    tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+                        .await
+                        .expect("upstream recv timeout")
+                        .unwrap();
+                let resp = make_long_header_initial(&[], &s_cid, 600);
+                upstream.send_to(&resp, relay_ep).await.unwrap();
+            }
+            // Keep upstream socket bound while filling PROBE_MAX_FLOWS so ICMP ECONNREFUSED does not evict flows.
+            loop {
+                tokio::select! {
+                    _ = &mut keep_rx => break,
+                    res = upstream.recv_from(&mut buf) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let relay = ProbeRelay::new_shared(Some(upstream_addr));
+        let prober_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober_a");
+        let prober_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober_b");
+        let probe_pkt = make_long_header_initial(&[0xaa; 8], &[], 400);
+
+        relay
+            .forward_with_sock(prober_a.local_addr().unwrap(), &probe_pkt, &sock_a)
+            .await;
+        relay
+            .forward_with_sock(prober_b.local_addr().unwrap(), &probe_pkt, &sock_b)
+            .await;
+
+        let mut buf = [0u8; 2048];
+        let (na, from_a) =
+            tokio::time::timeout(Duration::from_secs(2), prober_a.recv_from(&mut buf))
+                .await
+                .expect("prober_a reply timeout")
+                .unwrap();
+        assert_eq!(na, 600);
+        assert_eq!(from_a, addr_a, "reply for port A must originate from sock_a");
+
+        let (nb, from_b) =
+            tokio::time::timeout(Duration::from_secs(2), prober_b.recv_from(&mut buf))
+                .await
+                .expect("prober_b reply timeout")
+                .unwrap();
+        assert_eq!(nb, 600);
+        assert_eq!(from_b, addr_b, "reply for port B must originate from sock_b");
+
+        // Fill the single shared PROBE_MAX_FLOWS cap using sock_a, then confirm sock_b cannot add another flow.
+        let before = relay.flow_count();
+        let remaining = PROBE_MAX_FLOWS.saturating_sub(before);
+        for i in 0..remaining {
+            let ip = std::net::Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            let port = 20000 + (i % 40000) as u16;
+            relay
+                .forward_with_sock(SocketAddr::from((ip, port)), &probe_pkt, &sock_a)
+                .await;
+        }
+        assert_eq!(relay.flow_count(), PROBE_MAX_FLOWS);
+        let overflow_peer: SocketAddr = "10.9.9.9:33333".parse().unwrap();
+        relay
+            .forward_with_sock(overflow_peer, &probe_pkt, &sock_b)
+            .await;
+        assert_eq!(
+            relay.flow_count(),
+            PROBE_MAX_FLOWS,
+            "second port must share the single PROBE_MAX_FLOWS cap"
+        );
+        let _ = keep_tx.send(());
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_relay_set_fallback_dynamically_activates_forwarding() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream.local_addr().unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind listener"));
+        let prober = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober");
+        let prober_addr = prober.local_addr().unwrap();
+        let probe_pkt = make_long_header_initial(&[0xcc; 8], &[], 400);
+
+        let relay = ProbeRelay::new_shared(None);
+        relay.forward_with_sock(prober_addr, &probe_pkt, &sock).await;
+        let mut buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), upstream.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "fallback=None must silently drop without forwarding"
+        );
+
+        relay.set_fallback(Some(upstream_addr));
+        relay.forward_with_sock(prober_addr, &probe_pkt, &sock).await;
+        let (n, relay_ep) =
+            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+                .await
+                .expect("expected forwarded packet after set_fallback(Some)")
+                .unwrap();
+        assert_eq!(n, 400);
+        let s_cid: [u8; 8] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+        let resp = make_long_header_initial(&[], &s_cid, 500);
+        upstream.send_to(&resp, relay_ep).await.unwrap();
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), prober.recv_from(&mut buf))
+            .await
+            .expect("expected reply after dynamic fallback activation")
+            .unwrap();
+        assert_eq!(rn, 500);
+
+        // Clearing fallback stops new flows from forwarding.
+        relay.set_fallback(None);
+        let prober2: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+        relay.forward_with_sock(prober2, &probe_pkt, &sock).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), upstream.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "after set_fallback(None), new flows must be silently dropped"
+        );
     }
 }
