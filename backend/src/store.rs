@@ -2581,10 +2581,26 @@ fn validate_connect_endpoints(n: &Node) -> Result<(), StoreError> {
 }
 
 pub(crate) fn tunnel_transport_net(t: &LocalTLS) -> &'static str {
-    if t.hysteria2.enabled() || (t.xhttp.enabled() && t.xhttp.http_version == "3") {
+    if t.hysteria2.enabled()
+        || t.tsubasa.enabled()
+        || (t.xhttp.enabled() && t.xhttp.http_version == "3")
+    {
         "udp"
     } else {
         "tcp"
+    }
+}
+
+pub(crate) fn tunnel_port_range(t: &LocalTLS) -> (i64, i64) {
+    let start = t.listen_port;
+    if start <= 0 {
+        return (0, 0);
+    }
+    if t.tsubasa.enabled() {
+        let count = i64::from(t.tsubasa.effective_port_count());
+        (start, start.saturating_add(count - 1))
+    } else {
+        (start, start)
     }
 }
 
@@ -2730,11 +2746,14 @@ fn check_same_gateway_tunnel_overlaps(tunnels: &[TunnelEntry]) -> Result<(), Sto
         let a = active[i];
         let a_net = tunnel_transport_net(&a.tunnel);
         let a_host = listen_host_for_store(&a.tunnel.listen_host);
+        let (a0, a1) = tunnel_port_range(&a.tunnel);
         for b in active.iter().skip(i + 1) {
             let b_net = tunnel_transport_net(&b.tunnel);
             let b_host = listen_host_for_store(&b.tunnel.listen_host);
+            let (b0, b1) = tunnel_port_range(&b.tunnel);
             if a_net == b_net
-                && a.tunnel.listen_port == b.tunnel.listen_port
+                && a0 <= b1
+                && b0 <= a1
                 && listen_overlap(a_host, b_host)
             {
                 return Err(StoreError::Invalid(String::new()));
@@ -2991,8 +3010,10 @@ fn validate_state(st: &State) -> Result<(), StoreError> {
                 }
                 let transport_net = tunnel_transport_net(&entry.tunnel);
                 let transport_host = listen_host_for_store(&entry.tunnel.listen_host);
+                let (p0, p1) = tunnel_port_range(&entry.tunnel);
                 if m_net == transport_net
-                    && m.listen_port == entry.tunnel.listen_port
+                    && m.listen_port >= p0
+                    && m.listen_port <= p1
                     && listen_overlap(&m.listen_host, transport_host)
                 {
                     return Err(StoreError::Invalid(String::new()));
@@ -3054,7 +3075,8 @@ pub fn validate_tunnel(role: &str, local: &LocalTLS) -> Result<(), StoreError> {
             || local.listen_port != 0
             || !local.reality.private_key.is_empty()
             || !local.reality.dest.is_empty()
-            || !local.reality.short_ids.is_empty())
+            || !local.reality.short_ids.is_empty()
+            || !local.tsubasa.fallback_site.is_empty())
     {
         return Err(StoreError::Invalid(String::new()));
     }
@@ -3164,6 +3186,17 @@ fn client_template(server: &Node) -> Result<Option<LocalTLS>, StoreError> {
         }
     }
     validate_tunnel("server", &server.tunnel)?;
+    if server.tunnel.tsubasa.enabled() {
+        let eff_count = i64::from(server.tunnel.tsubasa.effective_port_count());
+        if server.port > 0 && server.port + eff_count - 1 > 65535 {
+            return Err(StoreError::Invalid(String::new()));
+        }
+        for ep in connect_endpoints(server) {
+            if ep.port > 0 && ep.port + eff_count - 1 > 65535 {
+                return Err(StoreError::Invalid(String::new()));
+            }
+        }
+    }
     let derived = tunnel::derive_client_tunnel(&LocalTLS::default(), &server.tunnel, server)
         .map_err(|_| StoreError::Invalid(String::new()))?;
     if !server.tunnel.reality.private_key.is_empty()
@@ -3894,5 +3927,558 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tsubasa_default_omitted_in_mixed_version_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("veilink.db");
+        let key_path = dir.path().join("veilink.key");
+        let store = Store::open(db.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+
+        let (priv_k, _) = crate::tunnel::generate_x25519().unwrap();
+        let reality_tun = LocalTLS {
+            protocol: "vless".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            reality: crate::model::Reality {
+                dest: "www.microsoft.com:443".to_string(),
+                private_key: priv_k,
+                short_ids: "01020304".to_string(),
+                server_names: "www.microsoft.com".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tsubasa_tun = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            tsubasa: crate::model::Tsubasa {
+                password: "tsubasa-test-password-0123456789abcdef".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cloudflare.com".to_string(),
+                fallback_site: "cloudflare.com:443".to_string(),
+                port_count: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let srv = store
+            .save_node(Node {
+                name: "Mixed-GW".to_string(),
+                role: "server".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: 443,
+                tunnels: vec![
+                    TunnelEntry {
+                        id: "primary".to_string(),
+                        name: "REALITY".to_string(),
+                        enabled: true,
+                        tunnel: reality_tun,
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "tsubasa".to_string(),
+                        name: "Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: tsubasa_tun.clone(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let cli_a = store
+            .save_node(Node {
+                name: "Cli-REALITY".to_string(),
+                role: "client".to_string(),
+                mode: "offline".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let cli_b = store
+            .save_node(Node {
+                name: "Cli-Tsubasa".to_string(),
+                role: "client".to_string(),
+                mode: "offline".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .save_mapping(Mapping {
+                name: "ssh-reality".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli_a.id.clone(),
+                tunnel_id: "primary".to_string(),
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 10022,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 22,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .save_mapping(Mapping {
+                name: "app-tsubasa".to_string(),
+                server_id: srv.id.clone(),
+                client_id: cli_b.id.clone(),
+                tunnel_id: "tsubasa".to_string(),
+                listen_host: "0.0.0.0".to_string(),
+                listen_port: 10080,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 8080,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (snap_a, _) = store.export_offline_snapshot(&cli_a.id).unwrap();
+        let snap_a_json = serde_json::to_string(&snap_a).unwrap();
+        assert!(
+            !snap_a_json.contains("tsubasa"),
+            "client A snapshot must omit default tsubasa entirely, got: {snap_a_json}"
+        );
+
+        let (snap_b, _) = store.export_offline_snapshot(&cli_b.id).unwrap();
+        assert_eq!(snap_b.nodes.len(), 1);
+        assert_eq!(snap_b.nodes[0].tunnels.len(), 1);
+        let ct = &snap_b.nodes[0].tunnels[0].tunnel;
+        assert!(snap_b.nodes[0].tunnels[0].client_tunnel.is_none());
+        assert_eq!(ct.tsubasa.password, "tsubasa-test-password-0123456789abcdef");
+        assert_eq!(ct.tsubasa.look_domain, "cloudflare.com");
+        assert_eq!(ct.tsubasa.port_count, 4);
+        assert_eq!(ct.tsubasa.fallback_site, "");
+
+        let peer = crate::model::public_peer_tunnel(&tsubasa_tun, &srv);
+        assert!(peer.tsubasa.is_default());
+        let peer2 = crate::tunnel::public_peer_tunnel(&tsubasa_tun, &srv).unwrap();
+        assert!(peer2.tsubasa.is_default());
+    }
+
+    #[test]
+    fn tsubasa_port_range_overlap_and_tcp_udp_coexistence() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("veilink.db");
+        let key_path = dir.path().join("veilink.key");
+        let store = Store::open(db.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, "Test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::default();
+        leaf_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let (priv_k, _) = crate::tunnel::generate_x25519().unwrap();
+        let reality_tun = LocalTLS {
+            protocol: "vless".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            reality: crate::model::Reality {
+                dest: "www.microsoft.com:443".to_string(),
+                private_key: priv_k,
+                short_ids: "01020304".to_string(),
+                server_names: "www.microsoft.com".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tsubasa_tun = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            tsubasa: crate::model::Tsubasa {
+                password: "tsubasa-overlap-password".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cloudflare.com".to_string(),
+                port_count: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(tunnel_port_range(&tsubasa_tun), (443, 446));
+        assert_eq!(tunnel_transport_net(&tsubasa_tun), "udp");
+        assert_eq!(tunnel_port_range(&reality_tun), (443, 443));
+        assert_eq!(
+            tunnel_port_range(&LocalTLS {
+                listen_port: 0,
+                ..tsubasa_tun.clone()
+            }),
+            (0, 0)
+        );
+        assert_eq!(
+            tunnel_port_range(&LocalTLS {
+                tsubasa: crate::model::Tsubasa {
+                    port_count: 0,
+                    ..tsubasa_tun.tsubasa.clone()
+                },
+                ..tsubasa_tun.clone()
+            }),
+            (443, 443)
+        );
+
+        let hy2_445 = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 445,
+            cert_pem: leaf_cert.pem(),
+            key_pem: leaf_key.serialize_pem(),
+            ca_pem: ca_cert.pem(),
+            hysteria2: crate::model::Hysteria2 {
+                password: "hy2-pass-overlap".to_string(),
+            },
+            ..Default::default()
+        };
+
+        // TCP :443 VLESS+REALITY + UDP :443..=446 Tsubasa -> succeeds
+        let srv = store
+            .save_node(Node {
+                name: "Coexist-GW".to_string(),
+                role: "server".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: 443,
+                tunnels: vec![
+                    TunnelEntry {
+                        id: "primary".to_string(),
+                        name: "REALITY".to_string(),
+                        enabled: true,
+                        tunnel: reality_tun.clone(),
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "tsubasa".to_string(),
+                        name: "Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: tsubasa_tun.clone(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // UDP :445 Hysteria2 + UDP :443..=446 Tsubasa -> fails validation (overlapping hosts)
+        for hy2_host in ["0.0.0.0", "127.0.0.1"] {
+            let mut hy2_conflict = hy2_445.clone();
+            hy2_conflict.listen_host = hy2_host.to_string();
+            let err = store.save_node(Node {
+                name: "Overlap-GW".to_string(),
+                role: "server".to_string(),
+                address: "127.0.0.1".to_string(),
+                port: 443,
+                tunnels: vec![
+                    TunnelEntry {
+                        id: "tsubasa".to_string(),
+                        name: "Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: tsubasa_tun.clone(),
+                        ..Default::default()
+                    },
+                    TunnelEntry {
+                        id: "hy2".to_string(),
+                        name: "HY2".to_string(),
+                        enabled: true,
+                        tunnel: hy2_conflict,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            assert!(
+                err.is_err(),
+                "UDP :445 Hysteria2 on {hy2_host} must conflict with UDP :443..=446 Tsubasa"
+            );
+        }
+
+        let cli = store
+            .save_node(Node {
+                name: "Cli-Map".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Enabled UDP Mapping on :446 -> fails validate_state
+        let udp_446 = store.save_mapping(Mapping {
+            name: "udp-446-collide".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            tunnel_id: "primary".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 446,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 5353,
+            network: "udp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(udp_446.is_err(), "UDP mapping on :446 must conflict with Tsubasa :443..=446");
+
+        // Enabled TCP Mapping on :446 -> succeeds
+        let tcp_446 = store.save_mapping(Mapping {
+            name: "tcp-446-ok".to_string(),
+            server_id: srv.id.clone(),
+            client_id: cli.id.clone(),
+            tunnel_id: "primary".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 446,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 8446,
+            network: "tcp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(tcp_446.is_ok(), "TCP mapping on :446 must coexist with UDP Tsubasa :443..=446");
+
+        // Overflow listen_port = 65534, port_count = 4 -> fails
+        let mut overflow_listen = tsubasa_tun.clone();
+        overflow_listen.listen_port = 65534;
+        assert!(
+            store
+                .save_node(Node {
+                    name: "Overflow-Listen".to_string(),
+                    role: "server".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    port: 443,
+                    tunnel: overflow_listen,
+                    ..Default::default()
+                })
+                .is_err(),
+            "listen_port=65534 with port_count=4 must fail validation"
+        );
+
+        // Overflow custom entry ConnectEndpoint { port: 65535 } with port_count = 2 -> fails
+        let mut ts_2 = tsubasa_tun.clone();
+        ts_2.tsubasa.port_count = 2;
+        assert!(
+            store
+                .save_node(Node {
+                    name: "Overflow-Entry-EP".to_string(),
+                    role: "server".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    port: 443,
+                    tunnels: vec![TunnelEntry {
+                        id: "tsubasa".to_string(),
+                        name: "Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: ts_2.clone(),
+                        connect_endpoints: vec![ConnectEndpoint {
+                            id: "ep1".to_string(),
+                            name: "EP1".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port: 65535,
+                            enabled: true,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .is_err(),
+            "entry ConnectEndpoint port=65535 with port_count=2 must fail validation"
+        );
+
+        // Overflow inherited gateway ConnectEndpoint { port: 65535 } (when listen_port == 0) with port_count = 2 -> fails
+        let mut ts_2_zero_listen = ts_2.clone();
+        ts_2_zero_listen.listen_port = 0;
+        assert!(
+            store
+                .save_node(Node {
+                    name: "Overflow-Inherited-EP".to_string(),
+                    role: "server".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    port: 443,
+                    connect_endpoints: vec![ConnectEndpoint {
+                        id: "gw-ep".to_string(),
+                        name: "GW".to_string(),
+                        host: "127.0.0.1".to_string(),
+                        port: 65535,
+                        enabled: true,
+                    }],
+                    tunnels: vec![TunnelEntry {
+                        id: "tsubasa".to_string(),
+                        name: "Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: ts_2_zero_listen,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .is_err(),
+            "inherited gateway ConnectEndpoint port=65535 with port_count=2 must fail validation"
+        );
+
+        // Overflow top-level node.port = 65535 on single-tunnel server with port_count = 2 -> fails
+        assert!(
+            store
+                .save_node(Node {
+                    name: "Overflow-Node-Port".to_string(),
+                    role: "server".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    port: 65535,
+                    tunnel: ts_2.clone(),
+                    ..Default::default()
+                })
+                .is_err(),
+            "node.port=65535 with port_count=2 must fail validation"
+        );
+    }
+
+    #[test]
+    fn tsubasa_config_exclusivity_and_fallback_parsing() {
+        use crate::model::Tsubasa;
+        use crate::tunnel::tsubasa::{parse_fallback_site, validate_tsubasa_config};
+
+        let base = |t: Tsubasa| LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 443,
+            tsubasa: t,
+            ..Default::default()
+        };
+        let valid_quic = || Tsubasa {
+            password: "pw-valid-secret".to_string(),
+            look: "quic".to_string(),
+            look_domain: "cloudflare.com".to_string(),
+            ..Default::default()
+        };
+
+        // Default helpers
+        let def = Tsubasa::default();
+        assert!(def.is_default());
+        assert!(!def.enabled());
+        assert_eq!(def.effective_look(), "obfs");
+        assert_eq!(def.effective_obfs_prefix(), "plain");
+        assert_eq!(def.effective_port_count(), 1);
+        assert_eq!(def.effective_paths(), 2);
+        assert!(def.effective_fec());
+        let implied_quic = Tsubasa {
+            look_domain: "cloudflare.com".to_string(),
+            port_count: 6,
+            fec: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(implied_quic.effective_look(), "quic");
+        assert_eq!(implied_quic.effective_port_count(), 6);
+        assert_eq!(implied_quic.effective_paths(), 4);
+        assert!(!implied_quic.effective_fec());
+
+        // Valid baseline
+        assert!(validate_tsubasa_config("server", &base(valid_quic())).is_ok());
+
+        // Raw bounds rejected BEFORE clamping
+        for bad_pc in [-1, 17] {
+            let mut t = valid_quic();
+            t.port_count = bad_pc;
+            assert!(
+                validate_tsubasa_config("server", &base(t)).is_err(),
+                "port_count={bad_pc} must be rejected"
+            );
+        }
+        for bad_paths in [-1, 17] {
+            let mut t = valid_quic();
+            t.paths = bad_paths;
+            assert!(
+                validate_tsubasa_config("server", &base(t)).is_err(),
+                "paths={bad_paths} must be rejected"
+            );
+        }
+
+        // Exclusivity rejections
+        let (priv_k, _) = crate::tunnel::generate_x25519().unwrap();
+        let mut with_reality = base(valid_quic());
+        with_reality.reality.private_key = priv_k;
+        assert!(validate_tsubasa_config("server", &with_reality).is_err());
+        assert!(crate::tunnel::check_exclusive("server", &with_reality).is_err());
+
+        let mut with_hy2 = base(valid_quic());
+        with_hy2.hysteria2.password = "hy2-pw".to_string();
+        assert!(validate_tsubasa_config("server", &with_hy2).is_err());
+
+        let mut with_xhttp = base(valid_quic());
+        with_xhttp.xhttp.path = "/x/".to_string();
+        assert!(validate_tsubasa_config("server", &with_xhttp).is_err());
+
+        let mut with_cert = base(valid_quic());
+        with_cert.cert_pem = "-----BEGIN CERTIFICATE-----\n".to_string();
+        assert!(validate_tsubasa_config("server", &with_cert).is_err());
+
+        let mut with_flow = base(valid_quic());
+        with_flow.flow = "xtls-rprx-vision".to_string();
+        assert!(validate_tsubasa_config("server", &with_flow).is_err());
+
+        let mut with_tls_sec = base(valid_quic());
+        with_tls_sec.transport_security = "tls".to_string();
+        assert!(validate_tsubasa_config("server", &with_tls_sec).is_err());
+
+        // look: "quic" domain validation
+        for bad_domain in ["", "Cloudflare.COM", "1.1.1.1", "cloudflare.com:443", "localhost"] {
+            let mut t = valid_quic();
+            t.look_domain = bad_domain.to_string();
+            assert!(
+                validate_tsubasa_config("server", &base(t)).is_err(),
+                "look_domain={bad_domain:?} must be rejected in quic mode"
+            );
+        }
+
+        // fallback_site parsing & acceptance
+        for (raw, expected) in [
+            ("", Some(("cloudflare.com".to_string(), 443))),
+            ("none", None),
+            ("cloudflare.com:443", Some(("cloudflare.com".to_string(), 443))),
+            ("1.1.1.1:443", Some(("1.1.1.1".to_string(), 443))),
+            (
+                "[2606:4700:4700::1111]:443",
+                Some(("2606:4700:4700::1111".to_string(), 443)),
+            ),
+        ] {
+            assert_eq!(parse_fallback_site(raw, "cloudflare.com").unwrap(), expected);
+            let mut t = valid_quic();
+            t.fallback_site = raw.to_string();
+            assert!(
+                validate_tsubasa_config("server", &base(t)).is_ok(),
+                "fallback_site={raw:?} must be accepted"
+            );
+        }
+        for bad_fb in [
+            "cloudflare.com",
+            "cloudflare.com:0",
+            "cloudflare.com:65536",
+            "[1.1.1.1]:443",
+            "cloudflare.com:+443",
+        ] {
+            assert!(
+                parse_fallback_site(bad_fb, "cloudflare.com").is_err(),
+                "fallback_site={bad_fb:?} must be rejected"
+            );
+        }
+
+        // Reject non-empty fallback_site on client template
+        let mut client_cfg = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            tsubasa: Tsubasa {
+                fallback_site: "cloudflare.com:443".to_string(),
+                ..valid_quic()
+            },
+            ..Default::default()
+        };
+        assert!(validate_tsubasa_config("client", &client_cfg).is_err());
+        assert!(crate::tunnel::validate_client_template(&client_cfg).is_err());
+        client_cfg.tsubasa.fallback_site.clear();
+        assert!(validate_tsubasa_config("client", &client_cfg).is_ok());
     }
 }

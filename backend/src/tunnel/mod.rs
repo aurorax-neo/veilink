@@ -27,6 +27,7 @@ pub mod mux_proto;
 pub mod quic_cc;
 pub mod reality;
 pub mod reality_hello;
+pub mod tsubasa;
 pub mod vision;
 pub mod vless_enc;
 pub mod xhttp;
@@ -143,7 +144,7 @@ fn split_tunnel_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
 use crate::logring::Ring;
 use crate::model::{
     self, bandwidth_bytes, Binding, ConnectEndpoint, Hysteria2, LocalTLS, Mapping, Node, Reality,
-    Snapshot, TunnelEntry, DEFAULT_TUNNEL_ID, MAX_SERVER_TUNNELS, XHTTP,
+    Snapshot, Tsubasa, TunnelEntry, DEFAULT_TUNNEL_ID, MAX_SERVER_TUNNELS, XHTTP,
 };
 
 type TunnelLogger = Option<(Arc<Ring>, String, String)>;
@@ -587,8 +588,12 @@ fn check_roots(ca_pem: &str) -> Result<(), String> {
 pub fn check_exclusive(role: &str, local: &LocalTLS) -> Result<(), String> {
     let reality = local.reality.enabled();
     let hy = local.hysteria2.enabled();
+    let ts = local.tsubasa.enabled();
     let certs =
         !local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty();
+    if ts || local.protocol == "tsubasa" || !local.tsubasa.is_default() {
+        tsubasa::validate_tsubasa_config(role, local)?;
+    }
     if reality && hy {
         return Err("REALITY and Hysteria2 cannot both be set".to_string());
     }
@@ -647,10 +652,16 @@ fn check_protocol(c: &LocalTLS) -> Result<(), String> {
             if c.hysteria2.enabled() {
                 return Err("vless cannot contain hysteria2 settings".to_string());
             }
+            if !c.tsubasa.is_default() {
+                return Err("vless cannot contain tsubasa settings".to_string());
+            }
         }
         "hysteria2" => {
             if !c.hysteria2.enabled() {
                 return Err("hysteria2 requires a password".to_string());
+            }
+            if !c.tsubasa.is_default() {
+                return Err("Hysteria2 and Tsubasa cannot both be set".to_string());
             }
             if c.reality.enabled() {
                 return Err("REALITY and Hysteria2 cannot both be set".to_string());
@@ -668,7 +679,10 @@ fn check_protocol(c: &LocalTLS) -> Result<(), String> {
                 return Err("Hysteria2 cannot use VLESS Encryption/decryption".to_string());
             }
         }
-        _ => return Err("protocol must be vless or hysteria2".to_string()),
+        "tsubasa" => {
+            tsubasa::validate_tsubasa_config("", c)?;
+        }
+        _ => return Err("protocol must be vless, hysteria2 or tsubasa".to_string()),
     }
     Ok(())
 }
@@ -1346,7 +1360,10 @@ pub fn check_transport_security(local: &LocalTLS) -> Result<(), String> {
 
 pub fn require_transport_security(local: &LocalTLS) -> Result<(), String> {
     check_transport_security(local)?;
-    if local.transport_security.is_empty() && !local.reality.enabled() && !local.hysteria2.enabled()
+    if local.transport_security.is_empty()
+        && !local.reality.enabled()
+        && !local.hysteria2.enabled()
+        && !local.tsubasa.enabled()
     {
         return Err("transport_security is required: tls or plain".to_string());
     }
@@ -1484,7 +1501,7 @@ fn parse_vless_key(raw: &str, client: bool) -> Result<Option<CryptSpec>, String>
 
 pub fn check_vless(role: &str, local: &LocalTLS) -> Result<(), String> {
     check_transport_security(local)?;
-    if local.effective_protocol() == "hysteria2" {
+    if local.effective_protocol() == "hysteria2" || local.effective_protocol() == "tsubasa" {
         return Ok(());
     }
     if role == "server" {
@@ -1799,6 +1816,9 @@ pub fn check_bootstrap(role: &str, local: &LocalTLS) -> Result<(), String> {
     check_vless(role, local)?;
     match role {
         "server" => {
+            if local.tsubasa.enabled() {
+                return Ok(());
+            }
             if local.reality.enabled() {
                 return check_reality_server(&local.reality, "");
             }
@@ -1854,6 +1874,7 @@ pub fn validate_client_template(result: &LocalTLS) -> Result<(), String> {
         || !result.reality.dest.is_empty()
         || !result.reality.short_ids.is_empty()
         || !result.reality.mldsa65_seed.is_empty()
+        || !result.tsubasa.fallback_site.is_empty()
     {
         return Err("client template contains server-only settings".to_string());
     }
@@ -1867,6 +1888,7 @@ pub fn public_peer_tunnel(server: &LocalTLS, node: &Node) -> Result<LocalTLS, St
     peer.cert_pem.clear();
     peer.key_pem.clear();
     peer.hysteria2 = Hysteria2::default();
+    peer.tsubasa = Tsubasa::default();
     Ok(peer)
 }
 

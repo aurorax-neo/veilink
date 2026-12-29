@@ -269,6 +269,8 @@ pub struct LocalTLS {
     pub hysteria2: Hysteria2,
     #[serde(default, skip_serializing_if = "XHTTP::is_default")]
     pub xhttp: XHTTP,
+    #[serde(default, skip_serializing_if = "Tsubasa::is_default")]
+    pub tsubasa: Tsubasa,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -652,6 +654,73 @@ impl Hysteria2 {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tsubasa {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub obfs_prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look_domain: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_site: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub port_count: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub paths: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub max_rate: String,
+}
+
+impl Tsubasa {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.password.trim().is_empty()
+    }
+
+    pub fn effective_look(&self) -> &str {
+        if self.look == "quic" || (self.look.is_empty() && !self.look_domain.trim().is_empty()) {
+            "quic"
+        } else {
+            "obfs"
+        }
+    }
+
+    pub fn effective_obfs_prefix(&self) -> &str {
+        if self.obfs_prefix == "tls" {
+            "tls"
+        } else {
+            "plain"
+        }
+    }
+
+    pub fn effective_port_count(&self) -> u16 {
+        self.port_count.clamp(1, 16) as u16
+    }
+
+    pub fn effective_paths(&self) -> usize {
+        if self.paths > 0 {
+            self.paths as usize
+        } else if self.effective_port_count() > 1 {
+            (self.effective_port_count() as usize).min(4)
+        } else {
+            2
+        }
+    }
+
+    pub fn effective_fec(&self) -> bool {
+        self.fec.unwrap_or(true)
+    }
+}
+
 impl LocalTLS {
     pub fn is_zero(&self) -> bool {
         *self == Self::default()
@@ -663,6 +732,9 @@ impl LocalTLS {
         }
         if self.hysteria2.enabled() {
             return "hysteria2";
+        }
+        if self.tsubasa.enabled() {
+            return "tsubasa";
         }
         "vless"
     }
@@ -740,6 +812,33 @@ impl LocalTLS {
         }
         if override_cfg.xhttp.enabled() {
             res.xhttp = override_cfg.xhttp.clone();
+        }
+        if !override_cfg.tsubasa.password.is_empty() {
+            res.tsubasa.password = override_cfg.tsubasa.password.clone();
+        }
+        if !override_cfg.tsubasa.look.is_empty() {
+            res.tsubasa.look = override_cfg.tsubasa.look.clone();
+        }
+        if !override_cfg.tsubasa.obfs_prefix.is_empty() {
+            res.tsubasa.obfs_prefix = override_cfg.tsubasa.obfs_prefix.clone();
+        }
+        if !override_cfg.tsubasa.look_domain.is_empty() {
+            res.tsubasa.look_domain = override_cfg.tsubasa.look_domain.clone();
+        }
+        if !override_cfg.tsubasa.fallback_site.is_empty() {
+            res.tsubasa.fallback_site = override_cfg.tsubasa.fallback_site.clone();
+        }
+        if override_cfg.tsubasa.port_count != 0 {
+            res.tsubasa.port_count = override_cfg.tsubasa.port_count;
+        }
+        if override_cfg.tsubasa.paths != 0 {
+            res.tsubasa.paths = override_cfg.tsubasa.paths;
+        }
+        if override_cfg.tsubasa.fec.is_some() {
+            res.tsubasa.fec = override_cfg.tsubasa.fec;
+        }
+        if !override_cfg.tsubasa.max_rate.is_empty() {
+            res.tsubasa.max_rate = override_cfg.tsubasa.max_rate.clone();
         }
         res
     }
@@ -956,9 +1055,11 @@ pub fn derive_client_tunnel(server_tunnel: &LocalTLS, server_node: &Node) -> Loc
         ca_pem: server_tunnel.ca_pem.clone(),
         hysteria2: server_tunnel.hysteria2.clone(),
         xhttp: server_tunnel.xhttp.clone(),
+        tsubasa: server_tunnel.tsubasa.clone(),
         encryption: server_tunnel.encryption.clone(),
         ..Default::default()
     };
+    res.tsubasa.fallback_site.clear();
     if !server_tunnel.decryption.is_empty() {
         res.encryption = derive_vless_encryption(&server_tunnel.decryption);
     }
@@ -1001,6 +1102,7 @@ pub fn public_peer_tunnel(server_tunnel: &LocalTLS, server_node: &Node) -> Local
     peer.cert_pem.clear();
     peer.key_pem.clear();
     peer.hysteria2 = Hysteria2::default();
+    peer.tsubasa = Tsubasa::default();
     peer
 }
 

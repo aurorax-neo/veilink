@@ -2482,7 +2482,7 @@ async fn serve_generate(req: Request<Body>) -> Response<Body> {
                 Err(_) => failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
             }
         }
-        "hysteria2" => {
+        "hysteria2" | "tsubasa" => {
             let mut password = [0u8; 32];
             rand::rng().fill_bytes(&mut password);
             json_response(
@@ -2713,6 +2713,7 @@ fn redact_tunnel(mut t: LocalTLS) -> LocalTLS {
     t.reality.private_key.clear();
     t.reality.mldsa65_seed.clear();
     t.hysteria2.password.clear();
+    t.tsubasa.password.clear();
     t
 }
 
@@ -3838,5 +3839,92 @@ mod tests {
             )
             .await;
         assert_eq!(bypass_attempt.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn generate_and_redact_tsubasa_secret() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("tsubasa.db").to_string_lossy().into_owned();
+        let key = dir.path().join("tsubasa.key").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db, &key).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db,
+                html_dir: String::new(),
+            },
+        );
+        let secret = api.auth_store.current_install_secret().unwrap();
+        let setup_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "install_secret": secret,
+                            "email": "admin@example.com",
+                            "password": "CorrectHorseBattery9!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(setup_resp.status(), StatusCode::CREATED);
+        let setup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(setup_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+        let gen_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/nodes/generate")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "role": "server",
+                            "kind": "tsubasa"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(gen_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let password = gen_json["password"].as_str().unwrap();
+        assert_eq!(password.len(), 43, "32-byte URL_SAFE_NO_PAD password must be 43 chars");
+        assert_eq!(URL_SAFE_NO_PAD.decode(password).unwrap().len(), 32);
+
+        let raw_tunnel = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            tsubasa: crate::model::Tsubasa {
+                password: password.to_string(),
+                look: "quic".to_string(),
+                look_domain: "cloudflare.com".to_string(),
+                port_count: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let redacted = redact_tunnel(raw_tunnel);
+        assert!(redacted.tsubasa.password.is_empty());
+        assert_eq!(redacted.tsubasa.look_domain, "cloudflare.com");
+        assert_eq!(redacted.tsubasa.port_count, 4);
     }
 }
