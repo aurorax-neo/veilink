@@ -17,6 +17,18 @@ export interface Hysteria2Config {
   password?: string
 }
 
+export interface TsubasaConfig {
+  password?: string
+  look?: 'quic' | 'obfs' | ''
+  obfs_prefix?: 'plain' | 'tls' | ''
+  look_domain?: string
+  fallback_site?: string
+  port_count?: number
+  paths?: number
+  fec?: boolean
+  max_rate?: string
+}
+
 export interface ConnectEndpoint {
   id: string
   name: string
@@ -73,7 +85,7 @@ export interface XhttpConfig {
 }
 
 export interface TunnelConfig {
-  protocol?: 'vless' | 'hysteria2' | ''
+  protocol?: 'vless' | 'hysteria2' | 'tsubasa' | ''
   transport_security?: 'tls' | 'plain' | ''
   cert_pem?: string
   key_pem?: string
@@ -86,6 +98,7 @@ export interface TunnelConfig {
   reality?: RealityConfig
   hysteria2?: Hysteria2Config
   xhttp?: XhttpConfig
+  tsubasa?: TsubasaConfig
 }
 
 export interface TunnelEntry {

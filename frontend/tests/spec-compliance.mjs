@@ -502,7 +502,7 @@ test('Flattened 48px AppShell uses real <a href> nav, removes duplicate topbar v
   assert.match(aboutView, /backend_version/)
   assert.match(aboutView, /api_version/)
   assert.match(aboutView, /web_version/)
-  assert.match(aboutView, /GPL-3\.0-or-later|licenseName/)
+  assert.match(aboutView, /PolyForm-Noncommercial-1\.0\.0|licenseName/)
   assert.match(aboutView, /shortcutsTitle/)
   assert.match(appTsx, /<AboutView\s*\/>/)
   assert.match(appTsx, /<SkeletonKpiGrid/)
@@ -624,11 +624,34 @@ test('repository license migrated to PolyForm-Noncommercial-1.0.0 with upstream 
   assert.doesNotMatch(notice, /sing-mux/)
 
   assert.match(thirdParty, /PolyForm-Noncommercial-1\.0\.0/)
-  assert.match(thirdParty, /argon2[\s\S]*MIT OR Apache-2\.0/)
+  assert.match(thirdParty, /argon2[^\n]*MIT OR Apache-2\.0/)
   assert.match(thirdParty, /AFK-in-RL\/tsubasa/)
 
   assert.match(readme, /PolyForm-Noncommercial-1\.0\.0/)
 
   assert.match(cargoToml, /license\s*=\s*"PolyForm-Noncommercial-1\.0\.0"/)
   assert.match(cargoToml, /argon2\s*=\s*"0\.5"/)
+})
+
+test('NodeEditorModal uses Checkbox for tsubasaFec without side drawers and AboutView displays Required Notices in .mono.ltr-force', () => {
+  const editor = read('../src/components/NodeEditorModal.tsx')
+  const aboutView = read('../src/views/AboutView.tsx')
+
+  assert.match(editor, /updateDraft\('tsubasaFec'/)
+  assert.match(editor, /<Checkbox[\s\S]{0,200}tsubasaFec/)
+  assert.doesNotMatch(editor, /<Switch\b|<Drawer\b|InspectorDrawer/)
+  assert.match(editor, /<Modal[\s\S]*isForm/)
+
+  const css = read('../src/styles/app.css')
+  assert.match(css, /\.overlay-foot\s*\{[^}]*justify-content:\s*flex-end/)
+
+  assert.match(aboutView, /requiredNoticesTitle/)
+  assert.match(
+    aboutView,
+    /mono ltr-force[\s\S]*Required Notice: Copyright 2026 Veilink Authors \(https:\/\/github\.com\/aurorax-neo\/veilink\)/,
+  )
+  assert.match(
+    aboutView,
+    /mono ltr-force[\s\S]*Required Notice: Copyright 2026 AFK-in-RL \(https:\/\/github\.com\/AFK-in-RL\)/,
+  )
 })

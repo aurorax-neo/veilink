@@ -11,6 +11,7 @@ import {
   nodeToMultiDraft,
   parseXHTTPHeaders,
   tunnelDraftNet,
+  tunnelDraftPortRange,
   tunnelDraftTabLabel,
   type MetaPlacement,
   type NodeDraft,
@@ -26,8 +27,19 @@ import { Checkbox, Collapsible, SecretField, Segmented, Select } from './ui/Cont
 import { Modal } from './ui/Overlays'
 
 type PEMField = 'cert' | 'key' | 'ca'
-type GenerateKind = 'reality' | 'short_id' | 'mldsa65' | 'vless' | 'hysteria2' | 'certificate'
+type GenerateKind = 'reality' | 'short_id' | 'mldsa65' | 'vless' | 'hysteria2' | 'tsubasa' | 'certificate'
 type UploadStateMap = Record<PEMField, { busy: boolean; error: string; status: string; fileName: string }>
+
+function entryPemFields(isServer: boolean, cfg: NodeDraft): PEMField[] {
+  if (!isServer || cfg.protocol === 'tsubasa') return []
+  if (cfg.protocol === 'hysteria2' || cfg.security === 'tls') return ['cert', 'key', 'ca']
+  if (cfg.transport === 'xhttp' && cfg.xhttpTLS) return ['ca']
+  return []
+}
+
+function formatPortRange(start: number, end: number): string {
+  return start === end ? `:${start}` : `:${start}–${end}`
+}
 
 const NODE_DRAFT_KEY = 'veilink_react_node_draft_v2'
 
@@ -159,7 +171,10 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     updateActiveEntry((entry) => {
       const next = { ...entry.config, [key]: value }
       if (key === 'protocol') {
-        if (value === 'hysteria2') {
+        if (value === 'tsubasa') {
+          next.transport = 'quic'
+          next.flow = ''
+        } else if (value === 'hysteria2') {
           next.transport = 'quic'
           next.security = 'tls'
         } else if (next.transport === 'quic') {
@@ -218,13 +233,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
   const effXhttpMode = effectiveXhttpMode(draft)
   const flowAllowed = isFlowAllowed(draft)
-  const pemFields: PEMField[] = !isServer
-    ? []
-    : draft.protocol === 'hysteria2' || draft.security === 'tls'
-      ? ['cert', 'key', 'ca']
-      : draft.transport === 'xhttp' && draft.xhttpTLS
-        ? ['ca']
-        : []
+  const pemFields = entryPemFields(isServer, draft)
 
   const readingPem = Object.values(uploadsById).some((map) => Object.values(map).some((u) => u.busy))
   const uploadErr = pemFields.map((f) => uploads[f].error).find(Boolean)
@@ -232,31 +241,32 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   // Live same-gateway port conflict / coexistence feedback for the active tab
   const portConflictHint = useMemo(() => {
     if (!isServer || !activeEntry.enabled || tunnels.length <= 1) return { conflict: '', coexist: '' }
-    const port = Number(draft.listenPort)
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return { conflict: '', coexist: '' }
+    const [start, end] = tunnelDraftPortRange(draft)
+    if (start < 1 || start > 65535) return { conflict: '', coexist: '' }
     const net = tunnelDraftNet(draft)
     const host = draft.listen.trim() || '127.0.0.1'
+    let coexistMsg = ''
     for (let i = 0; i < tunnels.length; i++) {
       if (i === safeIdx || !tunnels[i].enabled) continue
       const other = tunnels[i]
-      const otherPort = Number(other.config.listenPort)
-      if (otherPort !== port) continue
+      const [otherStart, otherEnd] = tunnelDraftPortRange(other.config)
+      if (otherStart < 1 || otherStart > 65535) continue
+      if (start > otherEnd || otherStart > end) continue
       const otherNet = tunnelDraftNet(other.config)
       const otherHost = other.config.listen.trim() || '127.0.0.1'
       if (otherNet === net && listenOverlap(host, otherHost)) {
+        const overlapStart = Math.max(start, otherStart)
+        const overlapEnd = Math.min(end, otherEnd)
         return {
-          conflict: `与协议「${tunnelDraftTabLabel(other, i)}」在 ${net.toUpperCase()} :${port} 上监听重叠，请修改端口或改为 TCP + UDP 组合。`,
+          conflict: `与协议「${tunnelDraftTabLabel(other, i)}」在 ${net.toUpperCase()} ${formatPortRange(overlapStart, overlapEnd)} 上监听重叠，请修改端口或改为 TCP + UDP 组合。`,
           coexist: '',
         }
       }
-      if (otherNet !== net) {
-        return {
-          conflict: '',
-          coexist: `与「${tunnelDraftTabLabel(other, i)}」共享端口 :${port}（${net.toUpperCase()} 与 ${otherNet.toUpperCase()} 互不冲突，可同时监听）。`,
-        }
+      if (otherNet !== net && !coexistMsg) {
+        coexistMsg = `与「${tunnelDraftTabLabel(other, i)}」端口重叠（${net.toUpperCase()} ${formatPortRange(start, end)} 与 ${otherNet.toUpperCase()} ${formatPortRange(otherStart, otherEnd)} 互不冲突，可同时监听）。`
       }
     }
-    return { conflict: '', coexist: '' }
+    return { conflict: '', coexist: coexistMsg }
   }, [isServer, activeEntry.enabled, tunnels, draft, safeIdx])
 
   const activeEffectiveEndpoints = useMemo(() => {
@@ -332,7 +342,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
             cfg.mldsa65Seed = res.private_key || ''
           } else if (kind === 'vless') {
             cfg.enc = res.decryption || ''
-          } else if (kind === 'hysteria2') {
+          } else if (kind === 'hysteria2' || kind === 'tsubasa') {
             cfg.password = res.password || ''
           } else if (kind === 'certificate') {
             cfg.cert = res.cert_pem || ''
@@ -359,8 +369,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     for (let i = 0; i < tunnels.length; i++) {
       const entry = tunnels[i]
       const uMap = uploadsById[entry.id]
-      if (uMap) {
-        const pErr = Object.values(uMap).map((u) => u.error).find(Boolean)
+      const activePemFields = entryPemFields(isServer, entry.config)
+      if (uMap && activePemFields.length > 0) {
+        const pErr = activePemFields.map((f) => uMap[f]?.error).find(Boolean)
         if (pErr) {
           setActiveIdx(i)
           throw new Error(pErr)
@@ -597,7 +608,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       id="proto-alias"
                       type="text"
                       maxLength={128}
-                      placeholder="例如：REALITY 直连 / Hysteria2 高速 / CDN 线路"
+                      placeholder="例如：REALITY 直连 / Hysteria2 高速 / Tsubasa 抗丢包"
                       value={activeEntry.name}
                       onChange={(e) => updateActiveEntry((item) => ({ ...item, name: e.target.value }))}
                     />
@@ -839,6 +850,17 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   <Badge text="UDP / QUIC" tone="neutral" />
                 </div>
               </button>
+              <button
+                type="button"
+                className="protocol-card"
+                aria-pressed={draft.protocol === 'tsubasa'}
+                onClick={() => updateDraft('protocol', 'tsubasa')}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <strong>Tsubasa</strong>
+                  <Badge text="UDP / FEC" tone="neutral" />
+                </div>
+              </button>
             </div>
 
             <div className="form-grid-2">
@@ -854,6 +876,8 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       { value: 'xhttp', label: 'XHTTP' },
                     ]}
                   />
+                ) : draft.protocol === 'tsubasa' ? (
+                  <Segmented<'udp'> ariaLabel="传输层" value="udp" disabled onChange={() => {}} options={[{ value: 'udp', label: 'UDP 多路径' }]} />
                 ) : (
                   <Segmented<'quic'> ariaLabel="传输层" value="quic" disabled onChange={() => {}} options={[{ value: 'quic', label: 'QUIC (UDP)' }]} />
                 )}
@@ -874,6 +898,8 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       { value: 'encryption', label: 'Encryption' },
                     ]}
                   />
+                ) : draft.protocol === 'tsubasa' ? (
+                  <Segmented<'pq'> ariaLabel="安全模式" value="pq" disabled onChange={() => {}} options={[{ value: 'pq', label: '1-RTT 混合后量子' }]} />
                 ) : (
                   <Segmented<'tls'> ariaLabel="安全模式" value="tls" disabled onChange={() => {}} options={[{ value: 'tls', label: 'TLS 1.3' }]} />
                 )}
@@ -882,6 +908,139 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
             {genStatus && <span className="field-help" style={{ color: 'var(--good)' }} role="status">{genStatus}</span>}
             <InlineAlert message={genError} />
+
+            {/* Tsubasa Configuration */}
+            {draft.protocol === 'tsubasa' && (
+              <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 14 }}>
+                <SecretField
+                  label="Tsubasa 共享密钥密码"
+                  value={draft.password}
+                  required
+                  onChange={(v) => updateDraft('password', v)}
+                  actions={
+                    <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('tsubasa')}>
+                      <Sparkles size={13} />
+                      <span>生成密码</span>
+                    </button>
+                  }
+                />
+
+                <div className="form-grid-2">
+                  <div className="field">
+                    <span className="field-label">伪装模式</span>
+                    <Segmented<'quic' | 'obfs'>
+                      ariaLabel="Tsubasa 伪装模式"
+                      value={draft.tsubasaLook}
+                      onChange={(v) => updateDraft('tsubasaLook', v)}
+                      options={[
+                        { value: 'quic', label: 'QUIC' },
+                        { value: 'obfs', label: 'Obfs' },
+                      ]}
+                    />
+                  </div>
+                  {draft.tsubasaLook === 'obfs' ? (
+                    <div className="field">
+                      <span className="field-label">首包前缀伪装</span>
+                      <Segmented<'plain' | 'tls'>
+                        ariaLabel="Tsubasa 首包前缀伪装"
+                        value={draft.tsubasaObfsPrefix}
+                        onChange={(v) => updateDraft('tsubasaObfsPrefix', v)}
+                        options={[
+                          { value: 'plain', label: 'plain' },
+                          { value: 'tls', label: 'tls' },
+                        ]}
+                      />
+                    </div>
+                  ) : (
+                    <div className="field">
+                      <label className="field-label" htmlFor="tsubasa-look-domain">伪装域名（look_domain）</label>
+                      <input
+                        id="tsubasa-look-domain"
+                        className="mono ltr-force"
+                        type="text"
+                        maxLength={253}
+                        required
+                        placeholder="cloudflare.com"
+                        value={draft.tsubasaLookDomain}
+                        onChange={(e) => updateDraft('tsubasaLookDomain', e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {draft.tsubasaLook === 'quic' && (
+                  <div className="field">
+                    <label className="field-label" htmlFor="tsubasa-fallback-site">回落站点（fallback_site，可选）</label>
+                    <input
+                      id="tsubasa-fallback-site"
+                      className="mono ltr-force"
+                      type="text"
+                      placeholder="留空默认域名:443；填 none 关闭；支持 [ipv6]:port"
+                      value={draft.tsubasaFallbackSite}
+                      onChange={(e) => updateDraft('tsubasaFallbackSite', e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label className="field-label" htmlFor="tsubasa-port-count">
+                      <span>连续监听端口数（1–16）</span>
+                      {(() => {
+                        const [s, e] = tunnelDraftPortRange(draft)
+                        return s > 0 && e > s ? (
+                          <span className="mono tabular ltr-force" style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-muted)' }}>
+                            {formatPortRange(s, e)}
+                          </span>
+                        ) : null
+                      })()}
+                    </label>
+                    <input
+                      id="tsubasa-port-count"
+                      className="tabular ltr-force"
+                      type="number"
+                      min={1}
+                      max={16}
+                      value={draft.tsubasaPortCount}
+                      onChange={(e) => updateDraft('tsubasaPortCount', Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor="tsubasa-paths">并发路径数（0=自动，1–16）</label>
+                    <input
+                      id="tsubasa-paths"
+                      className="tabular ltr-force"
+                      type="number"
+                      min={0}
+                      max={16}
+                      value={draft.tsubasaPaths}
+                      onChange={(e) => updateDraft('tsubasaPaths', Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label className="field-label" htmlFor="tsubasa-max-rate">最大速率上限（可选）</label>
+                    <input
+                      id="tsubasa-max-rate"
+                      className="mono ltr-force"
+                      type="text"
+                      placeholder="例如 200Mbps、1.5Gbps"
+                      value={draft.tsubasaMaxRate}
+                      onChange={(e) => updateDraft('tsubasaMaxRate', e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ justifyContent: 'flex-end', paddingBlockEnd: 6 }}>
+                    <Checkbox
+                      checked={draft.tsubasaFec}
+                      label="启用 GF(256) FEC 前向纠错"
+                      onChange={(v) => updateDraft('tsubasaFec', v)}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Hysteria2 Auth */}
             {draft.protocol === 'hysteria2' && (

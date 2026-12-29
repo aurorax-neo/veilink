@@ -205,9 +205,37 @@ export function revisionState(node: Node): { text: string; tone: Tone } {
   return { text: '待同步', tone: 'warn' }
 }
 
+function resolveTunnelProtocol(t?: TunnelConfig): 'vless' | 'hysteria2' | 'tsubasa' {
+  if (!t) return 'vless'
+  if (t.protocol === 'tsubasa' || (!t.protocol && t.tsubasa?.password)) return 'tsubasa'
+  if (t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password)) return 'hysteria2'
+  return 'vless'
+}
+
+export function tsubasaPortCount(t?: TunnelConfig): number {
+  const raw = t?.tsubasa?.port_count
+  if (!raw || raw <= 0) return 1
+  return Math.min(16, Math.max(1, Math.trunc(raw)))
+}
+
+function tsubasaLook(t?: TunnelConfig): 'quic' | 'obfs' {
+  if (t?.tsubasa?.look === 'quic' || (!t?.tsubasa?.look && t?.tsubasa?.look_domain?.trim())) {
+    return 'quic'
+  }
+  return 'obfs'
+}
+
+function tsubasaPortRangeText(t?: TunnelConfig): string {
+  const port = t?.listen_port || 0
+  const count = tsubasaPortCount(t)
+  if (port > 0 && count > 1) return `:${port}-${port + count - 1}`
+  return ''
+}
+
 export function tunnelConfigNet(t?: TunnelConfig): 'tcp' | 'udp' {
   if (!t) return 'tcp'
-  if (t.protocol === 'hysteria2' || t.hysteria2?.password) return 'udp'
+  const protocol = resolveTunnelProtocol(t)
+  if (protocol === 'hysteria2' || protocol === 'tsubasa') return 'udp'
   if (t.xhttp?.path && t.xhttp?.http_version === '3') return 'udp'
   return 'tcp'
 }
@@ -242,7 +270,8 @@ export function tunnelEntryEndpoints(node: Node, entry: TunnelEntry): ConnectEnd
 
 export function tunnelConfigShortName(t?: TunnelConfig): string {
   if (!t) return '未配置'
-  const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
+  const protocol = resolveTunnelProtocol(t)
+  if (protocol === 'tsubasa') return 'Tsubasa'
   if (protocol === 'hysteria2') return 'Hysteria2'
   if (t.xhttp?.path) return 'XHTTP'
   if (t.reality && Object.values(t.reality).some(Boolean)) return 'REALITY'
@@ -255,13 +284,32 @@ export function tunnelEntryLabel(entry: TunnelEntry, fallbackPort?: number): str
   const custom = entry.name?.trim()
   const port = entry.tunnel?.listen_port || fallbackPort || 0
   const short = tunnelConfigShortName(entry.tunnel)
-  if (custom) return port > 0 ? `${custom} · ${short} :${port}` : `${custom} · ${short}`
-  return port > 0 ? `${short} :${port}` : short
+  const isTsubasa = resolveTunnelProtocol(entry.tunnel) === 'tsubasa'
+  const count = isTsubasa ? tsubasaPortCount(entry.tunnel) : 1
+  const portText = port > 0 ? (count > 1 ? `:${port}-${port + count - 1}` : `:${port}`) : ''
+  if (custom) return portText ? `${custom} · ${short} ${portText}` : `${custom} · ${short}`
+  return portText ? `${short} ${portText}` : short
 }
 
 export function tunnelConfigBadges(t?: TunnelConfig): Array<{ text: string; tone: Tone }> {
   if (!t) return [{ text: '未配置', tone: 'neutral' }]
-  const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
+  const protocol = resolveTunnelProtocol(t)
+  if (protocol === 'tsubasa') {
+    const look = tsubasaLook(t)
+    const chips: Array<{ text: string; tone: Tone }> = [
+      { text: 'Tsubasa', tone: 'neutral' },
+      { text: look === 'quic' ? 'QUIC' : 'Obfs', tone: 'neutral' },
+    ]
+    if (look === 'obfs' && t.tsubasa?.obfs_prefix === 'tls') {
+      chips.push({ text: 'TLS', tone: 'neutral' })
+    }
+    if (t.tsubasa?.fec !== false) {
+      chips.push({ text: 'FEC', tone: 'neutral' })
+    }
+    const range = tsubasaPortRangeText(t)
+    if (range) chips.push({ text: range, tone: 'neutral' })
+    return chips
+  }
   if (protocol === 'hysteria2') {
     return [
       { text: 'Hysteria2', tone: 'neutral' },
@@ -289,7 +337,18 @@ export function tunnelConfigBadges(t?: TunnelConfig): Array<{ text: string; tone
 
 export function tunnelCompactBadges(t?: TunnelConfig): Array<{ text: string; tone: Tone }> {
   if (!t) return [{ text: '未配置', tone: 'neutral' }]
-  const protocol = t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')
+  const protocol = resolveTunnelProtocol(t)
+  if (protocol === 'tsubasa') {
+    const look = tsubasaLook(t)
+    const chips: Array<{ text: string; tone: Tone }> = [
+      { text: 'Tsubasa', tone: 'neutral' },
+      { text: look === 'quic' ? 'QUIC' : 'Obfs', tone: 'neutral' },
+    ]
+    if (t.tsubasa?.fec !== false) {
+      chips.push({ text: 'FEC', tone: 'neutral' })
+    }
+    return chips
+  }
   if (protocol === 'hysteria2') {
     return [
       { text: 'Hysteria2', tone: 'neutral' },
@@ -339,15 +398,17 @@ export function nodeMatchesProtocol(node: Node, proto: string): boolean {
   return entries.some((entry) => {
     const t = entry.tunnel
     if (!t) return false
-    const protocol = (t.protocol || (t.hysteria2?.password ? 'hysteria2' : 'vless')).toLowerCase()
+    const protocol = resolveTunnelProtocol(t)
     const hasReality = Boolean(t.reality && Object.values(t.reality).some(Boolean))
     const hasXhttp = Boolean(t.xhttp?.path)
+    if (target === 'tsubasa') return protocol === 'tsubasa'
     if (target === 'hysteria2') return protocol === 'hysteria2'
     if (target === 'vless') return protocol === 'vless'
     if (target === 'reality') return protocol === 'vless' && hasReality
     if (target === 'xhttp') return protocol === 'vless' && hasXhttp
     if (target === 'tls') {
       if (protocol === 'hysteria2') return true
+      if (protocol === 'tsubasa') return false
       if (hasReality) return false
       return t.transport_security === 'tls' || Boolean(t.xhttp?.tls)
     }
@@ -380,9 +441,19 @@ export function truncateVisualText(text: string, maxUnits: number): string {
 }
 
 export function tunnelConfigSummaryText(t?: TunnelConfig): string {
-  const protocol = t?.protocol || (t?.hysteria2?.password ? 'hysteria2' : 'vless')
+  const protocol = resolveTunnelProtocol(t)
   const enc = protocol === 'vless' ? t?.decryption : ''
   const additive = enc && enc !== 'none' ? ' + Encryption' : ''
+  if (protocol === 'tsubasa') {
+    const look = tsubasaLook(t)
+    const range = tsubasaPortRangeText(t)
+    const fec = t?.tsubasa?.fec !== false ? ' · FEC' : ''
+    const detail =
+      look === 'quic'
+        ? `QUIC${t?.tsubasa?.look_domain ? ` (${t.tsubasa.look_domain})` : ''}`
+        : `Obfs${t?.tsubasa?.obfs_prefix === 'tls' ? ' (TLS)' : ''}`
+    return `Tsubasa / ${detail} · UDP${range ? ` ${range}` : ''}${fec}`
+  }
   if (protocol === 'hysteria2') return 'Hysteria2 / QUIC + TLS'
   if (t?.xhttp?.path) {
     return `VLESS / XHTTP · ${t.xhttp.mode || 'packet-up'} · 连接 ${t.xhttp.tls ? 'HTTPS' : 'HTTP'} · 回源 ${t.transport_security === 'tls' ? 'HTTPS' : 'HTTP'}${additive}`
@@ -566,6 +637,7 @@ export function validateNode(input: {
   }
   if (portNumber(input.listenPort || '') === null) return '本地监听端口须在 1 到 65535 之间。'
   const protocol = input.protocol || (input.transport === 'hysteria2' ? 'hysteria2' : 'vless')
+  if (protocol === 'tsubasa') return null
   const tls = protocol === 'hysteria2' || input.transport === 'hysteria2' || input.security === 'tls'
   if (protocol === 'hysteria2' && ((input.transport !== 'quic' && input.transport !== 'hysteria2') || input.security !== 'tls')) {
     return 'Hysteria2 只能使用 QUIC 和 TLS。'
@@ -648,7 +720,8 @@ export function validateMapping(
     const tunnelNet = tunnelConfigNet(entry.tunnel)
     const tunnelHost = entry.tunnel.listen_host?.trim() || '127.0.0.1'
     const tunnelPort = entry.tunnel.listen_port
-    if (net === tunnelNet && listenPort === tunnelPort && listenOverlap(mappingHost, tunnelHost)) {
+    const tunnelEnd = resolveTunnelProtocol(entry.tunnel) === 'tsubasa' ? tunnelPort + tsubasaPortCount(entry.tunnel) - 1 : tunnelPort
+    if (net === tunnelNet && listenPort >= tunnelPort && listenPort <= tunnelEnd && listenOverlap(mappingHost, tunnelHost)) {
       return '监听地址与服务端本地隧道监听冲突。'
     }
   }

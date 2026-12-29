@@ -142,4 +142,14 @@ test('All 7 locales define complete non-empty Dict keys including about, paginat
 
   assert.equal(i18n.getLocaleDir('ar'), 'rtl')
   assert.equal(i18n.LOCALES.find((l) => l.code === 'ar')?.dir, 'rtl')
+
+  for (const code of ['zh-CN', 'en', 'de', 'id', 'th', 'vi', 'ar']) {
+    const dict = i18n.getDict(code)
+    assert.equal(dict.about.licenseName, 'PolyForm-Noncommercial-1.0.0', `${code} licenseName must be PolyForm-Noncommercial-1.0.0`)
+    assert.ok(
+      typeof dict.about.requiredNoticesTitle === 'string' && dict.about.requiredNoticesTitle.trim().length > 0,
+      `${code} missing non-empty about.requiredNoticesTitle`,
+    )
+    assert.match(dict.about.licenseDesc, /PolyForm Noncommercial/i, `${code} licenseDesc must reference PolyForm Noncommercial`)
+  }
 })

@@ -129,3 +129,62 @@ test('computeWheelZoomFactor scales proportionally without hypersensitive trackp
   const pinch = layout.computeWheelZoomFactor(-6, 0, true)
   assert.ok(pinch > 1.01 && pinch < 1.03, `Expected smooth pinch zoom, got ${pinch}`)
 })
+
+test('Tsubasa protocol filter, neutral badges, and port-range pill work across formatters and TopologyView', () => {
+  const format = loadTs('format.ts')
+  const topoView = readSrc('views/TopologyView.tsx')
+
+  const tsubasaQuicServer = {
+    id: 'srv-ts-1',
+    name: 'TS-QUIC',
+    role: 'server',
+    address: 'ts.example.com',
+    port: 443,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: Math.floor(Date.now() / 1000),
+    error: '',
+    tunnel: {
+      protocol: 'tsubasa',
+      listen_host: '0.0.0.0',
+      listen_port: 443,
+      tsubasa: {
+        password: 'pw',
+        look: 'quic',
+        look_domain: 'cloudflare.com',
+        port_count: 4,
+        paths: 4,
+        fec: true,
+      },
+    },
+  }
+
+  assert.equal(format.nodeMatchesProtocol(tsubasaQuicServer, 'tsubasa'), true)
+  assert.equal(format.nodeMatchesProtocol(tsubasaQuicServer, 'vless'), false)
+  assert.equal(format.nodeMatchesProtocol(tsubasaQuicServer, 'tls'), false)
+
+  const badges = JSON.parse(JSON.stringify(format.tunnelConfigBadges(tsubasaQuicServer.tunnel)))
+  assert.deepEqual(badges, [
+    { text: 'Tsubasa', tone: 'neutral' },
+    { text: 'QUIC', tone: 'neutral' },
+    { text: 'FEC', tone: 'neutral' },
+    { text: ':443-446', tone: 'neutral' },
+  ])
+
+  const obfsBadges = JSON.parse(
+    JSON.stringify(
+      format.tunnelConfigBadges({
+        protocol: 'tsubasa',
+        listen_port: 9000,
+        tsubasa: { password: 'pw', look: 'obfs', obfs_prefix: 'plain', port_count: 1, fec: false },
+      }),
+    ),
+  )
+  assert.deepEqual(obfsBadges, [
+    { text: 'Tsubasa', tone: 'neutral' },
+    { text: 'Obfs', tone: 'neutral' },
+  ])
+
+  assert.match(topoView, /\{\s*value:\s*'tsubasa',\s*label:\s*'Tsubasa'\s*\}/)
+})

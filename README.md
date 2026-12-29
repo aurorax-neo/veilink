@@ -28,7 +28,7 @@ Veilink 使用 Rust (Tokio 异步运行时) 实现高性能节点与反向多路
 - **实时推送**：管理面内置 HTTP SSE（`/api/v1/events`）实时事件流，节点控制面采用长轮询即时唤醒，前后端统一 `UTC+8` 时区并自动校准服务端时钟偏移。
 - **反向连接**：Client 主动连接 Server，将业务转发到授权目标，无需为 Client 开放入站端口。
 - **TCP/UDP 映射**：映射直接选择 Server 和 Client，连接池大小 Pool 为 `1–32`。
-- **多种传输与单网关多协议**：支持私有 VLESS（REALITY / Vision / Encryption / XHTTP）、Hysteria2、TCP mux 和 XUDP；单个公网网关可同时启用多达 8 路协议监听（支持如 `TCP REALITY :443` 与 `UDP Hysteria2 :443` 同端口并存），按端口映射自由指定承载协议，具体组合见[协议参考](#协议与配置参考)。
+- **多种传输与单网关多协议**：支持私有 VLESS（REALITY / Vision / Encryption / XHTTP）、Hysteria2、Tsubasa（`obfs` / `quic` 1-RTT 混合后量子伪装、GF(256) FEC 与 `1–16` 多端口/多路径 UDP）、TCP mux 和 XUDP；单个公网网关可同时启用多达 8 路协议监听（支持如 `TCP REALITY :443` 与 `UDP Hysteria2 :443` 或 `UDP Tsubasa :443–446` 同端口并存），按端口映射自由指定承载协议，具体组合见[协议参考](#协议与配置参考)。
 - **统一部署**：同一镜像包含二进制与 Web 静态资源，用 `master`、`server`、`client` 子命令选择角色。
 
 | 角色 | 职责 | 容器网络 |
@@ -47,7 +47,7 @@ Veilink 使用 Rust (Tokio 异步运行时) 实现高性能节点与反向多路
 
 只有 Master 提供 Web。Master 内置 Server 与独立 Server 职责相同，可先使用内置节点，再按需增加独立节点。
 
-> Veilink 是双端私有隧道，不是开放代理，也不承诺与 Xray、mihomo 或原生 Hysteria2 对端互通。项目不嵌入 Xray 代理内核；第三方源码依赖及其许可单独列在[第三方声明](THIRD_PARTY_NOTICES.md)。
+> Veilink 是双端私有隧道，不是开放代理，也不承诺与 Xray、mihomo、原生 Hysteria2 或独立 Tsubasa 对端互通。项目不嵌入 Xray 代理内核；第三方源码依赖及其许可单独列在[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ## 部署准备
 
@@ -319,6 +319,7 @@ docker run -itd \
 | VLESS TCP + REALITY | 公私钥、Short ID、Server Name 匹配；可选 Encryption、Vision、ML-DSA-65 后量子验证、SpiderX/Y 伪装 |
 | VLESS TCP + plain | 必须启用 Encryption；禁止 Vision |
 | Hysteria2 | 独立 UDP/QUIC + TLS；需要证书、私钥和密码；不叠加 VLESS Encryption、REALITY、XHTTP、Vision |
+| Tsubasa | 独立 UDP 1-RTT 混合后量子隧道（支持 `obfs` 首包 `plain`/`tls` 伪装或 `quic` 域名伪装与可选 `fallback_site`、`GF(256)` FEC、可选 `max_rate`、`1–16` 连续端口与并发多路径）；仅需共享密码，支持与同端口 TCP 监听共存；不叠加证书 PEM、TLS、REALITY、XHTTP、VLESS Encryption、Vision |
 | XHTTP | Veilink 双端业务通道；HTTP 版本与模式须符合下表和能力矩阵 |
 
 ML-DSA-65 新配置使用独立的 32 字节种子（Base64）生成签名密钥，不能复用 REALITY 的 X25519 私钥。v0.4.2 生成的 4032 字节展开私钥经严格校验后兼容读取，升级保留原密钥身份，无需重新生成。只填写私有材料时自动派生验证公钥；同时填写公钥时必须配对。回落目标须支持 TLS 1.3，且其证书握手记录需要容纳额外的 3309 字节签名，过短的证书链可能导致握手失败。私有材料只保存在服务端，不下发客户端。关闭时清空种子和验证公钥，或使用“关闭 ML-DSA-65”后保存。TLS / REALITY 下可清空可选 VLESS Encryption；无 TLS 的 plain / HTTP 仍须保留 Encryption，不能关闭全部传输保护。

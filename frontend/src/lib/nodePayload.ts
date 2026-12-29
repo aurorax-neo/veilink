@@ -1,5 +1,5 @@
-import { listenOverlap, stripIpBrackets, validateNode, validatePEM } from '../format'
-import type { ConnectEndpoint, Node, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
+import { listenOverlap, looksLikeIP, stripIpBrackets, validateNode, validatePEM } from '../format'
+import type { ConnectEndpoint, Node, TsubasaConfig, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
 
 export const MAX_SERVER_TUNNELS = 8
 
@@ -14,7 +14,7 @@ export interface NodeDraft {
   address: string
   port: string
   listenPort: string
-  protocol: 'vless' | 'hysteria2'
+  protocol: 'vless' | 'hysteria2' | 'tsubasa'
   transport: 'tcp' | 'xhttp' | 'quic'
   security: 'tls' | 'reality' | 'encryption'
   flow: string
@@ -28,6 +28,14 @@ export interface NodeDraft {
   shortIDs: string
   names: string
   password: string
+  tsubasaLook: 'quic' | 'obfs'
+  tsubasaObfsPrefix: 'plain' | 'tls'
+  tsubasaLookDomain: string
+  tsubasaFallbackSite: string
+  tsubasaPortCount: number
+  tsubasaPaths: number
+  tsubasaFec: boolean
+  tsubasaMaxRate: string
   spiderX: string
   spiderY: string
   mldsa65Verify: string
@@ -102,12 +110,26 @@ export interface TunnelDraftEntry {
 }
 
 export function tunnelDraftNet(draft: Pick<NodeDraft, 'protocol' | 'transport' | 'xhttpVersion'>): 'tcp' | 'udp' {
-  if (draft.protocol === 'hysteria2') return 'udp'
+  if (draft.protocol === 'hysteria2' || draft.protocol === 'tsubasa') return 'udp'
   if (draft.transport === 'xhttp' && draft.xhttpVersion === '3') return 'udp'
   return 'tcp'
 }
 
+export function tunnelDraftPortRange(
+  draft: Pick<NodeDraft, 'protocol' | 'listenPort' | 'tsubasaPortCount'>,
+): [number, number] {
+  const port = Number(draft.listenPort)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return [0, 0]
+  if (draft.protocol === 'tsubasa') {
+    const rawCount = Number(draft.tsubasaPortCount)
+    const effCount = Number.isInteger(rawCount) && rawCount > 0 ? Math.min(16, rawCount) : 1
+    return [port, port + effCount - 1]
+  }
+  return [port, port]
+}
+
 export function tunnelDraftShortProto(draft: Pick<NodeDraft, 'protocol' | 'transport' | 'security'>): string {
+  if (draft.protocol === 'tsubasa') return 'Tsubasa'
   if (draft.protocol === 'hysteria2') return 'Hysteria2'
   if (draft.transport === 'xhttp') return 'XHTTP'
   if (draft.security === 'reality') return 'REALITY'
@@ -117,8 +139,10 @@ export function tunnelDraftShortProto(draft: Pick<NodeDraft, 'protocol' | 'trans
 
 export function tunnelDraftTabLabel(entry: TunnelDraftEntry, idx: number): string {
   const short = tunnelDraftShortProto(entry.config)
+  const [start, end] = tunnelDraftPortRange(entry.config)
   const port = entry.config.listenPort.trim()
   const title = entry.name.trim() ? `${entry.name.trim()} (${short})` : `#${idx + 1} ${short}`
+  if (start > 0 && end > start) return `${title} :${start}-${end}`
   return port ? `${title} :${port}` : title
 }
 
@@ -259,16 +283,24 @@ function tunnelConfigToNodeDraft(
     ttl: inferCertTtlDays(t.cert_pem),
   }
   const listenPort = String(t.listen_port || meta.port || 443)
-  const nextProtocol: 'vless' | 'hysteria2' = t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password) ? 'hysteria2' : 'vless'
-  const nextTransport: 'tcp' | 'xhttp' | 'quic' = nextProtocol === 'hysteria2' ? 'quic' : t.xhttp?.path ? 'xhttp' : 'tcp'
+  const nextProtocol: 'vless' | 'hysteria2' | 'tsubasa' =
+    t.protocol === 'tsubasa' || (!t.protocol && t.tsubasa?.password)
+      ? 'tsubasa'
+      : t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password)
+        ? 'hysteria2'
+        : 'vless'
+  const nextTransport: 'tcp' | 'xhttp' | 'quic' =
+    nextProtocol === 'hysteria2' || nextProtocol === 'tsubasa' ? 'quic' : t.xhttp?.path ? 'xhttp' : 'tcp'
   const nextSecurity: 'tls' | 'reality' | 'encryption' =
-    nextProtocol === 'hysteria2'
+    nextProtocol === 'hysteria2' || nextProtocol === 'tsubasa'
       ? 'tls'
       : t.reality && Object.values(t.reality).some(Boolean)
         ? 'reality'
         : t.transport_security === 'plain'
           ? 'encryption'
           : 'tls'
+  const tsubasaLook: 'quic' | 'obfs' =
+    t.tsubasa?.look === 'quic' || (!t.tsubasa?.look && Boolean(t.tsubasa?.look_domain?.trim())) ? 'quic' : 'obfs'
 
   const draft: NodeDraft = {
     id: meta.id,
@@ -290,7 +322,15 @@ function tunnelConfigToNodeDraft(
     privateKey: t.reality?.private_key || '',
     shortIDs: t.reality?.short_ids || t.reality?.short_id || '',
     names: t.reality?.server_names || '',
-    password: t.hysteria2?.password || '',
+    password: nextProtocol === 'tsubasa' ? t.tsubasa?.password || '' : t.hysteria2?.password || '',
+    tsubasaLook,
+    tsubasaObfsPrefix: t.tsubasa?.obfs_prefix === 'tls' ? 'tls' : 'plain',
+    tsubasaLookDomain: t.tsubasa?.look_domain || '',
+    tsubasaFallbackSite: t.tsubasa?.fallback_site || '',
+    tsubasaPortCount: t.tsubasa?.port_count ? Math.min(16, Math.max(1, Math.trunc(t.tsubasa.port_count))) : 1,
+    tsubasaPaths: t.tsubasa?.paths ? Math.min(16, Math.max(0, Math.trunc(t.tsubasa.paths))) : 0,
+    tsubasaFec: t.tsubasa?.fec ?? true,
+    tsubasaMaxRate: t.tsubasa?.max_rate || '',
     spiderX: t.reality?.spider_x || '',
     spiderY: t.reality?.spider_y || '',
     mldsa65Verify: t.reality?.mldsa65_verify || '',
@@ -387,9 +427,11 @@ export function createNewTunnelDraftEntry(
   } while (usedIds.has(id))
 
   const firstPort = Number(existing[0]?.config.listenPort) || 443
-  const hasUdpOnFirstPort = existing.some(
-    (e) => e.enabled && Number(e.config.listenPort) === firstPort && tunnelDraftNet(e.config) === 'udp',
-  )
+  const hasUdpOnFirstPort = existing.some((e) => {
+    if (!e.enabled || tunnelDraftNet(e.config) !== 'udp') return false
+    const [start, end] = tunnelDraftPortRange(e.config)
+    return start > 0 && start <= firstPort && firstPort <= end
+  })
   const hasTcpOnFirstPort = existing.some(
     (e) => e.enabled && Number(e.config.listenPort) === firstPort && tunnelDraftNet(e.config) === 'tcp',
   )
@@ -399,10 +441,14 @@ export function createNewTunnelDraftEntry(
     defaultProto = 'hysteria2'
     defaultPort = firstPort
   } else {
-    const usedPorts = new Set(existing.map((e) => Number(e.config.listenPort)).filter(Boolean))
+    const usedRanges = existing
+      .map((e) => tunnelDraftPortRange(e.config))
+      .filter(([start]) => start > 0)
     let candidate = 8443
-    while (usedPorts.has(candidate)) candidate++
-    defaultPort = candidate
+    while (candidate <= 65535 && usedRanges.some(([start, end]) => candidate >= start && candidate <= end)) {
+      candidate++
+    }
+    defaultPort = candidate <= 65535 ? candidate : 8443
   }
 
   const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || '127.0.0.1'
@@ -631,6 +677,69 @@ function buildXhttpPaddingFields(draft: NodeDraft, effMode: 'packet-up' | 'strea
   }
 }
 
+function isValidDnsLabels(host: string, requireDot: boolean): boolean {
+  if (!host || host.length > 253 || host.toLowerCase() !== host) return false
+  if (requireDot && !host.includes('.')) return false
+  const labels = host.split('.')
+  return labels.every(
+    (label) => label.length >= 1 && label.length <= 63 && !label.startsWith('-') && !label.endsWith('-') && /^[a-z0-9-]+$/.test(label),
+  )
+}
+
+function isValidTsubasaLookDomain(domain: string): boolean {
+  if (!domain || domain.length > 253 || domain.includes(':') || looksLikeIP(domain)) return false
+  return isValidDnsLabels(domain, true)
+}
+
+function validateTsubasaFallbackSite(raw: string): string {
+  const s = raw.trim()
+  if (!s || s === 'none') return s
+  if (s.startsWith('[')) {
+    const m = /^\[([^\]]+)\]:(\d+)$/.exec(s)
+    if (!m) throw new Error('Tsubasa 回落站点（fallback_site）格式无效，须为 none、host:port 或 [ipv6]:port。')
+    const [, host, portStr] = m
+    const port = Number(portStr)
+    if (!looksLikeIP(host) || !host.includes(':')) {
+      throw new Error('Tsubasa 回落站点方括号内须为有效 IPv6 地址。')
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Tsubasa 回落站点端口须在 1 到 65535 之间。')
+    }
+    return `[${host.toLowerCase()}]:${port}`
+  }
+  const sep = s.lastIndexOf(':')
+  if (sep <= 0 || s.indexOf(':') !== sep) {
+    throw new Error('Tsubasa 回落站点（fallback_site）格式无效，须为 none、host:port 或 [ipv6]:port。')
+  }
+  const host = s.slice(0, sep).trim().toLowerCase()
+  const portStr = s.slice(sep + 1)
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error('Tsubasa 回落站点端口须在 1 到 65535 之间。')
+  }
+  const port = Number(portStr)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Tsubasa 回落站点端口须在 1 到 65535 之间。')
+  }
+  if (!looksLikeIP(host) && !isValidDnsLabels(host, false)) {
+    throw new Error('Tsubasa 回落站点主机名无效。')
+  }
+  return `${host}:${port}`
+}
+
+function validateTsubasaMaxRate(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  const m = /^([0-9]+(?:\.[0-9]{1,3})?)(Kbps|Mbps|Gbps)$/.exec(s)
+  if (!m) throw new Error('Tsubasa 带宽上限（max_rate）须为空或 1Kbps–100Gbps（如 200Mbps）。')
+  const n = Number(m[1])
+  const mult = m[2] === 'Kbps' ? 1e3 : m[2] === 'Mbps' ? 1e6 : 1e9
+  const bits = n * mult
+  if (!Number.isFinite(bits) || bits < 1000 || bits > 100e9) {
+    throw new Error('Tsubasa 带宽上限（max_rate）须在 1Kbps 到 100Gbps 之间。')
+  }
+  return s
+}
+
 function buildSingleTunnelConfig(
   draft: NodeDraft,
   workingEndpoints: ConnectEndpoint[],
@@ -642,9 +751,57 @@ function buildSingleTunnelConfig(
 
   tunnel.protocol = draft.protocol
   tunnel.transport_security =
-    draft.protocol === 'hysteria2' || draft.security === 'reality' ? '' : draft.security === 'tls' ? 'tls' : 'plain'
+    draft.protocol === 'tsubasa' || draft.protocol === 'hysteria2' || draft.security === 'reality'
+      ? ''
+      : draft.security === 'tls'
+        ? 'tls'
+        : 'plain'
 
-  if (draft.protocol === 'hysteria2') {
+  if (draft.protocol === 'tsubasa') {
+    const password = draft.password.trim()
+    if (!password) throw new Error('请输入 Tsubasa 共享密钥密码。')
+    if (new TextEncoder().encode(password).length > 128) throw new Error('Tsubasa 密码不能超过 128 字节。')
+    const portCount = Number(draft.tsubasaPortCount)
+    if (!Number.isInteger(portCount) || portCount < 1 || portCount > 16) {
+      throw new Error('Tsubasa 连续监听端口数须为 1–16 的整数。')
+    }
+    const paths = Number(draft.tsubasaPaths)
+    if (!Number.isInteger(paths) || paths < 0 || paths > 16) {
+      throw new Error('Tsubasa 并发路径数须为 0（自动）或 1–16 的整数。')
+    }
+    const listenPort = Number(draft.listenPort)
+    if (Number.isInteger(listenPort) && listenPort > 0 && listenPort + portCount - 1 > 65535) {
+      throw new Error(`Tsubasa 监听端口范围 :${listenPort}–${listenPort + portCount - 1} 超出 65535 上限。`)
+    }
+    for (const ep of workingEndpoints) {
+      if (!ep.enabled) continue
+      const epPort = Number(ep.port)
+      if (Number.isInteger(epPort) && epPort > 0 && epPort + portCount - 1 > 65535) {
+        throw new Error(`Tsubasa 连接入口「${ep.name}」端口范围 :${epPort}–${epPort + portCount - 1} 超出 65535 上限。`)
+      }
+    }
+    const maxRate = validateTsubasaMaxRate(draft.tsubasaMaxRate)
+    const tsubasa: TsubasaConfig = {
+      password,
+      look: draft.tsubasaLook === 'quic' ? 'quic' : 'obfs',
+      fec: Boolean(draft.tsubasaFec),
+    }
+    if (tsubasa.look === 'quic') {
+      const lookDomain = draft.tsubasaLookDomain.trim().toLowerCase()
+      if (!isValidTsubasaLookDomain(lookDomain)) {
+        throw new Error('Tsubasa QUIC 伪装域名（look_domain）须为至少两级的小写域名，不能是 IP 或带端口。')
+      }
+      tsubasa.look_domain = lookDomain
+      const fallbackSite = validateTsubasaFallbackSite(draft.tsubasaFallbackSite)
+      if (fallbackSite) tsubasa.fallback_site = fallbackSite
+    } else if (draft.tsubasaObfsPrefix === 'tls') {
+      tsubasa.obfs_prefix = 'tls'
+    }
+    if (portCount > 1) tsubasa.port_count = portCount
+    if (paths > 0) tsubasa.paths = paths
+    if (maxRate) tsubasa.max_rate = maxRate
+    tunnel.tsubasa = tsubasa
+  } else if (draft.protocol === 'hysteria2') {
     if (!draft.password.trim()) throw new Error('请输入 Hysteria2 密码。')
     tunnel.hysteria2 = { password: draft.password.trim() }
     tunnel.cert_pem = draft.cert.trim()
@@ -1084,15 +1241,16 @@ export function buildMultiNodeSavePayload(
     const a = activeEntries[i]
     const aNet = tunnelDraftNet(a.entry.config)
     const aHost = a.entry.config.listen.trim() || '127.0.0.1'
-    const aPort = Number(a.entry.config.listenPort)
+    const [aStart, aEnd] = tunnelDraftPortRange(a.entry.config)
     for (let j = i + 1; j < activeEntries.length; j++) {
       const b = activeEntries[j]
       const bNet = tunnelDraftNet(b.entry.config)
       const bHost = b.entry.config.listen.trim() || '127.0.0.1'
-      const bPort = Number(b.entry.config.listenPort)
-      if (aNet === bNet && aPort === bPort && listenOverlap(aHost, bHost)) {
+      const [bStart, bEnd] = tunnelDraftPortRange(b.entry.config)
+      if (aNet === bNet && aStart > 0 && bStart > 0 && aStart <= bEnd && bStart <= aEnd && listenOverlap(aHost, bHost)) {
+        const rangeLabel = aStart === aEnd && bStart === bEnd ? `:${aStart}` : `:${Math.max(aStart, bStart)}–${Math.min(aEnd, bEnd)}`
         throw new Error(
-          `协议「${tunnelDraftTabLabel(a.entry, a.idx)}」与「${tunnelDraftTabLabel(b.entry, b.idx)}」的本地监听（${aNet.toUpperCase()} :${aPort}）冲突；同端口仅允许 TCP 与 UDP 协议共存。`,
+          `协议「${tunnelDraftTabLabel(a.entry, a.idx)}」与「${tunnelDraftTabLabel(b.entry, b.idx)}」的本地监听（${aNet.toUpperCase()} ${rangeLabel}）冲突；同端口仅允许 TCP 与 UDP 协议共存。`,
         )
       }
     }

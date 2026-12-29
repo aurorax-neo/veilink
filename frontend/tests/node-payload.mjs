@@ -484,3 +484,242 @@ test('Single-gateway multi-protocol payload supports TCP+UDP same-port coexisten
   )
   assert.match(wrongEp || '', /所选连接地址/)
 })
+
+test('Tsubasa quic & obfs payloads normalize domains, reject overflow & invalid inputs, and clear on tab switch', () => {
+  const { format, payload } = loadModules()
+
+  // 1. look: 'quic' normalizes domain, accepts IPv6 bracketed fallback_site and "none", omits obfs_prefix
+  const { draft, endpoints, originalTunnel } = payload.nodeToDraft(undefined, 'ts-quic')
+  Object.assign(draft, {
+    name: 'Tsubasa QUIC GW',
+    listen: '0.0.0.0',
+    listenPort: '443',
+    protocol: 'tsubasa',
+    password: 'tsubasa-secret-key-43chars-example-01234567',
+    tsubasaLook: 'quic',
+    tsubasaObfsPrefix: 'tls',
+    tsubasaLookDomain: '  Cloudflare.COM  ',
+    tsubasaFallbackSite: '[2606:4700:4700::1111]:443',
+    tsubasaPortCount: 4,
+    tsubasaPaths: 4,
+    tsubasaFec: true,
+    tsubasaMaxRate: '200Mbps',
+    // Simulate stale TLS / REALITY / XHTTP / VLESS fields that MUST be stripped
+    security: 'tls',
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+    ca: DEMO_CERT,
+    flow: 'xtls-rprx-vision',
+    enc: 'mlkem768x25519plus.random.600s.demo',
+  })
+  endpoints[0].host = 'ts.example.com'
+  endpoints[0].port = 443
+
+  assert.equal(payload.tunnelDraftNet(draft), 'udp')
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.tunnelDraftPortRange(draft))), [443, 446])
+
+  const quicOut = payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel)
+  assert.equal(quicOut.tunnel.protocol, 'tsubasa')
+  assert.equal(quicOut.tunnel.transport_security, '')
+  assert.equal(quicOut.tunnel.cert_pem, undefined)
+  assert.equal(quicOut.tunnel.key_pem, undefined)
+  assert.equal(quicOut.tunnel.ca_pem, undefined)
+  assert.equal(quicOut.tunnel.reality, undefined)
+  assert.equal(quicOut.tunnel.hysteria2, undefined)
+  assert.equal(quicOut.tunnel.xhttp, undefined)
+  assert.equal(quicOut.tunnel.flow, undefined)
+  assert.equal(quicOut.tunnel.decryption, undefined)
+  assert.equal(quicOut.tunnel.encryption, undefined)
+  assert.equal(quicOut.tunnel.tsubasa.look, 'quic')
+  assert.equal(quicOut.tunnel.tsubasa.look_domain, 'cloudflare.com')
+  assert.equal(quicOut.tunnel.tsubasa.fallback_site, '[2606:4700:4700::1111]:443')
+  assert.equal(quicOut.tunnel.tsubasa.obfs_prefix, undefined)
+  assert.equal(quicOut.tunnel.tsubasa.port_count, 4)
+  assert.equal(quicOut.tunnel.tsubasa.paths, 4)
+  assert.equal(quicOut.tunnel.tsubasa.fec, true)
+  assert.equal(quicOut.tunnel.tsubasa.max_rate, '200Mbps')
+
+  // fallback_site: "none" accepted
+  draft.tsubasaFallbackSite = 'none'
+  const noneOut = payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel)
+  assert.equal(noneOut.tunnel.tsubasa.fallback_site, 'none')
+
+  // IP literal look_domain rejected
+  draft.tsubasaLookDomain = '1.1.1.1'
+  assert.throws(() => payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel), /伪装域名|look_domain/)
+
+  // Invalid max_rate rejected
+  draft.tsubasaLookDomain = 'cloudflare.com'
+  draft.tsubasaMaxRate = '0.5Kbps'
+  assert.throws(() => payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel), /带宽|max_rate/)
+  draft.tsubasaMaxRate = ''
+
+  // 2. look: 'obfs' with obfs_prefix: 'tls' omits look_domain and fallback_site
+  draft.tsubasaLook = 'obfs'
+  draft.tsubasaObfsPrefix = 'tls'
+  draft.tsubasaLookDomain = 'cloudflare.com'
+  draft.tsubasaFallbackSite = 'cloudflare.com:443'
+  draft.tsubasaPaths = 0
+  draft.tsubasaFec = false
+  const obfsOut = payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel)
+  assert.equal(obfsOut.tunnel.tsubasa.look, 'obfs')
+  assert.equal(obfsOut.tunnel.tsubasa.obfs_prefix, 'tls')
+  assert.equal(obfsOut.tunnel.tsubasa.look_domain, undefined)
+  assert.equal(obfsOut.tunnel.tsubasa.fallback_site, undefined)
+  assert.equal(obfsOut.tunnel.tsubasa.paths, undefined)
+  assert.equal(obfsOut.tunnel.tsubasa.fec, false)
+
+  // 3. Port-range overflow rejected for BOTH listenPort and custom ConnectEndpoint.port
+  const overflowListen = structuredClone(draft)
+  overflowListen.listenPort = '65534'
+  overflowListen.tsubasaPortCount = 4
+  assert.throws(() => payload.buildNodeSavePayload('server', overflowListen, endpoints, originalTunnel), /65535/)
+
+  const multiOverflow = payload.nodeToMultiDraft(undefined, 'gw-ovf')
+  multiOverflow.meta.name = 'Overflow GW'
+  multiOverflow.sharedEndpoints[0].host = 'ts.example.com'
+  Object.assign(multiOverflow.tunnels[0].config, {
+    protocol: 'tsubasa',
+    listen: '0.0.0.0',
+    listenPort: '443',
+    password: 'tsubasa-secret-key-43chars-example-01234567',
+    tsubasaLook: 'obfs',
+    tsubasaPortCount: 2,
+  })
+  multiOverflow.tunnels[0].endpointMode = 'custom'
+  multiOverflow.tunnels[0].customEndpoints = [
+    { id: 'ep-hi', name: 'High', host: 'ts.example.com', port: 65535, enabled: true },
+  ]
+  assert.throws(
+    () => payload.buildMultiNodeSavePayload('server', multiOverflow.meta, multiOverflow.sharedEndpoints, multiOverflow.tunnels),
+    /65535/,
+  )
+
+  // 4. Same-gateway UDP range overlap rejected (Hysteria2 :445 vs Tsubasa :443..446), while TCP :443 + Tsubasa UDP :443..446 allowed
+  const multi = payload.nodeToMultiDraft(undefined, 'gw-coexist')
+  multi.meta.name = 'Coexist GW'
+  multi.sharedEndpoints[0].host = 'gw.example.com'
+  Object.assign(multi.tunnels[0].config, {
+    protocol: 'vless',
+    transport: 'tcp',
+    security: 'reality',
+    listen: '0.0.0.0',
+    listenPort: '443',
+    dest: 'www.microsoft.com:443',
+    privateKey: 'privkey1',
+    shortIDs: '01020304',
+    names: 'www.microsoft.com',
+  })
+  const tsTab = payload.createNewTunnelDraftEntry(multi.tunnels, multi.sharedEndpoints)
+  Object.assign(tsTab.config, {
+    protocol: 'tsubasa',
+    transport: 'quic',
+    listen: '0.0.0.0',
+    listenPort: '443',
+    password: 'tsubasa-secret-key-43chars-example-01234567',
+    tsubasaLook: 'quic',
+    tsubasaLookDomain: 'cloudflare.com',
+    tsubasaPortCount: 4,
+    tsubasaFec: true,
+  })
+  multi.tunnels.push(tsTab)
+  const coexistSaved = payload.buildMultiNodeSavePayload('server', multi.meta, multi.sharedEndpoints, multi.tunnels)
+  assert.equal(coexistSaved.tunnels.length, 2)
+  assert.equal(coexistSaved.tunnels[1].tunnel.protocol, 'tsubasa')
+
+  // Round-trip back through nodeToMultiDraft
+  const rt = payload.nodeToMultiDraft({
+    id: 'srv-coexist',
+    ...coexistSaved,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 100,
+    error: '',
+  })
+  assert.equal(rt.tunnels[1].config.protocol, 'tsubasa')
+  assert.equal(rt.tunnels[1].config.tsubasaLook, 'quic')
+  assert.equal(rt.tunnels[1].config.tsubasaLookDomain, 'cloudflare.com')
+  assert.equal(rt.tunnels[1].config.tsubasaPortCount, 4)
+  assert.equal(rt.tunnels[1].config.tsubasaFec, true)
+
+  // Adding Hysteria2 on UDP :445 overlaps Tsubasa UDP :443..446
+  const hyOverlap = payload.createNewTunnelDraftEntry(multi.tunnels, multi.sharedEndpoints)
+  Object.assign(hyOverlap.config, {
+    protocol: 'hysteria2',
+    transport: 'quic',
+    security: 'tls',
+    listen: '0.0.0.0',
+    listenPort: '445',
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+    password: 'hy2-password',
+  })
+  const multiOverlap = structuredClone(multi.tunnels)
+  multiOverlap.push(hyOverlap)
+  assert.throws(
+    () => payload.buildMultiNodeSavePayload('server', multi.meta, multi.sharedEndpoints, multiOverlap),
+    /UDP.*冲突/,
+  )
+
+  // validateMapping rejects UDP mapping on :445 overlapping Tsubasa :443..446
+  const srvNode = {
+    id: 'srv-coexist',
+    ...coexistSaved,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: Math.floor(Date.now() / 1000),
+    error: '',
+  }
+  const cliNode = {
+    id: 'cli-1',
+    name: 'Client-1',
+    role: 'client',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: Math.floor(Date.now() / 1000),
+    error: '',
+  }
+  const mapClash = format.validateMapping(
+    {
+      name: 'UDP-445',
+      serverId: 'srv-coexist',
+      clientId: 'cli-1',
+      tunnelId: 'primary',
+      pool: 1,
+      listenHost: '0.0.0.0',
+      listenPort: '445',
+      targetHost: '127.0.0.1',
+      targetPort: '53',
+      network: 'udp',
+      enabled: true,
+    },
+    [srvNode, cliNode],
+    [],
+  )
+  assert.match(mapClash || '', /本地隧道监听冲突/)
+
+  // 5. Switching draft tab from tsubasa back to vless or hysteria2 emits undefined for tunnel.tsubasa
+  const switchedVless = structuredClone(draft)
+  switchedVless.protocol = 'vless'
+  switchedVless.transport = 'tcp'
+  switchedVless.security = 'tls'
+  switchedVless.cert = DEMO_CERT
+  switchedVless.key = DEMO_KEY
+  const vlessOut = payload.buildNodeSavePayload('server', switchedVless, endpoints, originalTunnel)
+  assert.equal(vlessOut.tunnel.tsubasa, undefined)
+
+  const switchedHy2 = structuredClone(draft)
+  switchedHy2.protocol = 'hysteria2'
+  switchedHy2.transport = 'quic'
+  switchedHy2.security = 'tls'
+  switchedHy2.cert = DEMO_CERT
+  switchedHy2.key = DEMO_KEY
+  switchedHy2.password = 'hy2-secret'
+  const hy2Out = payload.buildNodeSavePayload('server', switchedHy2, endpoints, originalTunnel)
+  assert.equal(hy2Out.tunnel.tsubasa, undefined)
+})

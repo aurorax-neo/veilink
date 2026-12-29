@@ -69,6 +69,25 @@ export function AboutView() {
               paddingBlockStart: 12,
               borderBlockStart: 'var(--hairline-width) solid var(--line-hairline)',
               display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <strong style={{ fontSize: 'var(--fs-body)', fontWeight: 'var(--fw-medium)' }}>
+              {dict.about.requiredNoticesTitle}
+            </strong>
+            <div className="mono ltr-force" style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-secondary)' }}>
+              Required Notice: Copyright 2026 Veilink Authors (https://github.com/aurorax-neo/veilink)
+            </div>
+            <div className="mono ltr-force" style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-secondary)' }}>
+              Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+            </div>
+          </div>
+          <div
+            style={{
+              paddingBlockStart: 12,
+              borderBlockStart: 'var(--hairline-width) solid var(--line-hairline)',
+              display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 12,

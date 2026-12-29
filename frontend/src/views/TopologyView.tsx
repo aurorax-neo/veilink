@@ -98,6 +98,7 @@ export function TopologyView() {
       { value: '', label: dict.topology.allProtocols },
       { value: 'reality', label: 'REALITY' },
       { value: 'hysteria2', label: 'Hysteria2' },
+      { value: 'tsubasa', label: 'Tsubasa' },
       { value: 'xhttp', label: 'XHTTP' },
       { value: 'tls', label: 'TLS' },
       { value: 'vless', label: 'VLESS' },

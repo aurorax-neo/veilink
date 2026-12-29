@@ -860,14 +860,16 @@ export function TopologyCanvas({
               return labels.slice(0, 2)
             })()
             const extraProtoCount = Math.max(0, activeEntries.length - protoLabels.length)
+            const joinedProto = protoLabels.join(' · ')
             const protoText =
               protoLabels.length === 0
                 ? ''
-                : extraProtoCount > 0
+                : extraProtoCount > 0 || (protoLabels.length > 1 && joinedProto.length > 12)
                   ? `${protoLabels[0]} +${activeEntries.length - 1}`
-                  : protoLabels.join(' · ')
-            const protoReserveUnits = protoText ? Math.ceil(visualTextUnits(protoText) * 0.88) + 3 : 0
-            const nameBudgetUnits = Math.max(9, 29 - protoReserveUnits)
+                  : joinedProto
+            const cardUnits = Math.max(14, Math.floor((pos.width - 28) / 8.2))
+            const protoReserveUnits = protoText ? Math.ceil(visualTextUnits(protoText) * 0.96) + 2 : 0
+            const nameBudgetUnits = Math.max(6, cardUnits - protoReserveUnits)
             const sub = abnormal
               ? attentionReasons(node, refNow)[0] || labels?.attention || '需关注'
               : node.address
