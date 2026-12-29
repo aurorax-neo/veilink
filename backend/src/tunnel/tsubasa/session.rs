@@ -21,7 +21,7 @@ use crate::tunnel::mono_now_ms;
 
 use super::crypto::{
     derive_base_psk_cached, derive_binding_psk, Caps, Initiator, KemStep, KemUpgradeExchange,
-    MultiResponder, PathJoin, PeerKeyEntry, Session, PSK_SIZE,
+    MultiResponder, PathJoin, PeerKeyEntry, ReplyMeta, Session, PSK_SIZE,
 };
 use super::mimic_quic::{
     AcceptOutcome, ProbeRelay, QuicClientHandshake, QuicDataShaper, QuicServerAcceptor,
@@ -711,6 +711,14 @@ impl ServerEndpointState {
                 sched.activate_path(meta_path, self.spare_ports[sock_idx], now);
             }
         }
+        let route = ServerPathRoute {
+            sock_idx,
+            peer_addr,
+        };
+        let route_was_missing = sess.route_for_path(meta_path).is_none();
+        if route_was_missing {
+            sess.set_route(meta_path, route);
+        }
         let is_latest = sess.shared.ingest_plaintext(
             plain,
             meta_path,
@@ -720,14 +728,8 @@ impl ServerEndpointState {
             &sess.mux,
             &sess.ctrl_tx,
         );
-        if is_latest || sess.route_for_path(meta_path).is_none() {
-            sess.set_route(
-                meta_path,
-                ServerPathRoute {
-                    sock_idx,
-                    peer_addr,
-                },
-            );
+        if is_latest && !route_was_missing {
+            sess.set_route(meta_path, route);
         }
     }
 
@@ -914,8 +916,7 @@ impl ServerEndpointState {
                 if inner_tick.shared.last_data_ms.load(Ordering::Relaxed) == 0
                     && now.saturating_sub(init_now) >= 5_000
                 {
-                    inner_tick.shared.closed.store(true, Ordering::Release);
-                    inner_tick.mux.close();
+                    inner_tick.close();
                     break;
                 }
                 inner_tick.mux.tick(now);
@@ -1433,8 +1434,17 @@ impl TsubasaServerEndpoint {
         for offset in 0..port_count {
             let port = (base_port + i64::from(offset)) as u16;
             let sa = SocketAddr::new(ip, port);
-            let sock = make_udp_socket(sa)
-                .map_err(|e| format!("bind tsubasa udp {sa}: {e}"))?;
+            let sock = match make_udp_socket(sa) {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(std_socks);
+                    let mut reg = crate::tunnel::bound_addr_registry().lock();
+                    for bound in &local_addrs {
+                        reg.remove(&(true, *bound));
+                    }
+                    return Err(format!("bind tsubasa udp {sa}: {e}"));
+                }
+            };
             local_addrs.push(sock.local_addr().unwrap_or(sa));
             spare_ports.push(port);
             std_socks.push(sock);
@@ -1914,7 +1924,7 @@ async fn connect_quic_handshake(
     server_name: &str,
     path_join: Option<PathJoin>,
     timeout: Duration,
-) -> Result<(Session, WireCodec), String> {
+) -> Result<(Session, WireCodec, ReplyMeta), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let attempt_span = Duration::from_millis(750);
     let retry_step = Duration::from_millis(QUIC_RETRY_MS.min(timeout.as_millis() as u64 / 2 + 1));
@@ -1958,9 +1968,9 @@ async fn connect_quic_handshake(
             }
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut buf)).await {
                 for hs_cand in attempts.iter_mut().rev() {
-                    if let Ok(Some(session)) = hs_cand.receive(&buf[..n]) {
+                    if let Ok(Some((session, meta))) = hs_cand.receive_with_meta(&buf[..n]) {
                         let shaper = Arc::new(QuicDataShaper::new(&binding_psk, true, true));
-                        return Ok((session, WireCodec::Quic { shaper }));
+                        return Ok((session, WireCodec::Quic { shaper }, meta));
                     }
                 }
             }
@@ -2046,7 +2056,10 @@ pub async fn tsubasa_connect_session(
     let sock0 = make_client_udp_socket(target_addrs[0])
         .map_err(|e| format!("create client udp socket: {e}"))?;
     let (session, codec) = if is_quic {
-        connect_quic_handshake(&sock0, binding_psk, server_name, None, HANDSHAKE_TIMEOUT).await?
+        let (s, c, _) =
+            connect_quic_handshake(&sock0, binding_psk, server_name, None, HANDSHAKE_TIMEOUT)
+                .await?;
+        (s, c)
     } else {
         connect_obfs_handshake(&sock0, binding_psk, mode).await?
     };
@@ -2131,14 +2144,26 @@ pub async fn tsubasa_connect_session(
                         path: p as u8,
                         back: false,
                     };
-                    if connect_quic_handshake(&sock, binding_psk, &sn_p, Some(pj), PATH_JOIN_TIMEOUT)
-                        .await
-                        .is_err()
+                    match connect_quic_handshake(
+                        &sock,
+                        binding_psk,
+                        &sn_p,
+                        Some(pj),
+                        PATH_JOIN_TIMEOUT,
+                    )
+                    .await
                     {
-                        sh_p.scheduler
-                            .lock()
-                            .mark_port_penalized(target.port(), mono_now_ms());
-                        return;
+                        Ok((_, _, meta)) if !meta.here => {
+                            sh_p.close_and_abort(&mx_p);
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            sh_p.scheduler
+                                .lock()
+                                .mark_port_penalized(target.port(), mono_now_ms());
+                            return;
+                        }
                     }
                 }
                 if sh_p.closed.load(Ordering::Acquire) {
@@ -2341,6 +2366,7 @@ pub async fn tsubasa_connect_session(
                     let sn_r = server_name_owned.clone();
                     let sh_rot_track = sh_tick.clone();
                     let rot_handle = tokio::spawn(async move {
+                        let mut session_gone = false;
                         let res = async {
                             let new_sock = make_client_udp_socket(next_addr)
                                 .map_err(|e| e.to_string())?;
@@ -2350,7 +2376,7 @@ pub async fn tsubasa_connect_session(
                                     path: dead_p,
                                     back: true,
                                 };
-                                connect_quic_handshake(
+                                let (_, _, meta) = connect_quic_handshake(
                                     &new_sock,
                                     binding_psk,
                                     &sn_r,
@@ -2358,10 +2384,19 @@ pub async fn tsubasa_connect_session(
                                     PATH_JOIN_TIMEOUT,
                                 )
                                 .await?;
+                                if !meta.here {
+                                    session_gone = true;
+                                    return Err("server session sid no longer present".to_string());
+                                }
                             }
                             Ok::<Arc<UdpSocket>, String>(new_sock)
                         }
                         .await;
+                        if session_gone {
+                            rot_r.lock()[dead_p as usize] = false;
+                            sh_r.close_and_abort(&mx_r);
+                            return;
+                        }
                         match res {
                             Ok(new_sock) if !sh_r.closed.load(Ordering::Acquire) => {
                                 let old_retire = pr_r.read()[dead_p as usize].clone();
@@ -2800,6 +2835,7 @@ mod tests {
             let mut policy = FaultPolicy::new(1);
             policy.loss_pct = 15;
             policy.max_jitter_ms = 25;
+            let dropped_loss = policy.dropped_by_loss.clone();
             let proxy = UdpFaultProxy::start(srv_port as u16, 1, policy).await;
 
             let map_direct_port = reserve_tcp();
@@ -2950,6 +2986,10 @@ mod tests {
                 udp_ok += 1;
             }
             assert_eq!(udp_ok, 8);
+            assert!(
+                dropped_loss.load(Ordering::Relaxed) > 0,
+                "{label}: expected 15% loss fault injector to drop packets during e2e transfer"
+            );
 
             let snap = srv_rt.traffic().snapshot();
             for mid in [&m_direct.id, &m_smux.id, &m_udp.id] {
@@ -3883,7 +3923,18 @@ mod tests {
     #[test]
     fn make_udp_socket_registers_explicit_ports_and_enforces_exclusive_bind() {
         // Ephemeral port (0) must NOT set SO_REUSEPORT or pollute bound_addr_registry().
-        let eph = super::make_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        // Keep looping only if the OS recycled an ephemeral port that an earlier parallel test
+        // had previously bound as an explicit server port.
+        let mut held_recycled = Vec::new();
+        let eph = loop {
+            let pre = crate::tunnel::bound_addr_registry().lock().clone();
+            let cand = super::make_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+            let sa = cand.local_addr().unwrap();
+            if !pre.contains(&(true, sa)) {
+                break cand;
+            }
+            held_recycled.push(cand);
+        };
         let eph_sa = eph.local_addr().unwrap();
         assert!(
             !crate::tunnel::bound_addr_registry()
@@ -3897,6 +3948,7 @@ mod tests {
             "ephemeral socket must not enable SO_REUSEPORT"
         );
         drop(eph);
+        drop(held_recycled);
 
         // Explicit server port must register in bound_addr_registry() and allow same-process rebind.
         let port = reserve_udp() as u16;
@@ -3929,6 +3981,9 @@ mod tests {
                 .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
                 .unwrap();
             let f_sa = foreign.local_addr().unwrap().as_socket().unwrap();
+            crate::tunnel::bound_addr_registry()
+                .lock()
+                .remove(&(true, f_sa));
             let err = super::make_udp_socket(f_sa)
                 .expect_err("foreign SO_REUSEPORT UDP port must be rejected by ensure_exclusive_bind");
             assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
@@ -4086,5 +4141,129 @@ mod tests {
 
         let _ = stop_tx.send(true);
         ep.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_port_partial_bind_failure_rolls_back_bound_addr_registry() {
+        let base = reserve_udp_range(2);
+        let sa0: SocketAddr = format!("127.0.0.1:{base}").parse().unwrap();
+        let sa1: SocketAddr = format!("127.0.0.1:{}", base + 1).parse().unwrap();
+        crate::tunnel::bound_addr_registry()
+            .lock()
+            .remove(&(true, sa0));
+        crate::tunnel::bound_addr_registry()
+            .lock()
+            .remove(&(true, sa1));
+
+        // Occupy port `base + 1` with a non-reusable external UDP socket so offset 0 succeeds
+        // and offset 1 fails with AddrInUse.
+        let blocker = std::net::UdpSocket::bind(sa1).expect("bind blocker on base+1");
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: base,
+            tsubasa: Tsubasa {
+                password: "partial-bind-rollback-password".to_string(),
+                look: "obfs".to_string(),
+                port_count: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(Vec::new()));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        assert!(
+            super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).is_err(),
+            "multi-port bind must fail when port offset 1 is occupied"
+        );
+        assert!(
+            !crate::tunnel::bound_addr_registry()
+                .lock()
+                .contains(&(true, sa0)),
+            "partial multi-port bind failure must roll back offset 0 from bound_addr_registry()"
+        );
+        drop(blocker);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_path_join_here_false_closes_client_session_immediately() {
+        let srv_port = reserve_udp_range(2);
+        let policy = FaultPolicy::new(2);
+        let blackholes = policy.blackhole_ports.clone();
+        let proxy = UdpFaultProxy::start(srv_port as u16, 2, policy).await;
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "quic-here-false-detect-password".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 2,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let binding = make_test_binding("b-here", "12121212-3434-5656-7878-909090909090");
+        let bindings_ref1 = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx1, stop_rx1) = tokio::sync::watch::channel(false);
+        let ep1 = super::TsubasaServerEndpoint::bind(&local, bindings_ref1, stop_rx1).unwrap();
+
+        let proxy_addr: SocketAddr =
+            format!("127.0.0.1:{}", proxy.listen_base_port).parse().unwrap();
+        let cli = super::tsubasa_connect_session(
+            &[(proxy_addr, 2)],
+            &local,
+            &binding,
+            "127.0.0.1",
+        )
+        .await
+        .expect("connect quic");
+        let srv_sess1 = tokio::time::timeout(Duration::from_secs(5), ep1.accept_session())
+            .await
+            .expect("accept1")
+            .unwrap();
+
+        // Simulate server restart: shut down ep1 and bind a fresh ep2 on the same ports (losing old sid).
+        srv_sess1.close();
+        let _ = stop_tx1.send(true);
+        ep1.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let bindings_ref2 = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+        let ep2 = super::TsubasaServerEndpoint::bind(&local, bindings_ref2, stop_rx2).unwrap();
+        // Wait briefly for ep2's supervisor to populate its keyring.
+        for _ in 0..30 {
+            if !ep2.state.keyring.read().entries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Blackhole port 0 so client dead-path rotation performs a QUIC PathJoin to port 1 on ep2.
+        // ep2 does not have old `sid`, so it replies with `ReplyMeta { here: false, .. }`.
+        blackholes[0].store(true, Ordering::Relaxed);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if cli.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cli.is_closed(),
+            "client session must close promptly upon receiving PathJoin ReplyMeta.here == false"
+        );
+
+        let _ = stop_tx2.send(true);
+        ep2.close();
+        drop(proxy);
     }
 }

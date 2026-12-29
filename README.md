@@ -319,7 +319,7 @@ docker run -itd \
 | VLESS TCP + REALITY | 公私钥、Short ID、Server Name 匹配；可选 Encryption、Vision、ML-DSA-65 后量子验证、SpiderX/Y 伪装 |
 | VLESS TCP + plain | 必须启用 Encryption；禁止 Vision |
 | Hysteria2 | 独立 UDP/QUIC + TLS；需要证书、私钥和密码；不叠加 VLESS Encryption、REALITY、XHTTP、Vision |
-| Tsubasa | 独立 UDP 1-RTT 混合后量子隧道（支持 `obfs` 首包 `plain`/`tls` 伪装或 `quic` 域名伪装与可选 `fallback_site`、`GF(256)` FEC、可选 `max_rate`、`1–16` 连续端口与并发多路径）；仅需共享密码，支持与同端口 TCP 监听共存；不叠加证书 PEM、TLS、REALITY、XHTTP、VLESS Encryption、Vision |
+| Tsubasa | 独立 UDP 1-RTT 混合后量子隧道（支持 `obfs` 首包 `plain`/`tls` 伪装或 `quic` 域名伪装与可选 `fallback_site`、`GF(256)` FEC、可选 `max_rate`、`1–16` 连续端口与并发多路径）；共享密码鉴权（`quic` 伪装需填写伪装域名），支持与同端口 TCP 监听共存；不叠加证书 PEM、TLS、REALITY、XHTTP、VLESS Encryption、Vision |
 | XHTTP | Veilink 双端业务通道；HTTP 版本与模式须符合下表和能力矩阵 |
 
 ML-DSA-65 新配置使用独立的 32 字节种子（Base64）生成签名密钥，不能复用 REALITY 的 X25519 私钥。v0.4.2 生成的 4032 字节展开私钥经严格校验后兼容读取，升级保留原密钥身份，无需重新生成。只填写私有材料时自动派生验证公钥；同时填写公钥时必须配对。回落目标须支持 TLS 1.3，且其证书握手记录需要容纳额外的 3309 字节签名，过短的证书链可能导致握手失败。私有材料只保存在服务端，不下发客户端。关闭时清空种子和验证公钥，或使用“关闭 ML-DSA-65”后保存。TLS / REALITY 下可清空可选 VLESS Encryption；无 TLS 的 plain / HTTP 仍须保留 Encryption，不能关闭全部传输保护。

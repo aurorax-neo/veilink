@@ -8,6 +8,20 @@ Release。
 
 ## [Unreleased]
 
+### Licensing & Upstream Attribution
+
+- **迁移开源许可证至 `PolyForm-Noncommercial-1.0.0` 并补全上游署名**（`LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md` / `Cargo.toml` / `AboutView.tsx`）：
+  - 将仓库根许可证更新为完整的 `PolyForm Noncommercial License 1.0.0`，并在 `NOTICE`、`THIRD_PARTY_NOTICES.md` 与 Web 控制台 `/about` 页面逐字保留 Veilink 与上游 `AFK-in-RL/tsubasa` 的 `Required Notice`。
+
+### Tsubasa v2 Native UDP Protocol
+
+- **原生纯 Rust 单文件 `Tsubasa v2` 抗劣化 UDP 隧道协议栈**（`tunnel/tsubasa/*` / `tunnel/mod.rs` / `model.rs` / `store.rs` / `httpapi.rs` / `master.rs`）：
+  - **1-RTT 混合后量子密码与抗主动探测**：基于 `Argon2id`（`t=3, m=64 MiB, p=4` 异步缓存）与每条 `Binding.uuid` 独立 HKDF 派生隔离密钥，结合 `X25519 + ML-KEM-768` 混合密钥协商、`Cap312` 8B 短包头与 AEAD 验证后才推进的 `8128` 位抗重放滑窗；支持 `obfs`（`plain` / `tls` 首包伪装 + 1-flight `GF(256)` Cauchy `TYPE_KEM` 升级并即时销毁 Phase 0）与 `quic`（Chrome QUIC v1 Initial `1250B` 握手伪装、AES-128 包头保护与共享 `<= 3x` 放大上限的异步 DNS `ProbeRelay` 回落转发）。
+  - **GF(256) 滑窗前向纠错、条带化 0-RTT 双向流与多路径自适应整形**：内置本原多项式 `0x11D` 增量 RREF 高斯消元滑窗 FEC（最大恢复 16 个并发丢失包）、带 SACK/NACK 与有界重传保护的 0-RTT 反向 TCP/UDP 多路复用器、`1–16` 连续 UDP 端口与多路径评分轮转调度器，以及非对称/对称包长黑洞自动探测与 `TYPE_FRAG` 分片规避（`SizeAutoShaper`）。
+  - **多租户 UDP 回包隔离与凭据热轮换安全**：为 `Tsubasa` 与 `Hysteria2` 反向 UDP 映射统一引入 `(binding_id, sid)` 跨租户回包隔离路由表、AEAD 验证后的 `O(1)` `peer_hints` 快路径与按源 IP 未认证握手限流；单通道密码轮换或绑定移除在 `< 1s` 内即时驱逐旧会话，同网关 `REALITY` / `VLESS` TCP 连接零中断共存。
+- **Web 控制台 `Tsubasa` 协议配置、端口范围冲突校验与拓扑可视化**（`NodeEditorModal.tsx` / `nodePayload.ts` / `format.ts` / `TopologyView.tsx` / `TopologyCanvas.tsx`）：
+  - 在居中 `NodeEditorModal` 中新增 `Tsubasa` 协议配置面板（独立鉴权密码与后端一键生成、`QUIC / Obfs` 伪装切换、`:start–end` 连续监听端口实时预览与 `> 65535` 越界告警、同网关 TCP+UDP 同端口共存提示及 `Checkbox` FEC 开关），并在 `/topology` 协议筛选器与节点列表中支持中性 `Tsubasa` 协议标签展示。
+
 ## [0.8.3] - 2026-12-21
 
 ### Web Console Micro-Interaction Hardening

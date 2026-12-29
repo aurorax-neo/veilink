@@ -40,8 +40,8 @@ pub fn parse_fallback_site(raw: &str, look_domain: &str) -> Result<Option<(Strin
     let is_bracketed = s.starts_with('[');
     let (host, port_str) = config::split_host_port(s)
         .map_err(|_| "tsubasa fallback_site must be none, host:port or [ipv6]:port".to_string())?;
-    if host.is_empty() {
-        return Err("tsubasa fallback_site host must not be empty".to_string());
+    if host.is_empty() || host.trim() != host {
+        return Err("tsubasa fallback_site host must not be empty or padded".to_string());
     }
     if is_bracketed {
         if !matches!(config::parse_ip_host(&host), Some(IpAddr::V6(_))) {
@@ -50,7 +50,9 @@ pub fn parse_fallback_site(raw: &str, look_domain: &str) -> Result<Option<(Strin
     } else if !store::host_ok(&host) {
         return Err("tsubasa fallback_site host is invalid".to_string());
     }
-    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if (port_str.len() > 1 && port_str.starts_with('0'))
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err("tsubasa fallback_site port must be 1-65535".to_string());
     }
     let port: u16 = port_str
@@ -143,9 +145,30 @@ pub fn validate_tsubasa_config(role: &str, local: &LocalTLS) -> Result<(), Strin
     }
     if role == "server" && local.listen_port > 0 {
         let eff_count = i64::from(t.effective_port_count());
-        if local.listen_port + eff_count - 1 > 65535 {
+        if local.listen_port.saturating_add(eff_count) - 1 > 65535 {
             return Err("tsubasa listen port range exceeds 65535".to_string());
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_site_rejects_leading_zero_port_and_padded_bracket_host() {
+        assert!(
+            parse_fallback_site("cloudflare.com:0443", "cloudflare.com").is_err(),
+            "leading-zero port 0443 must be rejected"
+        );
+        assert!(
+            parse_fallback_site("[ ::1 ]:443", "cloudflare.com").is_err(),
+            "inner whitespace inside bracketed IPv6 host must be rejected"
+        );
+        assert_eq!(
+            parse_fallback_site("[::1]:443", "cloudflare.com").unwrap(),
+            Some(("::1".to_string(), 443))
+        );
+    }
 }

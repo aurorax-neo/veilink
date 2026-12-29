@@ -17,6 +17,7 @@ pub const FEC_MAX_MISSING: usize = 16;
 const SOURCE_HDR_LEN: usize = 5; // [type(1), seq(4)]
 const REPAIR_HDR_LEN: usize = 7; // [type(1), first_seq(4), count(1), seed(1)]
 const MAX_FEC_SYMBOL_LEN: usize = 2048;
+pub const MAX_FEC_PAYLOAD_LEN: usize = MAX_FEC_SYMBOL_LEN - 2;
 const LOSS_MIN_SAMPLE: u32 = 16;
 const LOSS_SAMPLE_LAG: u32 = 16;
 const LOSS_SAMPLE_SPAN: u32 = 80;

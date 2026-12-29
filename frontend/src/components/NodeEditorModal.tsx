@@ -175,6 +175,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
         if (value === 'tsubasa') {
           next.transport = 'quic'
           next.flow = ''
+          if (next.tsubasaPassword === undefined) next.tsubasaPassword = ''
         } else if (value === 'hysteria2') {
           next.transport = 'quic'
           next.security = 'tls'
@@ -343,7 +344,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
             cfg.mldsa65Seed = res.private_key || ''
           } else if (kind === 'vless') {
             cfg.enc = res.decryption || ''
-          } else if (kind === 'hysteria2' || kind === 'tsubasa') {
+          } else if (kind === 'tsubasa') {
+            cfg.tsubasaPassword = res.password || ''
+          } else if (kind === 'hysteria2') {
             cfg.password = res.password || ''
           } else if (kind === 'certificate') {
             cfg.cert = res.cert_pem || ''
@@ -914,10 +917,10 @@ export const NodeEditorModal = memo(function NodeEditorModal({
             {draft.protocol === 'tsubasa' && (
               <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 14 }}>
                 <SecretField
-                  label="Tsubasa 共享密钥密码"
-                  value={draft.password}
+                  label="Tsubasa 鉴权密码"
+                  value={draft.tsubasaPassword ?? draft.password}
                   required
-                  onChange={(v) => updateDraft('password', v)}
+                  onChange={(v) => updateDraft('tsubasaPassword', v)}
                   actions={
                     <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('tsubasa')}>
                       <Sparkles size={13} />
@@ -989,7 +992,15 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       <span>连续监听端口数（1–16）</span>
                       {(() => {
                         const [s, e] = tunnelDraftPortRange(draft)
-                        return s > 0 && e > s ? (
+                        if (s <= 0) return null
+                        if (e > 65535) {
+                          return (
+                            <span className="mono tabular ltr-force" style={{ fontSize: 'var(--fs-caption)', color: 'var(--bad)' }}>
+                              {formatPortRange(s, e)} 超出 65535
+                            </span>
+                          )
+                        }
+                        return e > s ? (
                           <span className="mono tabular ltr-force" style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-muted)' }}>
                             {formatPortRange(s, e)}
                           </span>
@@ -1002,8 +1013,15 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       type="number"
                       min={1}
                       max={16}
-                      value={draft.tsubasaPortCount}
-                      onChange={(e) => updateDraft('tsubasaPortCount', Number(e.target.value))}
+                      value={draft.tsubasaPortCount || ''}
+                      onChange={(e) => updateDraft('tsubasaPortCount', e.target.value === '' ? 0 : Number(e.target.value))}
+                      onBlur={() => {
+                        if (!Number.isInteger(draft.tsubasaPortCount) || draft.tsubasaPortCount < 1) {
+                          updateDraft('tsubasaPortCount', 1)
+                        } else if (draft.tsubasaPortCount > 16) {
+                          updateDraft('tsubasaPortCount', 16)
+                        }
+                      }}
                     />
                   </div>
                   <div className="field">

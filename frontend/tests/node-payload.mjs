@@ -844,3 +844,93 @@ test('Pre-upgrade sessionStorage draft backfill fills missing tsubasa fields wit
     /look_domain/,
   )
 })
+
+test('Tsubasa isolates tsubasaPassword from Hysteria2 password, normalizes 0 max_rate, rejects leading-zero fallback port, and matches backend protocol fallback order', () => {
+  const { payload, format } = loadModules()
+
+  // 1. Existing Hysteria2 node loaded into multi-draft must NOT leak its password when protocol switches to tsubasa
+  const hy2Loaded = payload.nodeToMultiDraft({
+    id: 'srv-hy2',
+    name: 'Hy2 GW',
+    role: 'server',
+    address: 'gw.example.com',
+    port: 443,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 100,
+    error: '',
+    tunnel: {
+      protocol: 'hysteria2',
+      listen_port: 443,
+      cert_pem: DEMO_CERT,
+      key_pem: DEMO_KEY,
+      hysteria2: { password: 'hy2-only-secret-password' },
+    },
+  })
+  assert.equal(hy2Loaded.tunnels[0].config.password, 'hy2-only-secret-password')
+  assert.equal(hy2Loaded.tunnels[0].config.tsubasaPassword, '')
+
+  // Switching protocol to tsubasa without setting tsubasaPassword must reject empty Tsubasa password (never submit hy2 password!)
+  const switchedToTs = structuredClone(hy2Loaded)
+  switchedToTs.tunnels[0].config.protocol = 'tsubasa'
+  switchedToTs.tunnels[0].config.tsubasaLook = 'obfs'
+  assert.throws(
+    () =>
+      payload.buildMultiNodeSavePayload(
+        'server',
+        switchedToTs.meta,
+        switchedToTs.sharedEndpoints,
+        switchedToTs.tunnels,
+      ),
+    /Tsubasa.*密码/,
+  )
+
+  // Setting tsubasaPassword preserves Hysteria2 password untouched on the draft
+  switchedToTs.tunnels[0].config.tsubasaPassword = 'tsubasa-distinct-secret'
+  const tsSaved = payload.buildMultiNodeSavePayload(
+    'server',
+    switchedToTs.meta,
+    switchedToTs.sharedEndpoints,
+    switchedToTs.tunnels,
+  )
+  assert.equal(tsSaved.tunnel.tsubasa.password, 'tsubasa-distinct-secret')
+  assert.equal(switchedToTs.tunnels[0].config.password, 'hy2-only-secret-password')
+
+  // 2. "0" and "0Mbps" max_rate normalize to omitted max_rate (unlimited, matching backend model::bandwidth_bytes)
+  for (const zeroRate of ['0', '0Kbps', '0Mbps', '0Gbps']) {
+    switchedToTs.tunnels[0].config.tsubasaMaxRate = zeroRate
+    const outZero = payload.buildMultiNodeSavePayload(
+      'server',
+      switchedToTs.meta,
+      switchedToTs.sharedEndpoints,
+      switchedToTs.tunnels,
+    )
+    assert.equal(outZero.tunnel.tsubasa.max_rate, undefined, `max_rate=${zeroRate} should normalize to unlimited`)
+  }
+
+  // 3. Leading-zero fallback_site port (e.g. "cloudflare.com:0443") rejected to match backend parse_fallback_site
+  switchedToTs.tunnels[0].config.tsubasaLook = 'quic'
+  switchedToTs.tunnels[0].config.tsubasaLookDomain = 'cloudflare.com'
+  switchedToTs.tunnels[0].config.tsubasaFallbackSite = 'cloudflare.com:0443'
+  assert.throws(
+    () =>
+      payload.buildMultiNodeSavePayload(
+        'server',
+        switchedToTs.meta,
+        switchedToTs.sharedEndpoints,
+        switchedToTs.tunnels,
+      ),
+    /端口|fallback_site/,
+  )
+
+  // 4. Empty protocol fallback order matches backend LocalTLS::effective_protocol (hysteria2 before tsubasa, whitespace ignored)
+  assert.equal(
+    format.tunnelConfigNet({
+      protocol: '',
+      hysteria2: { password: '   ' },
+      tsubasa: { password: '   ' },
+    }),
+    'tcp',
+  )
+})

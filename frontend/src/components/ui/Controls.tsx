@@ -709,9 +709,9 @@ export function SecretField({
 
   return (
     <div className="field">
-      <div className="field-label">
-        <label htmlFor={fieldId}>{label}</label>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      <div className="field-label" style={{ flexWrap: 'wrap', rowGap: 6 }}>
+        <label htmlFor={fieldId} style={{ flexShrink: 0 }}>{label}</label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginInlineStart: 'auto' }}>
           {actions}
           <button
             type="button"

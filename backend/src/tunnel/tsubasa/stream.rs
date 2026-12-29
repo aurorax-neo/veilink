@@ -46,6 +46,7 @@ const STREAM_FIN_LEN: usize = 13; // kind(1) + sid(4) + off(8)
 const STREAM_RST_LEN: usize = 6; // kind(1) + sid(4) + code(1)
 const STREAM_MAXDATA_LEN: usize = 13; // kind(1) + sid(4) + max(8)
 const MIN_MAX_PAYLOAD: usize = 64;
+const MAX_MUX_PAYLOAD: usize = super::fec::MAX_FEC_PAYLOAD_LEN;
 
 const FEC_ENCODER_WINDOW: usize = 16;
 const MAX_PENDING_TX: usize = 256;
@@ -59,6 +60,7 @@ const MAX_REMOTE_STREAM_ID_WINDOW: u64 =
     (MAX_CONCURRENT_REMOTE_STREAMS + MAX_RETIRED_REMOTE_IDS) as u64 * 2;
 const BASE_RTO_MS: u64 = 70;
 const MAX_RTO_MS: u64 = 350;
+const MAX_STREAM_RETX: u32 = 24;
 const NACK_DELAY_MS: u64 = 35;
 const NACK_COOLDOWN_MS: u64 = 45;
 const NACK_RETX_COOLDOWN_MS: u64 = 35;
@@ -740,7 +742,7 @@ impl TsubasaStreamMux {
             inner: Mutex::new(MuxInner {
                 is_client,
                 next_stream_id: initial_id,
-                max_payload: max_payload.max(MIN_MAX_PAYLOAD),
+                max_payload: max_payload.clamp(MIN_MAX_PAYLOAD, MAX_MUX_PAYLOAD),
                 fec_enabled,
                 fec_enc: SlidingFecEncoder::new(fec_enabled, FEC_ENCODER_WINDOW),
                 fec_dec: SlidingFecDecoder::new(),
@@ -1438,8 +1440,10 @@ impl TsubasaStreamMux {
                 let mut retx_opens = Vec::new();
                 let mut retx_fins = Vec::new();
                 let mut retx_chunks: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+                let mut timed_out_streams = Vec::new();
                 let mut dirty_tallies = Vec::new();
                 let mut nack_ranges: Vec<(u32, u64, u64)> = Vec::new();
+                let mut wake_read = Vec::new();
                 let pending_len = inner.pending_tx.len();
                 let can_send_data = pending_len < MAX_PENDING_TX;
                 let can_send_ctrl = pending_len < MAX_CTRL_PENDING_TX;
@@ -1448,6 +1452,22 @@ impl TsubasaStreamMux {
                     let Some(st) = inner.streams.get_mut(id) else {
                         continue;
                     };
+                    if !st.reset {
+                        let open_expired = st.open_sent
+                            && !st.open_acked
+                            && st.open_retransmits >= MAX_STREAM_RETX;
+                        let fin_expired = st.fin_sent
+                            && !st.fin_acked
+                            && st.fin_retransmits >= MAX_STREAM_RETX;
+                        let chunk_expired = st
+                            .sent_chunks
+                            .values()
+                            .any(|c| c.retransmits >= MAX_STREAM_RETX);
+                        if open_expired || fin_expired || chunk_expired {
+                            timed_out_streams.push(*id);
+                            continue;
+                        }
+                    }
                     if can_send_data {
                         if !st.open_sent && !st.reset {
                             unsent_opens.push(*id);
@@ -1542,6 +1562,44 @@ impl TsubasaStreamMux {
                     }
                 }
 
+                for id in timed_out_streams {
+                    let mut conn_delta = 0u64;
+                    let mut remove_unaccepted = false;
+                    if let Some(st) = inner.streams.get_mut(&id) {
+                        st.reset = true;
+                        st.pending_open = false;
+                        st.open_acked = true;
+                        st.fin_acked = true;
+                        st.sent_chunks.clear();
+                        st.gap_first_seen.clear();
+                        st.nack_last_sent.clear();
+                        conn_delta = st.credit_remaining_conn();
+                        if let Some(w) = st.read_waker.take() {
+                            wake_read.push(w);
+                        }
+                        if let Some(w) = st.write_waker.take() {
+                            wake_write.push(w);
+                        }
+                        if !st.accepted {
+                            remove_unaccepted = true;
+                        }
+                    }
+                    if conn_delta > 0 {
+                        inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                    }
+                    if remove_unaccepted {
+                        inner.accept_queue.retain(|&(qid, _)| qid != id);
+                        inner.streams.remove(&id);
+                        inner.retire_remote_id(id);
+                    }
+                    if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                        let mut frame = Vec::with_capacity(1 + STREAM_RST_LEN);
+                        frame.push(TYPE_STREAM);
+                        encode_rst(&mut frame, id, 2);
+                        inner.emit_control_frame(frame);
+                    }
+                }
+
                 for id in unsent_opens {
                     if inner.pending_tx.len() >= MAX_PENDING_TX {
                         break;
@@ -1633,6 +1691,7 @@ impl TsubasaStreamMux {
                 inner.reap_finished();
                 let (w2, c2) = self.drain_tx_locked(&mut inner);
                 wake_write.extend(w2);
+                wake_write.extend(wake_read);
                 closed_now = c2;
             }
         }
@@ -1669,7 +1728,7 @@ impl TsubasaStreamMux {
     }
 
     pub fn set_max_payload(&self, max_payload: usize) {
-        self.inner.lock().max_payload = max_payload.max(MIN_MAX_PAYLOAD);
+        self.inner.lock().max_payload = max_payload.clamp(MIN_MAX_PAYLOAD, MAX_MUX_PAYLOAD);
     }
 
     pub fn set_fec_enabled(&self, enabled: bool) {
@@ -3038,5 +3097,77 @@ mod tests {
         assert_eq!(addr3, "127.0.0.1:8003");
 
         server.close();
+    }
+
+    #[tokio::test]
+    async fn oversized_max_payload_clamps_to_fec_limit_and_dead_unacked_stream_resets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Part A: Oversized max_payload (8192) with FEC enabled must clamp to FEC symbol limit
+        // so emitted TYPE_SOURCE frames are never silently dropped by SlidingFecDecoder.
+        let (c_tx, mut c_rx) = mpsc::channel(128);
+        let (s_tx, mut s_rx) = mpsc::channel(128);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 8192, true);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 8192, true);
+        client.set_max_payload(16384);
+
+        let mut c_stream = client.open_stream("127.0.0.1:8080").await.unwrap();
+        let big = vec![0x5Au8; 4096];
+        c_stream.write_all(&big).await.unwrap();
+        client.tick(10);
+        let mut dropped_first_source = false;
+        while let Ok(pkt) = c_rx.try_recv() {
+            if !dropped_first_source && pkt.first().is_some_and(|b| (b & FRAME_TYPE_MASK) == TYPE_SOURCE) {
+                dropped_first_source = true;
+                continue;
+            }
+            server.ingest_frame(&pkt);
+        }
+        assert!(dropped_first_source, "expected at least one TYPE_SOURCE frame");
+        let (mut s_stream, _) = tokio::time::timeout(Duration::from_millis(200), server.accept_stream())
+            .await
+            .expect("FEC decoder must accept clamped frames from oversized max_payload")
+            .unwrap();
+        let mut got = vec![0u8; 4096];
+        tokio::time::timeout(Duration::from_millis(200), s_stream.read_exact(&mut got))
+            .await
+            .expect("all 4096 bytes must decode cleanly without oversized FEC symbol drop")
+            .unwrap();
+        assert_eq!(got, big);
+        while s_rx.try_recv().is_ok() {}
+        drop(c_stream);
+        drop(s_stream);
+        client.close();
+        server.close();
+
+        // Part B: A dead unACKed stream under 100% blackhole loss must reset after bounded retries
+        // rather than retransmitting forever.
+        let (d_tx, mut d_rx) = mpsc::channel(256);
+        let dead_mux = TsubasaStreamMux::new_with_fec(true, d_tx, 1200, false);
+        let mut dead_stream = dead_mux.open_stream("127.0.0.1:9999").await.unwrap();
+        dead_stream.write_all(b"lost-forever").await.unwrap();
+        while d_rx.try_recv().is_ok() {}
+
+        let mut now = 100u64;
+        for _ in 0..40 {
+            now += MAX_RTO_MS + 10;
+            dead_mux.tick(now);
+            while d_rx.try_recv().is_ok() {}
+        }
+
+        let mut rbuf = [0u8; 16];
+        let read_err = tokio::time::timeout(Duration::from_millis(100), dead_stream.read(&mut rbuf))
+            .await
+            .expect("dead stream read must resolve to ConnectionReset instead of hanging forever")
+            .expect_err("expected ConnectionReset on permanently unACKed stream");
+        assert_eq!(read_err.kind(), ErrorKind::ConnectionReset);
+        drop(dead_stream);
+        dead_mux.tick(now + 20);
+        assert_eq!(
+            dead_mux.active_stream_count(),
+            0,
+            "reset stream must be reaped cleanly once BidiStream is dropped"
+        );
+        dead_mux.close();
     }
 }

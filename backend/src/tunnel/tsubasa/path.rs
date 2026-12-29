@@ -566,7 +566,11 @@ impl PathScheduler {
             }
             let silence_ms = now_ms.saturating_sub(st.last_rx_ms);
             let recently_sent = st.last_tx_ms > 0 && now_ms.saturating_sub(st.last_tx_ms) <= 1500;
-            if active_count > 1 && recently_sent && st.tx_since_rx >= 2 && silence_ms >= PATH_DEAD_MS {
+            if (self.ports.len() > 1 || active_count > 1)
+                && recently_sent
+                && st.tx_since_rx >= 2
+                && silence_ms >= PATH_DEAD_MS
+            {
                 st.dead = true;
                 dead_to_rotate.push(i as u8);
             } else if silence_ms < PATH_DEAD_MS {
@@ -792,6 +796,8 @@ struct ActiveSweep {
 
 pub struct SizeAutoShaper {
     tx_overhead: usize,
+    local_shape: ShapeState,
+    peer_shape: Option<ShapeState>,
     shape: ShapeState,
     sweep: Option<ActiveSweep>,
     next_probe_id: u32,
@@ -802,14 +808,40 @@ pub struct SizeAutoShaper {
 
 impl SizeAutoShaper {
     pub fn new(tx_overhead: usize) -> Self {
+        let default_shape = ShapeState::default_mtu();
         Self {
             tx_overhead,
-            shape: ShapeState::default_mtu(),
+            local_shape: default_shape,
+            peer_shape: None,
+            shape: default_shape,
             sweep: None,
             next_probe_id: 1,
             next_frag_id: 1,
             last_sweep_ms: None,
             dirty_for_peer: false,
+        }
+    }
+
+    fn tighten_with(mut base: ShapeState, extra: ShapeState) -> ShapeState {
+        if extra.max_wire >= 180 && extra.max_wire < base.max_wire {
+            base.max_wire = extra.max_wire;
+        }
+        if extra.drop_lo > 0 && extra.drop_hi >= extra.drop_lo {
+            if base.drop_lo == 0 {
+                base.drop_lo = extra.drop_lo;
+                base.drop_hi = extra.drop_hi;
+            } else {
+                base.drop_lo = base.drop_lo.min(extra.drop_lo);
+                base.drop_hi = base.drop_hi.max(extra.drop_hi);
+            }
+        }
+        base
+    }
+
+    fn merge_shapes(local: ShapeState, peer: Option<ShapeState>) -> ShapeState {
+        match peer {
+            Some(p) => Self::tighten_with(local, p),
+            None => local,
         }
     }
 
@@ -824,28 +856,22 @@ impl SizeAutoShaper {
     pub fn take_peer_update(&mut self) -> Option<ShapeState> {
         if self.dirty_for_peer {
             self.dirty_for_peer = false;
-            Some(self.shape)
+            Some(self.local_shape)
         } else {
             None
         }
     }
 
     /// Merges a peer-reported `FieldShape` constraint (tightening only so asymmetric/symmetric
-    /// blackholes are both respected immediately). Returns `true` if the active shape changed.
+    /// blackholes are both respected immediately, even across clean local C2S sweeps).
+    /// Returns `true` if the active shape changed.
     pub fn apply_peer_shape(&mut self, peer: ShapeState) -> bool {
         let prev = self.shape;
-        if peer.max_wire >= 180 && peer.max_wire < self.shape.max_wire {
-            self.shape.max_wire = peer.max_wire;
-        }
-        if peer.drop_lo > 0 && peer.drop_hi >= peer.drop_lo {
-            if self.shape.drop_lo == 0 {
-                self.shape.drop_lo = peer.drop_lo;
-                self.shape.drop_hi = peer.drop_hi;
-            } else {
-                self.shape.drop_lo = self.shape.drop_lo.min(peer.drop_lo);
-                self.shape.drop_hi = self.shape.drop_hi.max(peer.drop_hi);
-            }
-        }
+        self.peer_shape = Some(match self.peer_shape {
+            Some(existing) => Self::tighten_with(existing, peer),
+            None => Self::tighten_with(ShapeState::default_mtu(), peer),
+        });
+        self.shape = Self::merge_shapes(self.local_shape, self.peer_shape);
         self.shape != prev
     }
 
@@ -886,16 +912,18 @@ impl SizeAutoShaper {
 
         if sw.acked.iter().all(|&a| a) {
             self.sweep = None;
-            let next = ShapeState {
+            let next_local = ShapeState {
                 max_wire: PROBE_SIZES.last().copied().unwrap_or(DEFAULT_MAX_WIRE as usize) as u16,
                 drop_lo: 0,
                 drop_hi: 0,
             };
-            let changed = next != self.shape;
-            self.shape = next;
-            if changed {
+            if next_local != self.local_shape {
+                self.local_shape = next_local;
                 self.dirty_for_peer = true;
             }
+            let next_eff = Self::merge_shapes(self.local_shape, self.peer_shape);
+            let changed = next_eff != self.shape;
+            self.shape = next_eff;
             return (Vec::new(), changed);
         }
 
@@ -921,12 +949,14 @@ impl SizeAutoShaper {
 
         let acked = sw.acked;
         self.sweep = None;
-        let next = infer_shape_from_acks(&acked, self.shape);
-        let changed = next != self.shape;
-        self.shape = next;
-        if changed {
+        let next_local = infer_shape_from_acks(&acked, self.local_shape);
+        if next_local != self.local_shape {
+            self.local_shape = next_local;
             self.dirty_for_peer = true;
         }
+        let next_eff = Self::merge_shapes(self.local_shape, self.peer_shape);
+        let changed = next_eff != self.shape;
+        self.shape = next_eff;
         (Vec::new(), changed)
     }
 
@@ -1127,5 +1157,45 @@ mod tests {
         }
         let rot_port = sched.pick_rotation_port(0, 1800);
         assert!(rot_port == 5002 || rot_port == 5003);
+    }
+
+    #[test]
+    fn size_auto_shaper_preserves_peer_shape_across_clean_local_sweep() {
+        let mut shaper = SizeAutoShaper::new(25);
+        let peer_shape = ShapeState {
+            max_wire: 280,
+            drop_lo: 0,
+            drop_hi: 0,
+        };
+        assert!(shaper.apply_peer_shape(peer_shape));
+        assert_eq!(shaper.state().max_wire, 280);
+
+        // Local C2S sweep passes all 8 probe sizes (asymmetric S2C blackhole only).
+        let probes = shaper.start_sweep(100);
+        for (pid, sz) in probes {
+            assert!(shaper.record_probe_ack(pid, sz as u16));
+        }
+        let (retries, _changed) = shaper.tick(120);
+        assert!(retries.is_empty());
+        assert_eq!(
+            shaper.state().max_wire,
+            280,
+            "clean local C2S sweep must not overwrite tighter peer-reported FieldShape"
+        );
+
+        // Also verify mid-range peer drop window is preserved when local sweep is clean.
+        let mut shaper2 = SizeAutoShaper::new(25);
+        assert!(shaper2.apply_peer_shape(ShapeState {
+            max_wire: 1360,
+            drop_lo: 513,
+            drop_hi: 1249,
+        }));
+        let probes2 = shaper2.start_sweep(200);
+        for (pid, sz) in probes2 {
+            assert!(shaper2.record_probe_ack(pid, sz as u16));
+        }
+        let _ = shaper2.tick(220);
+        assert_eq!(shaper2.state().drop_lo, 513);
+        assert_eq!(shaper2.state().drop_hi, 1249);
     }
 }

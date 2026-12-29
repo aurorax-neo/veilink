@@ -1211,6 +1211,13 @@ impl QuicClientHandshake {
     }
 
     pub fn receive(&mut self, dgram: &[u8]) -> Result<Option<Session>, CryptoError> {
+        Ok(self.receive_with_meta(dgram)?.map(|(s, _)| s))
+    }
+
+    pub fn receive_with_meta(
+        &mut self,
+        dgram: &[u8],
+    ) -> Result<Option<(Session, super::crypto::ReplyMeta)>, CryptoError> {
         if self.completed {
             return Ok(None);
         }
@@ -1310,8 +1317,8 @@ impl QuicClientHandshake {
                 let buffered = std::mem::take(&mut self.pending_handshake);
                 let mut unmatched = VecDeque::new();
                 for hs_dgram in buffered {
-                    if let Some(session) = self.try_complete_with_candidates(&hs_dgram) {
-                        return Ok(Some(session));
+                    if let Some(done) = self.try_complete_with_candidates(&hs_dgram) {
+                        return Ok(Some(done));
                     }
                     unmatched.push_back(hs_dgram);
                 }
@@ -1322,8 +1329,8 @@ impl QuicClientHandshake {
                 Ok(None)
             }
             2 => {
-                if let Some(session) = self.try_complete_with_candidates(dgram) {
-                    return Ok(Some(session));
+                if let Some(done) = self.try_complete_with_candidates(dgram) {
+                    return Ok(Some(done));
                 }
                 if dgram.len() <= 2048 {
                     if self.pending_handshake.len() >= MAX_PENDING_CLIENT_HS {
@@ -1337,7 +1344,10 @@ impl QuicClientHandshake {
         }
     }
 
-    fn try_complete_with_candidates(&mut self, dgram: &[u8]) -> Option<Session> {
+    fn try_complete_with_candidates(
+        &mut self,
+        dgram: &[u8],
+    ) -> Option<(Session, super::crypto::ReplyMeta)> {
         for cand in &self.server_candidates {
             let Some(reply) = open_handshake_reply_packet(
                 &self.psk,
@@ -1349,12 +1359,12 @@ impl QuicClientHandshake {
             ) else {
                 continue;
             };
-            if let Ok(session) = self.initiator.finish(&reply) {
+            if let Ok(done) = self.initiator.finish_with_meta(&reply) {
                 self.completed = true;
                 self.pending_handshake.clear();
                 self.server_candidates.clear();
                 self.server_initial_flights.clear();
-                return Some(session);
+                return Some(done);
             }
         }
         None

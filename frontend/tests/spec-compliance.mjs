@@ -639,6 +639,10 @@ test('NodeEditorModal uses Checkbox for tsubasaFec without side drawers and Abou
 
   assert.match(editor, /updateDraft\('tsubasaFec'/)
   assert.match(editor, /<Checkbox[\s\S]{0,200}tsubasaFec/)
+  assert.match(editor, /label="Tsubasa 鉴权密码"/)
+  assert.doesNotMatch(editor, /label="Tsubasa 共享密钥密码"/)
+  assert.match(editor, /updateDraft\('tsubasaPassword'/)
+  assert.match(editor, /e > 65535/)
   assert.doesNotMatch(editor, /<Switch\b|<Drawer\b|InspectorDrawer/)
   assert.match(editor, /<Modal[\s\S]*isForm/)
 

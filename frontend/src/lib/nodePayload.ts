@@ -28,6 +28,7 @@ export interface NodeDraft {
   shortIDs: string
   names: string
   password: string
+  tsubasaPassword?: string
   tsubasaLook: 'quic' | 'obfs'
   tsubasaObfsPrefix: 'plain' | 'tls'
   tsubasaLookDomain: string
@@ -283,12 +284,19 @@ function tunnelConfigToNodeDraft(
     ttl: inferCertTtlDays(t.cert_pem),
   }
   const listenPort = String(t.listen_port || meta.port || 443)
+  const rawProto = (t.protocol || '').trim()
   const nextProtocol: 'vless' | 'hysteria2' | 'tsubasa' =
-    t.protocol === 'tsubasa' || (!t.protocol && t.tsubasa?.password)
+    rawProto === 'tsubasa'
       ? 'tsubasa'
-      : t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password)
+      : rawProto === 'hysteria2'
         ? 'hysteria2'
-        : 'vless'
+        : rawProto
+          ? 'vless'
+          : t.hysteria2?.password?.trim()
+            ? 'hysteria2'
+            : t.tsubasa?.password?.trim()
+              ? 'tsubasa'
+              : 'vless'
   const nextTransport: 'tcp' | 'xhttp' | 'quic' =
     nextProtocol === 'hysteria2' || nextProtocol === 'tsubasa' ? 'quic' : t.xhttp?.path ? 'xhttp' : 'tcp'
   const nextSecurity: 'tls' | 'reality' | 'encryption' =
@@ -322,7 +330,11 @@ function tunnelConfigToNodeDraft(
     privateKey: t.reality?.private_key || '',
     shortIDs: t.reality?.short_ids || t.reality?.short_id || '',
     names: t.reality?.server_names || '',
-    password: nextProtocol === 'tsubasa' ? t.tsubasa?.password || '' : t.hysteria2?.password || '',
+    password: t.hysteria2?.password || '',
+    tsubasaPassword:
+      nextProtocol === 'tsubasa' || t.tsubasa?.password !== undefined || Boolean(t.hysteria2?.password)
+        ? t.tsubasa?.password || ''
+        : undefined,
     tsubasaLook,
     tsubasaObfsPrefix: t.tsubasa?.obfs_prefix === 'tls' ? 'tls' : 'plain',
     tsubasaLookDomain: t.tsubasa?.look_domain || '',
@@ -399,11 +411,22 @@ export const TSUBASA_DRAFT_DEFAULTS = {
 export function backfillTunnelDraftEntries(entries: TunnelDraftEntry[]): TunnelDraftEntry[] {
   return entries.map((entry) => {
     const cfg = (entry?.config ?? {}) as Partial<NodeDraft>
+    const backfilledTsPw =
+      typeof cfg.tsubasaPassword === 'string'
+        ? cfg.tsubasaPassword
+        : cfg.protocol === 'tsubasa'
+          ? typeof cfg.password === 'string'
+            ? cfg.password
+            : ''
+          : cfg.protocol === 'hysteria2'
+            ? ''
+            : undefined
     return {
       ...entry,
       config: {
         ...TSUBASA_DRAFT_DEFAULTS,
         ...cfg,
+        ...(backfilledTsPw !== undefined ? { tsubasaPassword: backfilledTsPw } : {}),
         tsubasaLook: cfg.tsubasaLook === 'obfs' || cfg.tsubasaLook === 'quic' ? cfg.tsubasaLook : 'quic',
         tsubasaObfsPrefix: cfg.tsubasaObfsPrefix === 'tls' || cfg.tsubasaObfsPrefix === 'plain' ? cfg.tsubasaObfsPrefix : 'plain',
         tsubasaLookDomain: typeof cfg.tsubasaLookDomain === 'string' ? cfg.tsubasaLookDomain : '',
@@ -732,10 +755,10 @@ function validateTsubasaFallbackSite(raw: string): string {
     if (!m) throw new Error('Tsubasa 回落站点（fallback_site）格式无效，须为 none、host:port 或 [ipv6]:port。')
     const [, host, portStr] = m
     const port = Number(portStr)
-    if (!looksLikeIP(host) || !host.includes(':')) {
+    if (host.trim() !== host || !looksLikeIP(host) || !host.includes(':')) {
       throw new Error('Tsubasa 回落站点方括号内须为有效 IPv6 地址。')
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    if ((portStr.length > 1 && portStr.startsWith('0')) || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error('Tsubasa 回落站点端口须在 1 到 65535 之间。')
     }
     return `[${host.toLowerCase()}]:${port}`
@@ -744,9 +767,13 @@ function validateTsubasaFallbackSite(raw: string): string {
   if (sep <= 0 || s.indexOf(':') !== sep) {
     throw new Error('Tsubasa 回落站点（fallback_site）格式无效，须为 none、host:port 或 [ipv6]:port。')
   }
-  const host = s.slice(0, sep).trim().toLowerCase()
+  const rawHost = s.slice(0, sep)
+  if (rawHost.trim() !== rawHost) {
+    throw new Error('Tsubasa 回落站点主机名无效。')
+  }
+  const host = rawHost.toLowerCase()
   const portStr = s.slice(sep + 1)
-  if (!/^\d+$/.test(portStr)) {
+  if (!/^\d+$/.test(portStr) || (portStr.length > 1 && portStr.startsWith('0'))) {
     throw new Error('Tsubasa 回落站点端口须在 1 到 65535 之间。')
   }
   const port = Number(portStr)
@@ -761,10 +788,11 @@ function validateTsubasaFallbackSite(raw: string): string {
 
 function validateTsubasaMaxRate(raw: string): string {
   const s = raw.trim()
-  if (!s) return ''
+  if (!s || s === '0') return ''
   const m = /^([0-9]+(?:\.[0-9]{1,3})?)(Kbps|Mbps|Gbps)$/.exec(s)
   if (!m) throw new Error('Tsubasa 带宽上限（max_rate）须为空或 1Kbps–100Gbps（如 200Mbps）。')
   const n = Number(m[1])
+  if (n === 0) return ''
   const mult = m[2] === 'Kbps' ? 1e3 : m[2] === 'Mbps' ? 1e6 : 1e9
   const bits = n * mult
   if (!Number.isFinite(bits) || bits < 1000 || bits > 100e9) {
@@ -791,8 +819,9 @@ function buildSingleTunnelConfig(
         : 'plain'
 
   if (draft.protocol === 'tsubasa') {
-    const password = draft.password.trim()
-    if (!password) throw new Error('请输入 Tsubasa 共享密钥密码。')
+    const rawPassword = draft.tsubasaPassword !== undefined ? draft.tsubasaPassword : draft.password
+    const password = (rawPassword || '').trim()
+    if (!password) throw new Error('请输入 Tsubasa 鉴权密码。')
     if (new TextEncoder().encode(password).length > 128) throw new Error('Tsubasa 密码不能超过 128 字节。')
     const portCount = Number(draft.tsubasaPortCount)
     if (!Number.isInteger(portCount) || portCount < 1 || portCount > 16) {

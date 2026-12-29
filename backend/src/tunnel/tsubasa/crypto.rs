@@ -198,15 +198,30 @@ pub struct ReplyMeta {
     pub spare_ports: Vec<u16>,
 }
 
+pub struct KemShared(pub [u8; 32]);
+
+impl std::ops::Deref for KemShared {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for KemShared {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 pub enum KemStep {
     NeedMore,
     Reply {
         frames: Vec<Vec<u8>>,
-        shared: [u8; 32],
+        shared: KemShared,
         transcript: Vec<u8>,
     },
     Ready {
-        shared: [u8; 32],
+        shared: KemShared,
         transcript: Vec<u8>,
     },
 }
@@ -282,11 +297,26 @@ impl PskLruCache {
 
     fn insert(&mut self, key: [u8; 32], val: [u8; PSK_SIZE]) {
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            self.entries.remove(pos);
+            if let Some((mut old_k, mut old_v)) = self.entries.remove(pos) {
+                zeroize_bytes(&mut old_k);
+                zeroize_bytes(&mut old_v);
+            }
         } else if self.entries.len() >= PSK_CACHE_CAP {
-            self.entries.pop_front();
+            if let Some((mut ev_k, mut ev_v)) = self.entries.pop_front() {
+                zeroize_bytes(&mut ev_k);
+                zeroize_bytes(&mut ev_v);
+            }
         }
         self.entries.push_back((key, val));
+    }
+}
+
+impl Drop for PskLruCache {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.entries {
+            zeroize_bytes(k);
+            zeroize_bytes(v);
+        }
     }
 }
 
@@ -660,8 +690,9 @@ impl EphReplayCache {
 // ---------------------------------------------------------------------------
 
 pub fn reconstruct_num24(expected: u64, low24: u64) -> u64 {
+    let expected = expected & NUM_MASK_56;
     let mut candidate = ((expected & !LOW24_MASK) | (low24 & LOW24_MASK)) as i64;
-    let exp = (expected & NUM_MASK_56) as i64;
+    let exp = expected as i64;
     let win = LOW24_WIN as i64;
     let half = LOW24_HALF as i64;
     if candidate <= exp - half && candidate + win <= NUM_MASK_56 as i64 {
@@ -1909,7 +1940,7 @@ impl KemUpgradeExchange {
                 shared.copy_from_slice(ss.as_slice());
                 Ok(KemStep::Reply {
                     frames,
-                    shared,
+                    shared: KemShared(shared),
                     transcript,
                 })
             }
@@ -1922,7 +1953,10 @@ impl KemUpgradeExchange {
                 transcript.extend_from_slice(&assembled);
                 let mut shared = [0u8; 32];
                 shared.copy_from_slice(ss.as_slice());
-                Ok(KemStep::Ready { shared, transcript })
+                Ok(KemStep::Ready {
+                    shared: KemShared(shared),
+                    transcript,
+                })
             }
         }
     }
@@ -2332,6 +2366,7 @@ mod tests {
         // Confirm `zeroize` feature wired Drop into Aes256Gcm and StaticSecret.
         assert!(std::mem::needs_drop::<Aes256Gcm>());
         assert!(std::mem::needs_drop::<StaticSecret>());
+        assert!(std::mem::needs_drop::<KemShared>());
 
         let mut buf32 = [0xA5u8; 32];
         zeroize_bytes(&mut buf32);
@@ -2368,5 +2403,19 @@ mod tests {
             srv.open_packet(&p0_pkt).unwrap_err(),
             CryptoError::Phase0Destroyed
         );
+    }
+
+    #[test]
+    fn reconstruct_num24_masks_high_counter_bits() {
+        // Passing a full 64-bit packed counter (phase=1 in bit 63, path=5 in bits 56..62)
+        // must mask off the top 8 bits before signed wraparound reconstruction.
+        let packed_expected = (1u64 << 63) | (5u64 << 56) | 0x0012_3456;
+        assert_eq!(
+            reconstruct_num24(packed_expected, 0x12_3457),
+            0x0012_3457,
+            "high phase/path bits in expected must never corrupt 56-bit packet number reconstruction"
+        );
+        let packed_near_wrap = (1u64 << 63) | 0x00FF_FFFE;
+        assert_eq!(reconstruct_num24(packed_near_wrap, 0x00_0001), 0x0100_0001);
     }
 }

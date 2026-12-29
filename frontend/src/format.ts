@@ -207,8 +207,12 @@ export function revisionState(node: Node): { text: string; tone: Tone } {
 
 function resolveTunnelProtocol(t?: TunnelConfig): 'vless' | 'hysteria2' | 'tsubasa' {
   if (!t) return 'vless'
-  if (t.protocol === 'tsubasa' || (!t.protocol && t.tsubasa?.password)) return 'tsubasa'
-  if (t.protocol === 'hysteria2' || (!t.protocol && t.hysteria2?.password)) return 'hysteria2'
+  const proto = (t.protocol || '').trim()
+  if (proto === 'tsubasa') return 'tsubasa'
+  if (proto === 'hysteria2') return 'hysteria2'
+  if (proto) return 'vless'
+  if (t.hysteria2?.password?.trim()) return 'hysteria2'
+  if (t.tsubasa?.password?.trim()) return 'tsubasa'
   return 'vless'
 }
 

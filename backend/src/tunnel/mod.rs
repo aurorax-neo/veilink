@@ -3567,22 +3567,7 @@ impl ServerTransportHandle {
 }
 
 type LiveLimiter = Arc<BandwidthLimiter>;
-type Hy2UdpRouteMap = Arc<
-    Mutex<
-        HashMap<
-            u32,
-            (
-                SocketAddr,
-                Arc<tokio::net::UdpSocket>,
-                String,
-                Arc<MappingTraffic>,
-                LiveLimiter,
-            ),
-        >,
-    >,
->;
-
-type TsubasaUdpRouteMap = Arc<
+type KeyedUdpRouteMap = Arc<
     Mutex<
         HashMap<
             (String, u32),
@@ -3596,9 +3581,11 @@ type TsubasaUdpRouteMap = Arc<
         >,
     >,
 >;
+type Hy2UdpRouteMap = KeyedUdpRouteMap;
+type TsubasaUdpRouteMap = KeyedUdpRouteMap;
 
-async fn forward_tsubasa_udp_datagram(
-    udp_routes: &TsubasaUdpRouteMap,
+async fn forward_keyed_udp_datagram(
+    udp_routes: &KeyedUdpRouteMap,
     binding_id: &str,
     sid: u32,
     payload: &[u8],
@@ -3616,6 +3603,16 @@ async fn forward_tsubasa_udp_datagram(
     } else {
         false
     }
+}
+
+#[cfg(test)]
+async fn forward_tsubasa_udp_datagram(
+    udp_routes: &TsubasaUdpRouteMap,
+    binding_id: &str,
+    sid: u32,
+    payload: &[u8],
+) -> bool {
+    forward_keyed_udp_datagram(udp_routes, binding_id, sid, payload).await
 }
 
 struct ServerMappingHandle {
@@ -5094,7 +5091,7 @@ fn start_server_transport(
                                             dg_res = dgram_sess.recv_datagram() => {
                                                 let Ok(dg) = dg_res else { break };
                                                 if let Some((sid, _addr, payload)) = defrag.push(&dg) {
-                                                    let _ = forward_tsubasa_udp_datagram(
+                                                    let _ = forward_keyed_udp_datagram(
                                                         &udp_routes,
                                                         &dgram_sess.binding.id,
                                                         sid,
@@ -5244,6 +5241,7 @@ fn start_server_transport(
                                         }
                                         notify_c.notify_waiters();
                                         let dgram_conn = hy2_sess.conn.clone();
+                                        let dgram_bid = binding_id.clone();
                                         let mut dgram_stop = conn_stop.clone();
                                         let dgram_task = tokio::spawn(async move {
                                             let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
@@ -5253,12 +5251,13 @@ fn start_server_transport(
                                                     dg_res = dgram_conn.read_datagram() => {
                                                         let Ok(dg) = dg_res else { break };
                                                         if let Some((sid, _addr, payload)) = defrag.push(&dg) {
-                                                            let route = udp_routes.lock().unwrap().get(&sid).cloned();
-                                                            if let Some((peer_sa, sock, _mid, t_cnt, dn_lim)) = route {
-                                                                dn_lim.wait(payload.len()).await;
-                                                                t_cnt.add(0, payload.len());
-                                                                let _ = sock.send_to(&payload, peer_sa).await;
-                                                            }
+                                                            let _ = forward_keyed_udp_datagram(
+                                                                &udp_routes,
+                                                                &dgram_bid,
+                                                                sid,
+                                                                &payload,
+                                                            )
+                                                            .await;
                                                         }
                                                     }
                                                 }
@@ -5693,8 +5692,12 @@ fn start_server_mapping(
                                     peer_streams.clear();
                                     if !peer_hy2_sids.is_empty() {
                                         let mut hrg = hy2_routes_u.lock().unwrap();
-                                        for (_, (sid, _)) in peer_hy2_sids.drain() {
-                                            hrg.remove(&sid);
+                                        if let Some((ref old_bid, _, _, _, _)) = last_target {
+                                            for (_, (sid, _)) in peer_hy2_sids.drain() {
+                                                hrg.remove(&(old_bid.clone(), sid));
+                                            }
+                                        } else {
+                                            peer_hy2_sids.clear();
                                         }
                                     }
                                     if !peer_ts_sids.is_empty() {
@@ -5737,7 +5740,7 @@ fn start_server_mapping(
                                             if !expired_sids.is_empty() {
                                                 let mut rg = hy2_routes_u.lock().unwrap();
                                                 for sid in expired_sids {
-                                                    rg.remove(&sid);
+                                                    rg.remove(&(cur_bid.clone(), sid));
                                                 }
                                             }
                                         }
@@ -5758,7 +5761,7 @@ fn start_server_mapping(
                                                 }
                                                 peer_hy2_sids.insert(peer_addr, (sid, now_inst));
                                                 hy2_routes_u.lock().unwrap().insert(
-                                                    sid,
+                                                    (cur_bid.clone(), sid),
                                                     (
                                                         peer_addr,
                                                         udp_sock.clone(),
@@ -13420,5 +13423,170 @@ mod tests {
                 .unwrap();
         assert_eq!(&buf[..n], b"legit");
         assert_eq!(traffic_b.down.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hy2_udp_route_drops_cross_binding_sid_spoof() {
+        let reserve_udp = || -> i64 {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port() as i64
+        };
+        let hy2_port = reserve_udp();
+        let map_udp_port = reserve_udp();
+        let target_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_udp_port = target_udp.local_addr().unwrap().port() as i64;
+
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert("127.0.0.1");
+        let hy2_srv_local = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            transport_security: "tls".to_string(),
+            cert_pem,
+            key_pem,
+            ca_pem: ca_pem.clone(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: hy2_port,
+            hysteria2: Hysteria2 {
+                password: "hy2-cross-binding-pw".to_string(),
+            },
+            ..Default::default()
+        };
+        let hy2_cli_local = LocalTLS {
+            protocol: "hysteria2".to_string(),
+            transport_security: "tls".to_string(),
+            ca_pem,
+            hysteria2: Hysteria2 {
+                password: "hy2-cross-binding-pw".to_string(),
+            },
+            ..Default::default()
+        };
+
+        let srv_node = Node {
+            id: "srv-hy2-iso".to_string(),
+            name: "srv-hy2-iso".to_string(),
+            role: "server".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: hy2_port,
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-hy2".to_string(),
+                name: "hy2".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: hy2_port,
+                enabled: true,
+            }],
+            tunnel: hy2_srv_local.clone(),
+            ..Default::default()
+        };
+        let bind_a = Binding {
+            id: "bind-hy2-a".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: "cli-hy2-a".to_string(),
+            uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+            domain: "a.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-hy2".to_string(),
+            ..Default::default()
+        };
+        let bind_b = Binding {
+            id: "bind-hy2-b".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: "cli-hy2-b".to_string(),
+            uuid: "22222222-2222-4222-8222-222222222222".to_string(),
+            domain: "b.veilink.internal".to_string(),
+            connect_endpoint_id: "ep-hy2".to_string(),
+            ..Default::default()
+        };
+        let map_b = Mapping {
+            id: "map-hy2-udp-b".to_string(),
+            name: "udp-b".to_string(),
+            server_id: srv_node.id.clone(),
+            client_id: "cli-hy2-b".to_string(),
+            binding_id: bind_b.id.clone(),
+            connect_endpoint_id: "ep-hy2".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: map_udp_port,
+            target_host: "127.0.0.1".to_string(),
+            target_port: target_udp_port,
+            network: "udp".to_string(),
+            pool: 1,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let srv_rt = Runtime::new(hy2_srv_local);
+        srv_rt
+            .apply(Snapshot {
+                revision: 1,
+                node: srv_node.clone(),
+                nodes: vec![srv_node],
+                bindings: vec![bind_a.clone(), bind_b.clone()],
+                mappings: vec![map_b],
+            })
+            .unwrap();
+
+        let srv_sa: SocketAddr = format!("127.0.0.1:{hy2_port}").parse().unwrap();
+        let sess_b =
+            hysteria2::hy2_connect_session(srv_sa, &hy2_cli_local, &bind_b, "127.0.0.1")
+                .await
+                .expect("connect bind_b");
+        let sess_a =
+            hysteria2::hy2_connect_session(srv_sa, &hy2_cli_local, &bind_a, "127.0.0.1")
+                .await
+                .expect("connect bind_a");
+
+        // Wait briefly for server to register both Hysteria2 sessions.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Visitor B sends a UDP packet to map_udp_port -> forwarded to sess_b with sid = 1.
+        let visitor_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        visitor_b
+            .send_to(b"hello-from-visitor-b", format!("127.0.0.1:{map_udp_port}"))
+            .await
+            .unwrap();
+        let dg_on_b = tokio::time::timeout(Duration::from_secs(2), sess_b.conn.read_datagram())
+            .await
+            .expect("sess_b datagram timeout")
+            .unwrap();
+        let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
+        let (sid_b, addr_b, payload_b) = defrag.push(&dg_on_b).expect("decode hy2 udp");
+        assert_eq!(payload_b, b"hello-from-visitor-b");
+
+        // Client A (different tenant binding!) attempts to forge a UDP reply for sid_b.
+        for forged in hysteria2::encode_hy2_udp_datagrams(
+            sid_b,
+            1,
+            &addr_b,
+            b"spoofed-from-client-a",
+            1200,
+        ) {
+            sess_a.conn.send_datagram(forged).unwrap();
+        }
+        let mut vbuf = [0u8; 128];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), visitor_b.recv_from(&mut vbuf))
+                .await
+                .is_err(),
+            "cross-binding Hysteria2 UDP datagram from bind-a must never reach visitor-b"
+        );
+
+        // Legitimate reply from Client B on sid_b MUST reach Visitor B.
+        for legit in hysteria2::encode_hy2_udp_datagrams(
+            sid_b,
+            2,
+            &addr_b,
+            b"legit-from-client-b",
+            1200,
+        ) {
+            sess_b.conn.send_datagram(legit).unwrap();
+        }
+        let (vn, _) =
+            tokio::time::timeout(Duration::from_secs(2), visitor_b.recv_from(&mut vbuf))
+                .await
+                .expect("visitor_b should receive legit reply from bind-b")
+                .unwrap();
+        assert_eq!(&vbuf[..vn], b"legit-from-client-b");
+
+        drop(sess_a);
+        drop(sess_b);
+        drop(target_udp);
+        let _ = srv_rt.close();
     }
 }
