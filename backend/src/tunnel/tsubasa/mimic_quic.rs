@@ -36,7 +36,10 @@ const ECH_PAYLOAD_LENS: [usize; 4] = [144, 176, 208, 240];
 const MAX_REASSEMBLY_BYTES: usize = 8 * 1024;
 const ACCEPT_FLIGHT_TTL: Duration = Duration::from_secs(10);
 const MAX_PENDING_FLIGHTS: usize = 1024;
+const MAX_PENDING_FLIGHT_DGRAMS: usize = 8;
+const MAX_PENDING_FLIGHT_RAW_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CLIENT_HS: usize = 4;
+const MAX_CANDIDATE_SERVER_HELLOS: usize = 4;
 const MAX_FLOW_SERVER_CIDS: usize = 16;
 const MAX_FLOW_PROBER_CIDS: usize = 32;
 const PN_LEN: usize = 4;
@@ -1080,59 +1083,63 @@ fn open_handshake_reply_packet(
     expected_scid: &[u8],
     sh: &ParsedServerHello,
     dgram: &[u8],
-) -> Result<Option<HybridReply>, CryptoError> {
-    let Some(hdr) = parse_long_header_ids(dgram) else {
-        return Ok(None);
-    };
+) -> Option<HybridReply> {
+    let hdr = parse_long_header_ids(dgram)?;
     if hdr.pkt_type != 2 || hdr.version != QUIC_VERSION_1 {
-        return Ok(None);
+        return None;
     }
     if hdr.dcid != expected_dcid || hdr.scid != expected_scid {
-        return Ok(None);
+        return None;
     }
-    let Some((length, n)) = decode_varint(&dgram[hdr.after_scid..]) else {
-        return Ok(None);
-    };
+    let (length, n) = decode_varint(&dgram[hdr.after_scid..])?;
     let pn_off = hdr.after_scid + n;
-    let Ok(length_usize) = usize::try_from(length) else {
-        return Ok(None);
-    };
-    let Some(pkt_end) = pn_off.checked_add(length_usize) else {
-        return Ok(None);
-    };
-    if pkt_end > dgram.len() || pn_off + 4 + 16 > dgram.len() || length_usize < PN_LEN + 2 + NONCE_SIZE + TAG_SIZE {
-        return Ok(None);
+    let length_usize = usize::try_from(length).ok()?;
+    let pkt_end = pn_off.checked_add(length_usize)?;
+    if pkt_end > dgram.len()
+        || pn_off + 4 + 16 > dgram.len()
+        || length_usize < PN_LEN + 2 + NONCE_SIZE + TAG_SIZE
+    {
+        return None;
     }
 
-    let mut hp_key = derive_handshake_hp_key(psk, eph_c, &sh.eph_s).map_err(|_| CryptoError::Kdf)?;
-    let cipher = Aes128::new_from_slice(&hp_key).map_err(|_| CryptoError::Kdf)?;
+    let mut hp_key = derive_handshake_hp_key(psk, eph_c, &sh.eph_s).ok()?;
+    let cipher = Aes128::new_from_slice(&hp_key).ok()?;
     zeroize_bytes(&mut hp_key);
     let mask = aes128_hp_mask(&cipher, &dgram[pn_off + 4..pn_off + 20]);
     let first_byte = dgram[0] ^ (mask[0] & 0x0f);
     if (first_byte & 0x0f) != 0x03 {
-        return Err(CryptoError::Auth);
+        return None;
     }
 
     let body = &dgram[pn_off + PN_LEN..pkt_end];
     let inner_len = u16::from_be_bytes([body[0], body[1]]) as usize;
     if inner_len < NONCE_SIZE + TAG_SIZE || 2 + inner_len > body.len() {
-        return Err(CryptoError::Auth);
+        return None;
     }
-    let nonce: [u8; NONCE_SIZE] = body[2..2 + NONCE_SIZE]
-        .try_into()
-        .map_err(|_| CryptoError::Auth)?;
+    let nonce: [u8; NONCE_SIZE] = body[2..2 + NONCE_SIZE].try_into().ok()?;
     let sealed = body[2 + NONCE_SIZE..2 + inner_len].to_vec();
-    Ok(Some(HybridReply {
+    Some(HybridReply {
         x25519: sh.eph_s,
         kem_cipher: sh.kem_cipher.clone(),
         nonce,
         sealed,
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Public handshake API: QuicClientHandshake & QuicServerAcceptor
 // ---------------------------------------------------------------------------
+
+struct ServerInitialFlight {
+    scid: Vec<u8>,
+    largest_pn: Option<u64>,
+    reassembler: CryptoReassembler,
+}
+
+struct ServerHelloCandidate {
+    server_scid: Vec<u8>,
+    hello: ParsedServerHello,
+}
 
 pub struct QuicClientHandshake {
     psk: [u8; PSK_SIZE],
@@ -1142,11 +1149,9 @@ pub struct QuicClientHandshake {
     initial_keys: QuicInitialKeys,
     client_hello: Vec<u8>,
     next_pn: u64,
-    server_scid: Option<Vec<u8>>,
-    server_hello: Option<ParsedServerHello>,
-    server_reassembler: CryptoReassembler,
-    largest_server_pn: Option<u64>,
-    pending_handshake: Vec<Vec<u8>>,
+    server_initial_flights: VecDeque<ServerInitialFlight>,
+    server_candidates: VecDeque<ServerHelloCandidate>,
+    pending_handshake: VecDeque<Vec<u8>>,
     completed: bool,
 }
 
@@ -1184,11 +1189,9 @@ impl QuicClientHandshake {
             initial_keys,
             client_hello,
             next_pn: 2,
-            server_scid: None,
-            server_hello: None,
-            server_reassembler: CryptoReassembler::new(),
-            largest_server_pn: None,
-            pending_handshake: Vec::new(),
+            server_initial_flights: VecDeque::new(),
+            server_candidates: VecDeque::new(),
+            pending_handshake: VecDeque::new(),
             completed: false,
         };
         Ok((state, flight))
@@ -1220,90 +1223,148 @@ impl QuicClientHandshake {
 
         match hdr.pkt_type {
             0 => {
-                // Server Initial carrying ServerHello.
-                if self.server_hello.is_some() {
-                    return Ok(None);
-                }
+                // Server Initial carrying ServerHello; keep bounded per-SCID reassembly buckets
+                // so a racing spoofed ServerHello cannot latch or poison the authentic flight.
+                let scid = hdr.scid.to_vec();
+                let prev_largest_pn = self
+                    .server_initial_flights
+                    .iter()
+                    .find(|f| f.scid == scid)
+                    .and_then(|f| f.largest_pn);
                 let Some(opened) = open_initial_packet(
                     &self.initial_keys.server,
                     dgram,
-                    self.largest_server_pn,
+                    prev_largest_pn,
                 ) else {
                     return Ok(None);
                 };
-                self.largest_server_pn = Some(
-                    self.largest_server_pn
-                        .map_or(opened.pn, |prev| prev.max(opened.pn)),
-                );
                 let Some(frames) = parse_initial_crypto_frames(&opened.payload) else {
                     return Ok(None);
                 };
-                for (off, data) in frames {
-                    if self.server_reassembler.push(off, data).is_err() {
+
+                let pos = match self.server_initial_flights.iter().position(|f| f.scid == scid) {
+                    Some(i) => i,
+                    None => {
+                        if self.server_initial_flights.len() >= MAX_CANDIDATE_SERVER_HELLOS {
+                            self.server_initial_flights.pop_front();
+                        }
+                        self.server_initial_flights.push_back(ServerInitialFlight {
+                            scid: scid.clone(),
+                            largest_pn: None,
+                            reassembler: CryptoReassembler::new(),
+                        });
+                        self.server_initial_flights.len() - 1
+                    }
+                };
+
+                let sh_res = {
+                    let flight = &mut self.server_initial_flights[pos];
+                    flight.largest_pn =
+                        Some(flight.largest_pn.map_or(opened.pn, |prev| prev.max(opened.pn)));
+                    let mut push_ok = true;
+                    for (off, data) in frames {
+                        if flight.reassembler.push(off, data).is_err() {
+                            push_ok = false;
+                            break;
+                        }
+                    }
+                    if !push_ok {
+                        Err(())
+                    } else {
+                        flight.reassembler.take_tls_message(TLS_MSG_SERVER_HELLO)
+                    }
+                };
+
+                let sh_msg = match sh_res {
+                    Ok(Some(msg)) => {
+                        self.server_initial_flights.remove(pos);
+                        msg
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(()) => {
+                        self.server_initial_flights.remove(pos);
                         return Ok(None);
                     }
-                }
-                let Ok(Some(sh_msg)) = self
-                    .server_reassembler
-                    .take_tls_message(TLS_MSG_SERVER_HELLO)
-                else {
-                    return Ok(None);
                 };
+
                 let Some(sh) = parse_server_hello(&sh_msg, &[]) else {
                     return Ok(None);
                 };
-                self.server_scid = Some(opened.scid);
-                self.server_hello = Some(sh);
+                let dup = self.server_candidates.iter().any(|c| {
+                    c.server_scid == opened.scid
+                        && c.hello.eph_s == sh.eph_s
+                        && c.hello.kem_cipher == sh.kem_cipher
+                });
+                if !dup {
+                    if self.server_candidates.len() >= MAX_CANDIDATE_SERVER_HELLOS {
+                        self.server_candidates.pop_front();
+                    }
+                    self.server_candidates.push_back(ServerHelloCandidate {
+                        server_scid: opened.scid,
+                        hello: sh,
+                    });
+                }
 
-                // Drain any Handshake datagrams that arrived before ServerHello.
+                // Drain buffered early Handshake datagrams, skipping any spoofed/mismatched ones
+                // without aborting or discarding remaining candidates.
                 let buffered = std::mem::take(&mut self.pending_handshake);
+                let mut unmatched = VecDeque::new();
                 for hs_dgram in buffered {
-                    if let Some(session) = self.try_complete_handshake(&hs_dgram)? {
+                    if let Some(session) = self.try_complete_with_candidates(&hs_dgram) {
                         return Ok(Some(session));
                     }
+                    unmatched.push_back(hs_dgram);
                 }
+                while unmatched.len() > MAX_PENDING_CLIENT_HS {
+                    unmatched.pop_front();
+                }
+                self.pending_handshake = unmatched;
                 Ok(None)
             }
             2 => {
-                if self.server_hello.is_none() {
-                    if self.pending_handshake.len() < MAX_PENDING_CLIENT_HS && dgram.len() <= 2048 {
-                        self.pending_handshake.push(dgram.to_vec());
-                    }
-                    return Ok(None);
+                if let Some(session) = self.try_complete_with_candidates(dgram) {
+                    return Ok(Some(session));
                 }
-                self.try_complete_handshake(dgram)
+                if dgram.len() <= 2048 {
+                    if self.pending_handshake.len() >= MAX_PENDING_CLIENT_HS {
+                        self.pending_handshake.pop_front();
+                    }
+                    self.pending_handshake.push_back(dgram.to_vec());
+                }
+                Ok(None)
             }
             _ => Ok(None),
         }
     }
 
-    fn try_complete_handshake(&mut self, dgram: &[u8]) -> Result<Option<Session>, CryptoError> {
-        let (Some(sh), Some(server_scid)) = (self.server_hello.as_ref(), self.server_scid.as_deref())
-        else {
-            return Ok(None);
-        };
-        let Some(reply) = open_handshake_reply_packet(
-            &self.psk,
-            &self.eph_c,
-            &[],
-            server_scid,
-            sh,
-            dgram,
-        )?
-        else {
-            return Ok(None);
-        };
-        let session = self.initiator.finish(&reply)?;
-        self.completed = true;
-        self.pending_handshake.clear();
-        Ok(Some(session))
+    fn try_complete_with_candidates(&mut self, dgram: &[u8]) -> Option<Session> {
+        for cand in &self.server_candidates {
+            let Some(reply) = open_handshake_reply_packet(
+                &self.psk,
+                &self.eph_c,
+                &[],
+                &cand.server_scid,
+                &cand.hello,
+                dgram,
+            ) else {
+                continue;
+            };
+            if let Ok(session) = self.initiator.finish(&reply) {
+                self.completed = true;
+                self.pending_handshake.clear();
+                self.server_candidates.clear();
+                self.server_initial_flights.clear();
+                return Some(session);
+            }
+        }
+        None
     }
 }
 
 pub enum AcceptOutcome {
     Accepted(String, Session, Option<PathJoin>, Vec<Vec<u8>>),
     Pending,
-    Stranger,
+    Stranger(Vec<Vec<u8>>),
 }
 
 struct PendingFlight {
@@ -1311,6 +1372,15 @@ struct PendingFlight {
     client_scid: Vec<u8>,
     largest_pn: Option<u64>,
     reassembler: CryptoReassembler,
+    raw_dgrams: Vec<Vec<u8>>,
+    raw_bytes: usize,
+}
+
+impl PendingFlight {
+    fn take_with(mut self, current: &[u8]) -> Vec<Vec<u8>> {
+        self.raw_dgrams.push(current.to_vec());
+        self.raw_dgrams
+    }
 }
 
 pub struct QuicServerAcceptor {
@@ -1352,14 +1422,14 @@ impl QuicServerAcceptor {
         path_exists: impl Fn(&str, u32) -> bool,
     ) -> AcceptOutcome {
         let Some(hdr) = parse_long_header_ids(dgram) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
         if hdr.pkt_type != 0 || hdr.version != QUIC_VERSION_1 {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         }
         let dcid = hdr.dcid.to_vec();
         let Ok(initial_keys) = QuicInitialKeys::derive(&dcid) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
         let prev_largest_pn = {
             let mut guard = self.pending.lock().unwrap();
@@ -1367,19 +1437,20 @@ impl QuicServerAcceptor {
             guard.get(&(peer_addr, dcid.clone())).and_then(|f| f.largest_pn)
         };
         let Some(opened) = open_initial_packet(&initial_keys.client, dgram, prev_largest_pn) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
         let Some(frames) = parse_initial_crypto_frames(&opened.payload) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
 
         let key = (peer_addr, dcid.clone());
-        let (ch_msg, client_scid, largest_pn) = {
+        let (ch_msg, client_scid, largest_pn, raw_flight) = {
             let mut guard = self.pending.lock().unwrap();
             guard.retain(|_, f| f.created_at.elapsed() < ACCEPT_FLIGHT_TTL);
             if !guard.contains_key(&key) {
-                if guard.len() >= MAX_PENDING_FLIGHTS {
-                    return AcceptOutcome::Stranger;
+                if guard.len() >= MAX_PENDING_FLIGHTS || dgram.len() > MAX_PENDING_FLIGHT_RAW_BYTES
+                {
+                    return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
                 }
                 guard.insert(
                     key.clone(),
@@ -1388,49 +1459,68 @@ impl QuicServerAcceptor {
                         client_scid: opened.scid.clone(),
                         largest_pn: None,
                         reassembler: CryptoReassembler::new(),
+                        raw_dgrams: Vec::new(),
+                        raw_bytes: 0,
                     },
                 );
             }
+            let exceeds_budget = {
+                let flight = guard.get(&key).unwrap();
+                flight.raw_dgrams.len() >= MAX_PENDING_FLIGHT_DGRAMS
+                    || flight.raw_bytes.saturating_add(dgram.len()) > MAX_PENDING_FLIGHT_RAW_BYTES
+            };
+            if exceeds_budget {
+                let evicted = guard.remove(&key).unwrap();
+                return AcceptOutcome::Stranger(evicted.take_with(dgram));
+            }
+
             let flight = guard.get_mut(&key).unwrap();
             flight.largest_pn = Some(flight.largest_pn.map_or(opened.pn, |p| p.max(opened.pn)));
             for (off, data) in frames {
                 if flight.reassembler.push(off, data).is_err() {
-                    guard.remove(&key);
-                    return AcceptOutcome::Stranger;
+                    let evicted = guard.remove(&key).unwrap();
+                    return AcceptOutcome::Stranger(evicted.take_with(dgram));
                 }
             }
             match flight.reassembler.take_tls_message(TLS_MSG_CLIENT_HELLO) {
                 Ok(Some(msg)) => {
                     let completed = guard.remove(&key).unwrap();
-                    (msg, completed.client_scid, completed.largest_pn.unwrap_or(0))
+                    let scid = completed.client_scid.clone();
+                    let pn = completed.largest_pn.unwrap_or(0);
+                    let raw = completed.take_with(dgram);
+                    (msg, scid, pn, raw)
                 }
-                Ok(None) => return AcceptOutcome::Pending,
+                Ok(None) => {
+                    flight.raw_bytes = flight.raw_bytes.saturating_add(dgram.len());
+                    flight.raw_dgrams.push(dgram.to_vec());
+                    return AcceptOutcome::Pending;
+                }
                 Err(()) => {
-                    guard.remove(&key);
-                    return AcceptOutcome::Stranger;
+                    let evicted = guard.remove(&key).unwrap();
+                    return AcceptOutcome::Stranger(evicted.take_with(dgram));
                 }
             }
         };
 
         let Some(ch) = parse_client_hello(&ch_msg) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
         let now_secs = super::crypto::unix_now_secs();
         let Ok((binding_id, session, path_join, reply)) =
             self.responder
                 .respond_at(&ch.init, now_secs, spare_ports, path_exists)
         else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
         let Some(psk) = self.psks.get(&binding_id) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
 
         let server_scid = QuicDataShaper::conn_id(psk, session.id(), 0);
         debug_assert_eq!(server_scid.len(), SERVER_SCID_LEN);
 
         let Ok(sh_msg) = build_server_hello(&ch.legacy_session_id, &reply) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
         let mut init_frames = Vec::with_capacity(12 + sh_msg.len());
         encode_ack_frame(largest_pn, &mut init_frames);
@@ -1443,7 +1533,7 @@ impl QuicServerAcceptor {
             0,
             &init_frames,
         ) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
         let Ok(dgram2) = seal_handshake_reply_packet(
             psk,
@@ -1453,7 +1543,7 @@ impl QuicServerAcceptor {
             1,
             &reply,
         ) else {
-            return AcceptOutcome::Stranger;
+            return AcceptOutcome::Stranger(raw_flight);
         };
 
         AcceptOutcome::Accepted(binding_id, session, path_join, vec![dgram1, dgram2])
@@ -1868,8 +1958,8 @@ fn spawn_probe_reader(
                 if !Arc::ptr_eq(&flow.upstream, &upstream) {
                     break;
                 }
-                flow.last_seen = Instant::now();
                 if flow.validated {
+                    flow.last_seen = Instant::now();
                     true
                 } else {
                     let budget = flow.received_bytes.saturating_mul(3);
@@ -2065,7 +2155,7 @@ mod tests {
             match acceptor.accept(peer_addr, &flight2[0]) {
                 AcceptOutcome::Accepted(b, s, p, r) => (b, s, p, r),
                 AcceptOutcome::Pending => panic!("expected Accepted, got Pending"),
-                AcceptOutcome::Stranger => panic!("expected Accepted, got Stranger"),
+                AcceptOutcome::Stranger(_) => panic!("expected Accepted, got Stranger"),
             };
         assert_eq!(binding_id, "target-binding");
         assert_eq!(got_pj, Some(pj));
@@ -2135,7 +2225,7 @@ mod tests {
         assert_eq!(s_long.peek_sid(&long_wire), Some(0x1234_5678));
         assert_eq!(s_long.unwrap(&long_wire), Some(long_pkt));
 
-        // Wrong-PSK Tsubasa flight & garbage are classified as Stranger.
+        // Wrong-PSK Tsubasa flight & garbage are classified as Stranger carrying all raw datagrams.
         let wrong_psk = [0x11u8; PSK_SIZE];
         let (_, wrong_flight) =
             QuicClientHandshake::new(wrong_psk, "cdn.example.com", None).expect("wrong client");
@@ -2143,14 +2233,138 @@ mod tests {
             acceptor.accept(peer_addr, &wrong_flight[0]),
             AcceptOutcome::Pending
         ));
+        match acceptor.accept(peer_addr, &wrong_flight[1]) {
+            AcceptOutcome::Stranger(dgrams) => {
+                assert_eq!(dgrams, wrong_flight);
+            }
+            AcceptOutcome::Pending => panic!("expected Stranger, got Pending"),
+            AcceptOutcome::Accepted(..) => panic!("expected Stranger, got Accepted"),
+        }
+        match acceptor.accept(peer_addr, &[0xde, 0xad, 0xbe, 0xef]) {
+            AcceptOutcome::Stranger(dgrams) => {
+                assert_eq!(dgrams, vec![vec![0xde, 0xad, 0xbe, 0xef]]);
+            }
+            _ => panic!("expected Stranger with single raw datagram"),
+        }
+    }
+
+    #[test]
+    fn client_handshake_survives_spoofed_server_hello_and_handshake_packets() {
+        let psk = [0x55u8; PSK_SIZE];
+        let peer_addr: SocketAddr = "127.0.0.1:44322".parse().unwrap();
+        let caps = Caps::CAP_PQ | Caps::CAP_STREAM | Caps::CAP_DATAGRAM | Caps::CAP_312;
+        let acceptor = QuicServerAcceptor::new(
+            vec![PeerKeyEntry {
+                binding_id: "real".to_string(),
+                psk,
+            }],
+            caps,
+        );
+
+        let (mut client, flight) =
+            QuicClientHandshake::new(psk, "cdn.example.com", None).expect("client init");
         assert!(matches!(
-            acceptor.accept(peer_addr, &wrong_flight[1]),
-            AcceptOutcome::Stranger
+            acceptor.accept(peer_addr, &flight[0]),
+            AcceptOutcome::Pending
         ));
-        assert!(matches!(
-            acceptor.accept(peer_addr, &[0xde, 0xad, 0xbe, 0xef]),
-            AcceptOutcome::Stranger
-        ));
+        let (_, srv_session, _, srv_reply) = match acceptor.accept(peer_addr, &flight[1]) {
+            AcceptOutcome::Accepted(b, s, p, r) => (b, s, p, r),
+            _ => panic!("expected Accepted"),
+        };
+
+        // Craft a spoofed ServerHello Initial (publicly encryptable using client initial_dcid).
+        let spoof_scid: [u8; 8] = [0xfa, 0xce, 0xb0, 0x0c, 0x01, 0x02, 0x03, 0x04];
+        let spoof_reply = HybridReply {
+            x25519: [0x77u8; 32],
+            kem_cipher: vec![0x88u8; MLKEM768_CT_LEN],
+            nonce: [0x99u8; NONCE_SIZE],
+            sealed: vec![0xaau8; 60],
+        };
+        let spoof_sh = build_server_hello(&[], &spoof_reply).expect("spoof sh");
+        let mut spoof_frames = Vec::new();
+        encode_ack_frame(1, &mut spoof_frames);
+        encode_crypto_frame(0, &spoof_sh, &mut spoof_frames);
+        let spoof_initial = seal_initial_packet(
+            &client.initial_keys.server,
+            &[],
+            &spoof_scid,
+            0,
+            &spoof_frames,
+        )
+        .expect("spoof initial");
+
+        // Craft a spoofed 0xe3 Handshake packet targeting the authentic server_scid.
+        let real_hdr = parse_long_header_ids(&srv_reply[0]).expect("real initial header");
+        let mut spoof_hs = vec![0x33u8; QUIC_DATAGRAM_LEN];
+        spoof_hs[0] = 0xe3;
+        spoof_hs[1..5].copy_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        spoof_hs[5] = 0;
+        spoof_hs[6] = real_hdr.scid.len() as u8;
+        spoof_hs[7..7 + real_hdr.scid.len()].copy_from_slice(real_hdr.scid);
+        let len_off = 7 + real_hdr.scid.len();
+        let hs_rem = (QUIC_DATAGRAM_LEN - len_off - 2) as u16;
+        spoof_hs[len_off..len_off + 2].copy_from_slice(&(0x4000 | hs_rem).to_be_bytes());
+
+        // Inject spoofed Handshake, authentic Handshake, spoofed ServerHello, then authentic ServerHello.
+        assert!(client.receive(&spoof_hs).expect("spoof hs ignored").is_none());
+        assert!(client.receive(&srv_reply[1]).expect("real hs buffered").is_none());
+        assert!(client
+            .receive(&spoof_initial)
+            .expect("spoof sh does not latch")
+            .is_none());
+        let cli_session = client
+            .receive(&srv_reply[0])
+            .expect("real sh completes despite spoofed packets")
+            .expect("expected Some(Session)");
+        assert_eq!(cli_session.id(), srv_session.id());
+        assert!(cli_session.upgraded());
+    }
+
+    #[tokio::test]
+    async fn probe_relay_unvalidated_upstream_packets_do_not_extend_idle_lifetime() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream.local_addr().unwrap();
+        let reply_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind listener"));
+        let relay = ProbeRelay::new(Some(upstream_addr), reply_sock);
+        let prober_addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+
+        // Single 400B Initial gives a 1,200B unvalidated budget; upstream will send 70 x 1,200B
+        // covering forwarded (1st), held (up to 64 KiB), and dropped (> 64 KiB) packets.
+        let initial = make_long_header_initial(&[0xaa; 8], &[], 400);
+        relay.forward(prober_addr, &initial).await;
+
+        let t0 = relay.flows.lock().unwrap().get(&prober_addr).unwrap().last_seen;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut buf = [0u8; 2048];
+        let (_, relay_ep) = upstream.recv_from(&mut buf).await.unwrap();
+        let s_cid: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        for i in 0u8..70 {
+            let mut resp = make_long_header_initial(&[], &s_cid, 1200);
+            resp[1199] = i;
+            upstream.send_to(&resp, relay_ep).await.unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        {
+            let flows = relay.flows.lock().unwrap();
+            let flow = flows.get(&prober_addr).expect("flow still present before timeout");
+            assert!(!flow.validated);
+            assert_eq!(flow.sent_bytes, 1200);
+            assert!(flow.held_bytes <= PROBE_MAX_HELD_BYTES);
+            assert_eq!(flow.last_seen, t0);
+        }
+
+        // Once idle lifetime elapses, the next unvalidated upstream packet evicts the flow.
+        {
+            let mut flows = relay.flows.lock().unwrap();
+            flows.get_mut(&prober_addr).unwrap().last_seen =
+                Instant::now() - PROBE_IDLE_TIMEOUT - Duration::from_secs(1);
+        }
+        let resp = make_long_header_initial(&[], &s_cid, 1200);
+        upstream.send_to(&resp, relay_ep).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!relay.flows.lock().unwrap().contains_key(&prober_addr));
     }
 
     #[tokio::test]
