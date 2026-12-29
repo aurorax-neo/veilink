@@ -55,6 +55,8 @@ const MAX_OOO_CHUNKS_PER_STREAM: usize = 512;
 const MAX_CONCURRENT_REMOTE_STREAMS: usize = 1024;
 const MAX_GAP_TRACK_ENTRIES: usize = 512;
 const MAX_RETIRED_REMOTE_IDS: usize = 4096;
+const MAX_REMOTE_STREAM_ID_WINDOW: u64 =
+    (MAX_CONCURRENT_REMOTE_STREAMS + MAX_RETIRED_REMOTE_IDS) as u64 * 2;
 const BASE_RTO_MS: u64 = 70;
 const MAX_RTO_MS: u64 = 350;
 const NACK_DELAY_MS: u64 = 35;
@@ -376,6 +378,7 @@ struct MuxInner {
     streams: HashMap<u32, StreamState>,
     retired_remote_watermark: u32,
     retired_remote_set: HashSet<u32>,
+    retired_remote_fifo: VecDeque<u32>,
     accept_queue: VecDeque<(u32, String)>,
     datagram_queue: VecDeque<Vec<u8>>,
     pending_tx: VecDeque<Vec<u8>>,
@@ -449,11 +452,21 @@ impl MuxInner {
             && (id <= self.retired_remote_watermark || self.retired_remote_set.contains(&id))
     }
 
+    fn remote_id_in_window(&self, id: u32) -> bool {
+        if !self.is_remote_id(id) || id <= self.retired_remote_watermark {
+            return false;
+        }
+        u64::from(id - self.retired_remote_watermark) <= MAX_REMOTE_STREAM_ID_WINDOW
+    }
+
     fn retire_remote_id(&mut self, id: u32) {
         if !self.is_remote_id(id) || id <= self.retired_remote_watermark {
             return;
         }
-        self.retired_remote_set.insert(id);
+        if self.retired_remote_set.insert(id) {
+            self.retired_remote_fifo.push_back(id);
+        }
+        // Advance watermark strictly contiguously — never jump over open/unseen lower IDs.
         loop {
             let next = if self.retired_remote_watermark == 0 {
                 if self.is_client {
@@ -473,12 +486,27 @@ impl MuxInner {
                 break;
             }
         }
-        if self.retired_remote_set.len() > MAX_RETIRED_REMOTE_IDS {
-            if let Some(&min_id) = self.retired_remote_set.iter().min() {
-                self.retired_remote_watermark = self.retired_remote_watermark.max(min_id);
-                let wm = self.retired_remote_watermark;
-                self.retired_remote_set.retain(|&x| x > wm);
+        let wm = self.retired_remote_watermark;
+        while self
+            .retired_remote_fifo
+            .front()
+            .is_some_and(|&front| front <= wm)
+        {
+            self.retired_remote_fifo.pop_front();
+        }
+        if self.retired_remote_fifo.len() > MAX_RETIRED_REMOTE_IDS * 2 {
+            self.retired_remote_fifo
+                .retain(|&x| self.retired_remote_set.contains(&x));
+        }
+        // Evict oldest tombstone FIFO without advancing retired_remote_watermark.
+        while self.retired_remote_set.len() > MAX_RETIRED_REMOTE_IDS {
+            let Some(oldest) = self.retired_remote_fifo.pop_front() else {
+                break;
+            };
+            if oldest <= wm {
+                continue;
             }
+            self.retired_remote_set.remove(&oldest);
         }
     }
 
@@ -720,6 +748,7 @@ impl TsubasaStreamMux {
                 streams: HashMap::new(),
                 retired_remote_watermark: 0,
                 retired_remote_set: HashSet::new(),
+                retired_remote_fifo: VecDeque::new(),
                 accept_queue: VecDeque::new(),
                 datagram_queue: VecDeque::new(),
                 pending_tx: VecDeque::new(),
@@ -1010,7 +1039,8 @@ impl TsubasaStreamMux {
                     let mut emit_tally = false;
                     let should_queue = match inner.streams.get_mut(&id) {
                         None => {
-                            if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS
+                            if !inner.remote_id_in_window(id)
+                                || inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS
                                 || inner.accept_queue.len() >= MAX_CONCURRENT_REMOTE_STREAMS
                             {
                                 continue;
@@ -1080,7 +1110,9 @@ impl TsubasaStreamMux {
                             }
                             continue;
                         }
-                        if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS {
+                        if !inner.remote_id_in_window(id)
+                            || inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS
+                        {
                             continue;
                         }
                         inner
@@ -1170,7 +1202,9 @@ impl TsubasaStreamMux {
                             inner.emit_terminal_tally(id, final_off, TALLY_FLAG_FIN_SEEN);
                             continue;
                         }
-                        if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS {
+                        if !inner.remote_id_in_window(id)
+                            || inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS
+                        {
                             continue;
                         }
                         inner
@@ -2940,5 +2974,69 @@ mod tests {
             assert!(st1.nack_last_sent.len() <= MAX_GAP_TRACK_ENTRIES);
         }
         srv.close();
+    }
+
+    #[tokio::test]
+    async fn sparse_high_ids_and_tombstone_eviction_never_poison_lower_remote_ids() {
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
+
+        // (a) Out-of-window sparse high remote IDs (e.g. 4,097 pairs starting at 1_000_001)
+        // must be rejected and must NOT advance retired_remote_watermark.
+        for i in 0..=(MAX_RETIRED_REMOTE_IDS as u32) {
+            let high_id = 1_000_001 + i * 2;
+            let mut open_f = vec![TYPE_STREAM];
+            encode_open(&mut open_f, high_id, "127.0.0.1:9000");
+            let mut rst_f = vec![TYPE_STREAM];
+            encode_rst(&mut rst_f, high_id, 1);
+            server.ingest_frame(&open_f);
+            server.ingest_frame(&rst_f);
+        }
+        while s_rx.try_recv().is_ok() {}
+        assert_eq!(
+            server.inner.lock().retired_remote_watermark,
+            0,
+            "sparse out-of-window high IDs must not poison retired_remote_watermark"
+        );
+        assert_eq!(server.active_stream_count(), 0);
+
+        // Open stream 1 and keep it open while skipping stream 3.
+        let mut open1 = vec![TYPE_STREAM];
+        encode_open(&mut open1, 1, "127.0.0.1:8001");
+        server.ingest_frame(&open1);
+        let (_s1, addr1) = server.accept_stream().await.unwrap();
+        assert_eq!(addr1, "127.0.0.1:8001");
+
+        // (b) Open + RST 4,097 valid in-window remote streams (5, 7, ..., 8197) while 1 stays open
+        // and 3 has not arrived yet.
+        for i in 0..=(MAX_RETIRED_REMOTE_IDS as u32) {
+            let id = 5 + i * 2;
+            let mut open_f = vec![TYPE_STREAM];
+            encode_open(&mut open_f, id, "127.0.0.1:8002");
+            let mut rst_f = vec![TYPE_STREAM];
+            encode_rst(&mut rst_f, id, 1);
+            server.ingest_frame(&open_f);
+            server.ingest_frame(&rst_f);
+            while s_rx.try_recv().is_ok() {}
+        }
+        assert_eq!(
+            server.inner.lock().retired_remote_watermark,
+            0,
+            "watermark must not jump over open stream 1 or unseen gap 3"
+        );
+        assert!(server.inner.lock().retired_remote_set.len() <= MAX_RETIRED_REMOTE_IDS);
+
+        // Unseen valid remote stream 3 must still be accepted cleanly.
+        let mut open3 = vec![TYPE_STREAM];
+        encode_open(&mut open3, 3, "127.0.0.1:8003");
+        server.ingest_frame(&open3);
+        let (s3, addr3) = tokio::time::timeout(Duration::from_secs(1), server.accept_stream())
+            .await
+            .expect("unseen valid remote stream 3 must not be poisoned")
+            .unwrap();
+        assert_eq!(s3.id(), 3);
+        assert_eq!(addr3, "127.0.0.1:8003");
+
+        server.close();
     }
 }
