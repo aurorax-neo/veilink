@@ -52,7 +52,7 @@ const FEC_ENCODER_WINDOW: usize = 16;
 const MAX_PENDING_TX: usize = 256;
 const MAX_CTRL_PENDING_TX: usize = MAX_PENDING_TX + 64;
 const MAX_DATAGRAM_QUEUE: usize = 512;
-const MAX_OOO_CHUNKS_PER_STREAM: usize = 512;
+const MAX_OOO_CHUNKS_PER_STREAM: usize = 4096;
 const MAX_CONCURRENT_REMOTE_STREAMS: usize = 1024;
 const MAX_GAP_TRACK_ENTRIES: usize = 512;
 const MAX_RETIRED_REMOTE_IDS: usize = 4096;
@@ -64,11 +64,11 @@ const MAX_STREAM_RETX: u32 = 24;
 const NACK_DELAY_MS: u64 = 35;
 const NACK_COOLDOWN_MS: u64 = 45;
 const NACK_RETX_COOLDOWN_MS: u64 = 35;
-const MAX_RETX_PER_TICK: usize = 64;
+const MAX_RETX_PER_TICK: usize = 128;
 const MAXDATA_REFRESH_MS: u64 = 200;
 const LOSS_REPORT_INTERVAL_MS: u64 = 100;
 const TALLY_EVERY_N_DATA: u32 = 4;
-const MAX_SACK_RANGES: usize = 32;
+const MAX_SACK_RANGES: usize = 64;
 
 struct SentChunk {
     data: Vec<u8>,
@@ -343,6 +343,7 @@ impl StreamState {
         if (flags & TALLY_FLAG_FIN_SEEN) != 0 && self.fin_offset.is_some() {
             self.fin_acked = true;
         }
+        let prev_head = self.sent_chunks.first_key_value().map(|(&off, _)| off);
         let acked_keys: Vec<u64> = self
             .sent_chunks
             .iter()
@@ -357,6 +358,14 @@ impl StreamState {
             .collect();
         for k in acked_keys {
             self.sent_chunks.remove(&k);
+        }
+        // Forward cumulative ACK progress proves the peer and stream are alive; reset head RTO stall count.
+        if prev_head.is_some()
+            && self.sent_chunks.first_key_value().map(|(&off, _)| off) != prev_head
+        {
+            if let Some((_, head_chunk)) = self.sent_chunks.iter_mut().next() {
+                head_chunk.retransmits = 0;
+            }
         }
     }
 
@@ -394,6 +403,7 @@ struct MuxInner {
 
     last_loss_report_ms: Option<u64>,
     current_now_ms: Option<u64>,
+    tick_cursor: usize,
     closed: bool,
 }
 
@@ -648,7 +658,7 @@ impl MuxInner {
         self.emit_source_inner(frame);
     }
 
-    fn retransmit_open(&mut self, id: u32, now_ms: u64) {
+    fn retransmit_open(&mut self, id: u32, now_ms: u64, count_toward_timeout: bool) {
         let frame = {
             let Some(st) = self.streams.get_mut(&id) else {
                 return;
@@ -657,7 +667,9 @@ impl MuxInner {
                 return;
             }
             st.open_last_sent_ms = Some(now_ms);
-            st.open_retransmits = st.open_retransmits.saturating_add(1);
+            if count_toward_timeout {
+                st.open_retransmits = st.open_retransmits.saturating_add(1);
+            }
             let mut frame = Vec::with_capacity(1 + STREAM_OPEN_HDR_LEN + st.target_addr.len());
             frame.push(TYPE_STREAM);
             encode_open(&mut frame, st.id, &st.target_addr);
@@ -722,6 +734,7 @@ pub struct TsubasaStreamMux {
     accept_notify: Notify,
     datagram_notify: Notify,
     tx_notify: Notify,
+    has_pending_tx: AtomicBool,
     closed_flag: AtomicBool,
     peer_loss_bits: AtomicU64,
 }
@@ -762,12 +775,14 @@ impl TsubasaStreamMux {
                 conn_max_data_last_sent_ms: None,
                 last_loss_report_ms: None,
                 current_now_ms: None,
+                tick_cursor: 0,
                 closed: false,
             }),
             pkt_tx,
             accept_notify: Notify::new(),
             datagram_notify: Notify::new(),
             tx_notify: Notify::new(),
+            has_pending_tx: AtomicBool::new(false),
             closed_flag: AtomicBool::new(false),
             peer_loss_bits: AtomicU64::new(0.0f64.to_bits()),
         })
@@ -1374,8 +1389,9 @@ impl TsubasaStreamMux {
                         .last_sent_ms
                         .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS);
                     if due {
+                        // A TYPE_NACK proves the peer is alive; update last_sent_ms for RTO backoff
+                        // without incrementing the dead-stream RTO stall counter.
                         chunk.last_sent_ms = inner.current_now_ms;
-                        chunk.retransmits = chunk.retransmits.saturating_add(1);
                         data_retx.push((id, off, chunk.data.clone()));
                         avail_data_budget = avail_data_budget.saturating_sub(1);
                     }
@@ -1396,7 +1412,7 @@ impl TsubasaStreamMux {
                         .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS)
             });
             if due {
-                inner.retransmit_open(id, now);
+                inner.retransmit_open(id, now, false);
             }
         }
         for (id, off, data) in data_retx {
@@ -1404,7 +1420,6 @@ impl TsubasaStreamMux {
                 if let Some(st) = inner.streams.get_mut(&id) {
                     if let Some(chunk) = st.sent_chunks.get_mut(&off) {
                         chunk.last_sent_ms = None;
-                        chunk.retransmits = chunk.retransmits.saturating_sub(1);
                     }
                 }
                 continue;
@@ -1433,7 +1448,13 @@ impl TsubasaStreamMux {
             if c {
                 closed_now = true;
             } else {
-                let ids: Vec<u32> = inner.streams.keys().copied().collect();
+                let mut ids: Vec<u32> = inner.streams.keys().copied().collect();
+                ids.sort_unstable();
+                if !ids.is_empty() {
+                    let rot = inner.tick_cursor % ids.len();
+                    ids.rotate_left(rot);
+                    inner.tick_cursor = inner.tick_cursor.wrapping_add(1);
+                }
 
                 // 1. Flush unsent OPEN frames (e.g. server-speaks-first streams).
                 let mut unsent_opens = Vec::new();
@@ -1459,10 +1480,12 @@ impl TsubasaStreamMux {
                         let fin_expired = st.fin_sent
                             && !st.fin_acked
                             && st.fin_retransmits >= MAX_STREAM_RETX;
+                        // Only head-of-line unACKed stall (with zero cumulative ACK progress)
+                        // counts towards dead-stream termination.
                         let chunk_expired = st
                             .sent_chunks
-                            .values()
-                            .any(|c| c.retransmits >= MAX_STREAM_RETX);
+                            .first_key_value()
+                            .is_some_and(|(_, c)| c.retransmits >= MAX_STREAM_RETX);
                         if open_expired || fin_expired || chunk_expired {
                             timed_out_streams.push(*id);
                             continue;
@@ -1610,7 +1633,7 @@ impl TsubasaStreamMux {
                     if inner.pending_tx.len() >= MAX_PENDING_TX {
                         break;
                     }
-                    inner.retransmit_open(id, now_ms);
+                    inner.retransmit_open(id, now_ms, true);
                 }
                 for (id, off, data) in retx_chunks {
                     if inner.pending_tx.len() >= MAX_PENDING_TX {
@@ -1741,6 +1764,23 @@ impl TsubasaStreamMux {
         f64::from_bits(self.peer_loss_bits.load(Ordering::Relaxed))
     }
 
+    #[inline]
+    pub fn flush_pending_tx(&self) {
+        if !self.has_pending_tx.load(Ordering::Acquire) {
+            return;
+        }
+        let (wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            self.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+    }
+
     fn make_bidi(self: &Arc<Self>, id: u32) -> TsubasaBidiStream {
         TsubasaBidiStream {
             recv: TsubasaRecvStream {
@@ -1774,6 +1814,8 @@ impl TsubasaStreamMux {
                 }
             }
         }
+        self.has_pending_tx
+            .store(!inner.pending_tx.is_empty(), Ordering::Release);
         if closed_now {
             return (inner.collect_wake_all(), true);
         }
@@ -3169,5 +3211,128 @@ mod tests {
             "reset stream must be reaped cleanly once BidiStream is dropped"
         );
         dead_mux.close();
+    }
+
+    #[tokio::test]
+    async fn high_window_4path_ooo_burst_and_live_peer_nacks_never_drop_in_window_chunks_or_false_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (c_tx, mut c_rx) = mpsc::channel(4096);
+        let (s_tx, mut s_rx) = mpsc::channel(4096);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1250, false);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1250, false);
+
+        let mut c_stream = client.open_stream("127.0.0.1:7070").await.unwrap();
+        // Write 1.2 MiB (~1,000 chunks, all within the initial 2 MiB STREAM_RECV_WINDOW).
+        let payload = vec![0xA7u8; 1200 * 1024];
+        let payload_clone = payload.clone();
+        let writer = tokio::spawn(async move {
+            c_stream.write_all(&payload_clone).await.unwrap();
+            c_stream
+        });
+
+        let mut wire_pkts = Vec::new();
+        for step in 0..20u64 {
+            tokio::task::yield_now().await;
+            client.tick(10 + step);
+            while let Ok(p) = c_rx.try_recv() {
+                wire_pkts.push(p);
+            }
+            if writer.is_finished() {
+                break;
+            }
+        }
+        let mut c_stream = writer.await.unwrap();
+        while let Ok(p) = c_rx.try_recv() {
+            wire_pkts.push(p);
+        }
+        assert!(
+            wire_pkts.len() > 700,
+            "expected >700 chunks in 1.2 MiB window burst, got {}",
+            wire_pkts.len()
+        );
+
+        // Hold back packet #0 (head-of-line on lagging Path 0) while delivering all 700+ subsequent
+        // packets out-of-order first; ZERO in-window chunks may be dropped by `push_ooo`!
+        let held_first = wire_pkts.remove(0);
+        for p in &wire_pkts {
+            server.ingest_frame(p);
+        }
+
+        // Simulate 30 live-peer NACK fast-retransmits (> MAX_STREAM_RETX = 24) spaced 40ms apart:
+        // live NACKs prove the peer is alive and must NEVER trigger dead-stream ST_RST!
+        let mut now = 100u64;
+        for _ in 0..30 {
+            now += 40;
+            client.tick(now);
+            let mut nack = vec![TYPE_NACK, 0, 50, 1];
+            nack.extend_from_slice(&1u32.to_be_bytes());
+            nack.extend_from_slice(&0u64.to_be_bytes());
+            nack.extend_from_slice(&2048u64.to_be_bytes());
+            client.ingest_frame(&nack);
+            while c_rx.try_recv().is_ok() {}
+        }
+
+        // Now deliver packet #0 -> all 1.2 MiB must immediately become contiguous with 0 missing gaps!
+        server.ingest_frame(&held_first);
+        while let Ok(sp) = s_rx.try_recv() {
+            client.ingest_frame(&sp);
+        }
+        let (mut s_stream, _) = tokio::time::timeout(Duration::from_millis(200), server.accept_stream())
+            .await
+            .expect("accept stream")
+            .unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_millis(400), s_stream.read_exact(&mut got))
+            .await
+            .expect("all 1.2 MiB must drain contiguously without push_ooo dropping chunks > 512")
+            .unwrap();
+        assert_eq!(got, payload);
+
+        // And client stream must still be alive (NOT reset by the 30 live-peer NACKs!).
+        c_stream.write_all(b"still-alive").await.expect("live stream must not have false-reset");
+        client.tick(now + 50);
+        while let Ok(p) = c_rx.try_recv() {
+            server.ingest_frame(&p);
+        }
+        let mut tail = [0u8; 11];
+        s_stream.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"still-alive");
+
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn flush_pending_tx_wakes_backpressured_writer_without_waiting_for_tick() {
+        use tokio::io::AsyncWriteExt;
+
+        // Tiny 4-slot channel forces `pending_tx` to hit `MAX_PENDING_TX` and park `write_waker`.
+        let (c_tx, mut c_rx) = mpsc::channel(4);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1250, false);
+        let mut c_stream = client.open_stream("127.0.0.1:9090").await.unwrap();
+        let big = vec![0x3Cu8; 600 * 1024]; // ~500 packets > 4 + MAX_PENDING_TX (260)
+
+        let writer = tokio::spawn(async move {
+            c_stream.write_all(&big).await.unwrap();
+        });
+
+        // Drain channel calling ONLY `flush_pending_tx()` (never `tick()`): must finish in < 150ms.
+        let client_drainer = client.clone();
+        let drainer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(_pkt) = c_rx.recv().await {
+                count += 1;
+                client_drainer.flush_pending_tx();
+            }
+            count
+        });
+
+        tokio::time::timeout(Duration::from_millis(150), writer)
+            .await
+            .expect("backpressured writer must wake via flush_pending_tx without waiting for 15ms tick")
+            .unwrap();
+        client.close();
+        drainer.abort();
     }
 }

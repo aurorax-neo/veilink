@@ -59,8 +59,11 @@ const PATH_JOIN_TIMEOUT: Duration = Duration::from_millis(450);
 const BASE_CAPS: Caps = Caps::CAP_PQ
     .union(Caps::CAP_STREAM)
     .union(Caps::CAP_DATAGRAM)
+    .union(Caps::CAP_310)
     .union(Caps::CAP_312)
-    .union(Caps::CAP_BACK);
+    .union(Caps::CAP_BACK)
+    .union(Caps::CAP_TWO_KEYS)
+    .union(Caps::CAP_ELSEWHERE);
 
 fn obfs_mode_of(local: &LocalTLS) -> ObfsMode {
     if local.tsubasa.effective_obfs_prefix() == "tls" {
@@ -640,6 +643,8 @@ struct ServerEndpointState {
     spare_ports: Vec<u16>,
     bindings_ref: Arc<RwLock<Vec<Binding>>>,
     keyring: RwLock<Arc<KeyringState>>,
+    keyring_ready: AtomicBool,
+    keyring_ready_notify: Notify,
     pending_obfs: Mutex<PendingObfsMap>,
     active_sessions: Arc<ActiveServerSessionMap>,
     peer_hints: RwLock<HashMap<SocketAddr, (Arc<str>, u32)>>,
@@ -653,6 +658,12 @@ struct ServerEndpointState {
 }
 
 impl ServerEndpointState {
+    fn keyring_is_current(&self, kr: &KeyringState) -> bool {
+        let snap = self.bindings_ref.read();
+        kr.fingerprint == binding_fingerprint(&snap)
+            && !(kr.entries.is_empty() && !snap.is_empty())
+    }
+
     fn has_active_session(&self, binding_id: &str, sid: u32) -> bool {
         let guard = self.active_sessions.read();
         guard
@@ -876,7 +887,13 @@ impl ServerEndpointState {
                     }
                     maybe_data = pkt_rx.recv() => {
                         let Some(data) = maybe_data else { break };
-                        send_plain(data, None)
+                        let mut batch = send_plain(data, None);
+                        for _ in 0..31 {
+                            let Ok(more) = pkt_rx.try_recv() else { break };
+                            batch.extend(send_plain(more, None));
+                        }
+                        inner_tx.mux.flush_pending_tx();
+                        batch
                     }
                 };
                 for (route, wire) in out_pkts {
@@ -1020,10 +1037,12 @@ impl ServerEndpointState {
     ) {
         let kr = self.keyring.read().clone();
         if kr.entries.is_empty() {
-            if let Some(pr) = probe_relay {
-                if self.allow_unauth_handshake(peer_addr.ip()) {
-                    pr.forward_with_sock(peer_addr, dgram, &self.sockets[sock_idx])
-                        .await;
+            if self.keyring_is_current(&kr) {
+                if let Some(pr) = probe_relay {
+                    if self.allow_unauth_handshake(peer_addr.ip()) {
+                        pr.forward_with_sock(peer_addr, dgram, &self.sockets[sock_idx])
+                            .await;
+                    }
                 }
             }
             return;
@@ -1107,6 +1126,18 @@ impl ServerEndpointState {
             }
         }
 
+        // Absorb authenticated QUIC clients' closing flights (Initial ACK + Handshake ACK/Finished)
+        // before unauthenticated rate-limiting so multi-path bursts never consume unauth budget.
+        if self.is_quic {
+            if kr
+                .quic_acceptor
+                .as_ref()
+                .is_some_and(|acc| acc.is_issued_long_header(dgram))
+            {
+                return;
+            }
+        }
+
         // Bound unauthenticated handshake/probe processing rate per source IP.
         if !self.allow_unauth_handshake(peer_addr.ip()) {
             return;
@@ -1131,6 +1162,13 @@ impl ServerEndpointState {
             };
             match outcome {
                 AcceptOutcome::Pending => {}
+                AcceptOutcome::Repeat(reply_dgrams) => {
+                    if let Some(sock) = self.sockets.get(sock_idx) {
+                        for dg in &reply_dgrams {
+                            let _ = sock.send_to(dg, peer_addr).await;
+                        }
+                    }
+                }
                 AcceptOutcome::Accepted(bid, session, path_join, reply_dgrams) => {
                     if let Some(sock) = self.sockets.get(sock_idx) {
                         for dg in &reply_dgrams {
@@ -1156,10 +1194,12 @@ impl ServerEndpointState {
                     }
                 }
                 AcceptOutcome::Stranger(dgrams) => {
-                    if let Some(pr) = probe_relay {
-                        for dg in dgrams {
-                            pr.forward_with_sock(peer_addr, &dg, &self.sockets[sock_idx])
-                                .await;
+                    if self.keyring_is_current(&kr) {
+                        if let Some(pr) = probe_relay {
+                            for dg in dgrams {
+                                pr.forward_with_sock(peer_addr, &dg, &self.sockets[sock_idx])
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -1467,6 +1507,7 @@ impl TsubasaServerEndpoint {
         let tx_overhead = tx_overhead_for(local, false);
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_CHAN_CAP);
 
+        let initial_keyring_ready = bindings_ref.read().is_empty();
         let state = Arc::new(ServerEndpointState {
             local: local.clone(),
             is_quic,
@@ -1477,6 +1518,8 @@ impl TsubasaServerEndpoint {
             spare_ports,
             bindings_ref,
             keyring: RwLock::new(Arc::new(KeyringState::empty())),
+            keyring_ready: AtomicBool::new(initial_keyring_ready),
+            keyring_ready_notify: Notify::new(),
             pending_obfs: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
             peer_hints: RwLock::new(HashMap::new()),
@@ -1560,6 +1603,9 @@ impl TsubasaServerEndpoint {
                                 bucket.retain(|_, p| p.created_at.elapsed() < PENDING_OBFS_TTL);
                                 !bucket.is_empty()
                             });
+                        }
+                        if !sup_state.keyring_ready.swap(true, Ordering::AcqRel) {
+                            sup_state.keyring_ready_notify.notify_waiters();
                         }
                         {
                             let stale: Vec<Arc<ServerSessionInner>> = {
@@ -1668,6 +1714,19 @@ impl TsubasaServerEndpoint {
             aborts.push(
                 handle
                     .spawn(async move {
+                        // Hold early incoming packets in the kernel UDP receive buffer until the
+                        // initial Argon2id keyring finishes building so cold-start flights neither
+                        // drop nor leak to ProbeRelay.
+                        loop {
+                            let notified = rx_state.keyring_ready_notify.notified();
+                            if rx_state.keyring_ready.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = rx_stop.changed() => return,
+                                _ = notified => {}
+                            }
+                        }
                         let mut buf = vec![0u8; 4096];
                         loop {
                             tokio::select! {
@@ -1969,6 +2028,11 @@ async fn connect_quic_handshake(
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut buf)).await {
                 for hs_cand in attempts.iter_mut().rev() {
                     if let Ok(Some((session, meta))) = hs_cand.receive_with_meta(&buf[..n]) {
+                        if let Ok(closing) = hs_cand.closing_flight() {
+                            for dg in &closing {
+                                let _ = sock.send(dg).await;
+                            }
+                        }
                         let shaper = Arc::new(QuicDataShaper::new(&binding_psk, true, true));
                         return Ok((session, WireCodec::Quic { shaper }, meta));
                     }
@@ -2252,7 +2316,13 @@ pub async fn tsubasa_connect_session(
                     }
                     maybe_data = pkt_rx.recv() => {
                         let Some(data) = maybe_data else { break };
-                        send_plain(data, None, false)
+                        let mut batch = send_plain(data, None, false);
+                        for _ in 0..31 {
+                            let Ok(more) = pkt_rx.try_recv() else { break };
+                            batch.extend(send_plain(more, None, false));
+                        }
+                        mx_tx.flush_pending_tx();
+                        batch
                     }
                 };
                 for (sock, wire) in pkts {
@@ -3839,6 +3909,8 @@ mod tests {
             spare_ports: vec![srv_port as u16],
             bindings_ref: Arc::new(parking_lot::RwLock::new(vec![binding.clone()])),
             keyring: parking_lot::RwLock::new(Arc::new(super::KeyringState::empty())),
+            keyring_ready: std::sync::atomic::AtomicBool::new(true),
+            keyring_ready_notify: tokio::sync::Notify::new(),
             pending_obfs: parking_lot::Mutex::new(HashMap::new()),
             active_sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             peer_hints: parking_lot::RwLock::new(HashMap::new()),
@@ -4265,5 +4337,103 @@ mod tests {
         let _ = stop_tx2.send(true);
         ep2.close();
         drop(proxy);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_start_and_hot_binding_rebuild_never_leak_client_flight_to_probe_relay() {
+        let mock_probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_probe_addr = mock_probe.local_addr().unwrap();
+        let srv_port = reserve_udp_range(1);
+        // Use a unique password not yet in `psk_cache()` so `bind()` runs real Argon2id asynchronously.
+        let unique_pw = "uncached-cold-start-argon2-race-pw-2026-12-29";
+        let base_psk = super::super::crypto::derive_base_psk_sync(unique_pw);
+        let binding = make_test_binding("b-cold", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        let binding_psk = super::derive_binding_psk(&base_psk, &binding.uuid);
+        let (mut cli_hs, flight) =
+            super::QuicClientHandshake::new(binding_psk, "cdn.example.com", None).unwrap();
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: crate::model::Tsubasa {
+                password: unique_pw.to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: mock_probe_addr.to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref.clone(), stop_rx).unwrap();
+
+        // Immediately blast the authenticated client flight at microsecond 0 while Argon2id is still running!
+        let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_sock.connect(ep.local_addrs()[0]).await.unwrap();
+        for dg in &flight {
+            cli_sock.send(dg).await.unwrap();
+        }
+
+        // Mock fallback_site must receive ZERO packets from our authenticated client flight!
+        let mut probe_buf = [0u8; 2048];
+        let leaked = tokio::time::timeout(
+            Duration::from_millis(250),
+            mock_probe.recv_from(&mut probe_buf),
+        )
+        .await;
+        assert!(
+            leaked.is_err(),
+            "authenticated client flight leaked to ProbeRelay during cold-start Argon2id keyring build!"
+        );
+
+        // And the queued flight must still complete the server session cleanly without needing a resend!
+        // Allow up to 12s in unoptimized debug builds where parallel E2E tests share argon2_semaphore.
+        let srv_sess = tokio::time::timeout(Duration::from_secs(12), ep.accept_session())
+            .await
+            .expect("server should accept queued cold-start flight")
+            .unwrap();
+        let mut rx_buf = [0u8; 2048];
+        let mut got_cli = None;
+        for _ in 0..2 {
+            let n = tokio::time::timeout(Duration::from_secs(2), cli_sock.recv(&mut rx_buf))
+                .await
+                .expect("client recv server reply")
+                .unwrap();
+            if let Some((s, _)) = cli_hs.receive_with_meta(&rx_buf[..n]).unwrap() {
+                got_cli = Some(s);
+            }
+        }
+        assert_eq!(got_cli.expect("client handshake complete").id(), srv_sess.sid);
+
+        // Hot-add a second binding and immediately send its flight before supervisor's 100ms tick rebuilds keyring;
+        // even if dropped during the transition window, it must NEVER leak to ProbeRelay!
+        let b2 = make_test_binding("b-hot", "ffffffff-1111-2222-3333-444444444444");
+        let b2_psk = super::derive_binding_psk(&base_psk, &b2.uuid);
+        let (_, flight2) =
+            super::QuicClientHandshake::new(b2_psk, "cdn.example.com", None).unwrap();
+        bindings_ref.write().push(b2);
+        let cli_sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_sock2.connect(ep.local_addrs()[0]).await.unwrap();
+        for dg in &flight2 {
+            cli_sock2.send(dg).await.unwrap();
+        }
+        let hot_leaked = tokio::time::timeout(
+            Duration::from_millis(200),
+            mock_probe.recv_from(&mut probe_buf),
+        )
+        .await;
+        assert!(
+            hot_leaked.is_err(),
+            "hot-added binding flight leaked to ProbeRelay during keyring rebuild window!"
+        );
+
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
     }
 }

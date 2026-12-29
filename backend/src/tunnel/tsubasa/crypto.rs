@@ -61,12 +61,15 @@ const HYBRID_INIT_MIN_SEALED: usize = 8 + HYBRID_MIN_PAD + TAG_SIZE; // 40
 const HYBRID_REPLY_MIN_SEALED: usize = 8 + 4 + HYBRID_MIN_PAD + TAG_SIZE; // 44
 
 const KEM_PIECE_LEN: usize = 89;
-const KEM_KIND_EK: u8 = 1;
-const KEM_KIND_CT: u8 = 2;
+const KEM_SYMBOL_LEN: usize = KEM_PIECE_LEN + 2; // 91: u16 length(89) || piece[89]
+const KEM_KIND_EK_SOURCE: u8 = 1;
+const KEM_KIND_EK_REPAIR: u8 = 2;
+const KEM_KIND_CT_SOURCE: u8 = 3;
+const KEM_KIND_CT_REPAIR: u8 = 4;
 const KEM_EK_K: usize = MLKEM768_EK_LEN.div_ceil(KEM_PIECE_LEN); // 14
 const KEM_CT_K: usize = MLKEM768_CT_LEN.div_ceil(KEM_PIECE_LEN); // 13
-const KEM_PARITY: usize = 6;
-const KEM_HEADER_LEN: usize = 9; // type + kind + k + idx + seed(4) + data_len
+const KEM_EXTRA_REPAIRS_MAX: usize = 4;
+const KEM_HEADER_LEN: usize = 9; // type + kind + n + idx + seed(4) + data_len
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Caps(pub u64);
@@ -1543,8 +1546,24 @@ impl HybridMultiResponder {
         spare_ports: &[u16],
         path_exists: impl Fn(&str, u32) -> bool,
     ) -> Result<(String, Session, Option<PathJoin>, HybridReply), CryptoError> {
+        self.respond_at_with_sealed_len(init, now_secs, spare_ports, None, path_exists)
+    }
+
+    pub fn respond_at_with_sealed_len(
+        &self,
+        init: &HybridInit,
+        now_secs: i64,
+        spare_ports: &[u16],
+        reply_sealed_len: Option<usize>,
+        path_exists: impl Fn(&str, u32) -> bool,
+    ) -> Result<(String, Session, Option<PathJoin>, HybridReply), CryptoError> {
         if init.kem_key.len() != MLKEM768_EK_LEN || init.sealed.len() < HYBRID_INIT_MIN_SEALED {
             return Err(CryptoError::Auth);
+        }
+        if let Some(target_sealed) = reply_sealed_len {
+            if target_sealed < HYBRID_REPLY_MIN_SEALED {
+                return Err(CryptoError::Malformed);
+            }
         }
         let mut aad = Vec::with_capacity(32 + init.kem_key.len());
         aad.extend_from_slice(&init.x25519);
@@ -1608,15 +1627,33 @@ impl HybridMultiResponder {
         };
 
         let negotiated = (self.caps & fields.caps) | Caps::CAP_PQ;
-        let reply_fields = match encode_fields(&[VERSION], negotiated, None, here_opt, spare_ports)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                zeroize_bytes(&mut dh);
-                return Err(e);
+        let mut reply_fields =
+            match encode_fields(&[VERSION], negotiated, None, here_opt, spare_ports) {
+                Ok(f) => f,
+                Err(e) => {
+                    zeroize_bytes(&mut dh);
+                    return Err(e);
+                }
+            };
+        let reply_pt_len = match reply_sealed_len {
+            Some(target_sealed) => {
+                let target_pt = target_sealed - TAG_SIZE;
+                if 12 + reply_fields.len() > target_pt && !spare_ports.is_empty() {
+                    // PROTOCOL.md §3.3: leave `spare` out where there is no room for it.
+                    if let Ok(trimmed) = encode_fields(&[VERSION], negotiated, None, here_opt, &[])
+                    {
+                        reply_fields = trimmed;
+                    }
+                }
+                if 12 + reply_fields.len() > target_pt {
+                    zeroize_bytes(&mut dh);
+                    return Err(CryptoError::Malformed);
+                }
+                target_pt
             }
+            None => 12 + reply_fields.len() + HYBRID_MIN_PAD,
         };
-        let mut reply_pt = vec![0u8; 12 + reply_fields.len() + HYBRID_MIN_PAD];
+        let mut reply_pt = vec![0u8; reply_pt_len];
         reply_pt[..8].copy_from_slice(&(now_secs as u64).to_be_bytes());
         reply_pt[8..12].copy_from_slice(&sid.to_be_bytes());
         reply_pt[12..12 + reply_fields.len()].copy_from_slice(&reply_fields);
@@ -1672,7 +1709,7 @@ impl HybridMultiResponder {
 }
 
 // ---------------------------------------------------------------------------
-// GF(256) Cauchy coding for TYPE_KEM (0x0E) 1-flight upgrade
+// PROTOCOL.md §6 + §5.5 GF(256) coding for TYPE_KEM (0x0E) 1-flight upgrade
 // ---------------------------------------------------------------------------
 
 const fn build_gf_tables() -> ([u8; 512], [u8; 256]) {
@@ -1712,164 +1749,243 @@ fn gf_inv(a: u8) -> u8 {
     GF_TABLES.0[255 - GF_TABLES.1[a as usize] as usize]
 }
 
-fn encode_kem_frames(kind: u8, payload: &[u8], k: usize, seed: u32) -> Vec<Vec<u8>> {
+fn kem_repair_coeffs(seed: u32, k: usize) -> Vec<u8> {
+    // PROTOCOL.md §5.5: xorshift64 from (seed << 1) | 1, low byte (0 mapped to 1).
+    let mut s = (u64::from(seed) << 1) | 1;
+    let mut coeffs = Vec::with_capacity(k);
+    for _ in 0..k {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let c = (s & 0xff) as u8;
+        coeffs.push(if c == 0 { 1 } else { c });
+    }
+    coeffs
+}
+
+fn pad_kem_frame_to_handshake_range(mut frame: Vec<u8>) -> Vec<u8> {
+    let min_pkt = SHORT_HEADER_SIZE + frame.len() + TAG_SIZE;
+    let target_pkt = uniform_hs_len(min_pkt);
+    let target_frame_len = target_pkt - (SHORT_HEADER_SIZE + TAG_SIZE);
+    frame.resize(target_frame_len, 0);
+    frame
+}
+
+fn row_is_independent(basis: &mut [Option<Vec<u8>>], mut row: Vec<u8>) -> bool {
+    let k = basis.len();
+    for p in 0..k {
+        let factor = row[p];
+        if factor == 0 {
+            continue;
+        }
+        if let Some(ref prow) = basis[p] {
+            for j in 0..k {
+                row[j] ^= gf_mul(factor, prow[j]);
+            }
+        }
+    }
+    let Some(col) = (0..k).find(|&c| row[c] != 0) else {
+        return false;
+    };
+    let inv = gf_inv(row[col]);
+    for j in 0..k {
+        row[j] = gf_mul(row[j], inv);
+    }
+    for slot in basis.iter_mut().flatten() {
+        let f = slot[col];
+        if f != 0 {
+            for j in 0..k {
+                slot[j] ^= gf_mul(f, row[j]);
+            }
+        }
+    }
+    basis[col] = Some(row);
+    true
+}
+
+fn encode_kem_frames(source_kind: u8, repair_kind: u8, payload: &[u8], k: usize) -> Vec<Vec<u8>> {
     let mut padded = vec![0u8; k * KEM_PIECE_LEN];
     padded[..payload.len()].copy_from_slice(payload);
 
-    let mut frames = Vec::with_capacity(k + KEM_PARITY);
+    let extra_repairs = (rand_bytes::<1>()[0] as usize) % (KEM_EXTRA_REPAIRS_MAX + 1);
+    let num_repairs = k + extra_repairs;
+    let mut frames = Vec::with_capacity(k + num_repairs);
+
+    // Source frames: kind = 1 (EK) or 3 (CT), index = 0..k, seed = 0, length = 89.
     for idx in 0..k {
-        let mut frame = Vec::with_capacity(KEM_HEADER_LEN + KEM_PIECE_LEN);
+        let mut frame = Vec::with_capacity(HS_MAX - SHORT_HEADER_SIZE - TAG_SIZE);
         frame.push(TYPE_KEM);
-        frame.push(kind);
+        frame.push(source_kind);
         frame.push(k as u8);
         frame.push(idx as u8);
-        frame.extend_from_slice(&seed.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
         frame.push(KEM_PIECE_LEN as u8);
         let start = idx * KEM_PIECE_LEN;
         frame.extend_from_slice(&padded[start..start + KEM_PIECE_LEN]);
-        frames.push(frame);
+        frames.push(pad_kem_frame_to_handshake_range(frame));
     }
 
-    for r in k..(k + KEM_PARITY) {
-        let mut parity = [0u8; KEM_PIECE_LEN];
-        for j in 0..k {
-            let coeff = gf_inv((r as u8) ^ (j as u8));
-            let src = &padded[j * KEM_PIECE_LEN..(j + 1) * KEM_PIECE_LEN];
-            for (dst, &s) in parity.iter_mut().zip(src.iter()) {
+    // Build 91-byte symbols `u16_be(89) || source[89]` per PROTOCOL.md §5.5 / §6.
+    let mut symbols = Vec::with_capacity(k);
+    for j in 0..k {
+        let mut sym = [0u8; KEM_SYMBOL_LEN];
+        sym[..2].copy_from_slice(&(KEM_PIECE_LEN as u16).to_be_bytes());
+        sym[2..].copy_from_slice(&padded[j * KEM_PIECE_LEN..(j + 1) * KEM_PIECE_LEN]);
+        symbols.push(sym);
+    }
+
+    // Repair frames: kind = 2 (EK) or 4 (CT), length = 91, seed drawn afresh per repair
+    // (ensuring the first `k` repairs span full rank `k` over GF(256)).
+    let mut repair_basis: Vec<Option<Vec<u8>>> = vec![None; k];
+    let mut used_seeds: Vec<u32> = Vec::with_capacity(num_repairs);
+    for r_idx in 0..num_repairs {
+        let (seed, coeffs) = loop {
+            let cand = gen_nonzero_u32();
+            if used_seeds.contains(&cand) {
+                continue;
+            }
+            let c = kem_repair_coeffs(cand, k);
+            if r_idx >= k || row_is_independent(&mut repair_basis, c.clone()) {
+                used_seeds.push(cand);
+                break (cand, c);
+            }
+        };
+        let mut coded = [0u8; KEM_SYMBOL_LEN];
+        for (j, &coeff) in coeffs.iter().enumerate() {
+            for (dst, &s) in coded.iter_mut().zip(symbols[j].iter()) {
                 *dst ^= gf_mul(coeff, s);
             }
         }
-        let mut frame = Vec::with_capacity(KEM_HEADER_LEN + KEM_PIECE_LEN);
+        let mut frame = Vec::with_capacity(HS_MAX - SHORT_HEADER_SIZE - TAG_SIZE);
         frame.push(TYPE_KEM);
-        frame.push(kind);
+        frame.push(repair_kind);
         frame.push(k as u8);
-        frame.push(r as u8);
+        frame.push(r_idx as u8);
         frame.extend_from_slice(&seed.to_be_bytes());
-        frame.push(KEM_PIECE_LEN as u8);
-        frame.extend_from_slice(&parity);
-        frames.push(frame);
+        frame.push(KEM_SYMBOL_LEN as u8);
+        frame.extend_from_slice(&coded);
+        frames.push(pad_kem_frame_to_handshake_range(frame));
     }
 
     frames
 }
 
-fn decode_kem_pieces(
-    k: usize,
-    total_len: usize,
-    pieces: &[(u8, [u8; KEM_PIECE_LEN])],
-) -> Result<Vec<u8>, CryptoError> {
-    if pieces.len() < k {
-        return Err(CryptoError::Kem("insufficient KEM pieces".to_string()));
-    }
-    let mut mat = vec![vec![0u8; k]; k];
-    let mut rhs = vec![[0u8; KEM_PIECE_LEN]; k];
-
-    for (row, (idx, data)) in pieces.iter().take(k).enumerate() {
-        let r = *idx as usize;
-        if r < k {
-            mat[row][r] = 1;
-        } else {
-            for col in 0..k {
-                mat[row][col] = gf_inv((r as u8) ^ (col as u8));
-            }
-        }
-        rhs[row] = *data;
-    }
-
-    // Gaussian elimination over GF(256).
-    for col in 0..k {
-        let pivot = (col..k)
-            .find(|&r| mat[r][col] != 0)
-            .ok_or_else(|| CryptoError::Kem("singular KEM coding matrix".to_string()))?;
-        if pivot != col {
-            mat.swap(col, pivot);
-            rhs.swap(col, pivot);
-        }
-        let inv = gf_inv(mat[col][col]);
-        for j in col..k {
-            mat[col][j] = gf_mul(mat[col][j], inv);
-        }
-        for b in rhs[col].iter_mut() {
-            *b = gf_mul(*b, inv);
-        }
-        for r in 0..k {
-            if r == col {
-                continue;
-            }
-            let factor = mat[r][col];
-            if factor == 0 {
-                continue;
-            }
-            for j in col..k {
-                let sub = gf_mul(factor, mat[col][j]);
-                mat[r][j] ^= sub;
-            }
-            let pivot_rhs = rhs[col];
-            for (dst, &s) in rhs[r].iter_mut().zip(pivot_rhs.iter()) {
-                *dst ^= gf_mul(factor, s);
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(k * KEM_PIECE_LEN);
-    for row in &rhs {
-        out.extend_from_slice(row);
-    }
-    out.truncate(total_len);
-    Ok(out)
-}
-
 struct KemCollector {
-    expected_kind: u8,
+    source_kind: u8,
+    repair_kind: u8,
     expected_k: usize,
     total_len: usize,
-    seed: Option<u32>,
-    pieces: Vec<(u8, [u8; KEM_PIECE_LEN])>,
+    pivots: Vec<Option<(Vec<u8>, [u8; KEM_SYMBOL_LEN])>>,
+    rank: usize,
 }
 
 impl KemCollector {
-    fn new(expected_kind: u8, expected_k: usize, total_len: usize) -> Self {
+    fn new(source_kind: u8, repair_kind: u8, expected_k: usize, total_len: usize) -> Self {
         Self {
-            expected_kind,
+            source_kind,
+            repair_kind,
             expected_k,
             total_len,
-            seed: None,
-            pieces: Vec::with_capacity(expected_k),
+            pivots: vec![None; expected_k],
+            rank: 0,
         }
     }
 
     fn ingest(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, CryptoError> {
-        if frame.len() != KEM_HEADER_LEN + KEM_PIECE_LEN || frame[0] != TYPE_KEM {
+        if frame.len() < KEM_HEADER_LEN + KEM_PIECE_LEN
+            || frame.len() > HS_MAX
+            || (frame[0] & 0x3f) != TYPE_KEM
+        {
             return Err(CryptoError::Malformed);
         }
         let kind = frame[1];
         let k = frame[2] as usize;
-        let idx = frame[3];
+        let idx = frame[3] as usize;
         let seed = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
         let data_len = frame[8] as usize;
-        if kind != self.expected_kind
-            || k != self.expected_k
-            || data_len != KEM_PIECE_LEN
-            || idx as usize >= k + KEM_PARITY
-        {
+        if k != self.expected_k || KEM_HEADER_LEN + data_len > frame.len() {
             return Err(CryptoError::Malformed);
         }
-        match self.seed {
-            None => self.seed = Some(seed),
-            Some(s) if s != seed => return Err(CryptoError::Malformed),
-            Some(_) => {}
+
+        let (mut row, mut sym) = if kind == self.source_kind {
+            if idx >= k || data_len != KEM_PIECE_LEN {
+                return Err(CryptoError::Malformed);
+            }
+            let mut r = vec![0u8; k];
+            r[idx] = 1;
+            let mut s = [0u8; KEM_SYMBOL_LEN];
+            s[..2].copy_from_slice(&(KEM_PIECE_LEN as u16).to_be_bytes());
+            s[2..].copy_from_slice(&frame[KEM_HEADER_LEN..KEM_HEADER_LEN + KEM_PIECE_LEN]);
+            (r, s)
+        } else if kind == self.repair_kind {
+            if data_len != KEM_SYMBOL_LEN {
+                return Err(CryptoError::Malformed);
+            }
+            let r = kem_repair_coeffs(seed, k);
+            let mut s = [0u8; KEM_SYMBOL_LEN];
+            s.copy_from_slice(&frame[KEM_HEADER_LEN..KEM_HEADER_LEN + KEM_SYMBOL_LEN]);
+            (r, s)
+        } else {
+            return Err(CryptoError::Malformed);
+        };
+
+        // Incremental RREF Gaussian elimination over GF(256) (eliminating all existing pivots
+        // regardless of whether their column index is below or above the new pivot column).
+        for p in 0..k {
+            let factor = row[p];
+            if factor == 0 {
+                continue;
+            }
+            if let Some((ref prow, ref psym)) = self.pivots[p] {
+                for j in 0..k {
+                    row[j] ^= gf_mul(factor, prow[j]);
+                }
+                for (d, &s) in sym.iter_mut().zip(psym.iter()) {
+                    *d ^= gf_mul(factor, s);
+                }
+            }
         }
-        if self.pieces.iter().any(|(seen, _)| *seen == idx) {
+        let Some(col) = (0..k).find(|&c| row[c] != 0) else {
+            return Ok(None);
+        };
+        let inv = gf_inv(row[col]);
+        for j in 0..k {
+            row[j] = gf_mul(row[j], inv);
+        }
+        for b in sym.iter_mut() {
+            *b = gf_mul(*b, inv);
+        }
+        for slot in self.pivots.iter_mut().flatten() {
+            let f = slot.0[col];
+            if f != 0 {
+                for j in 0..k {
+                    slot.0[j] ^= gf_mul(f, row[j]);
+                }
+                for (d, &s) in slot.1.iter_mut().zip(sym.iter()) {
+                    *d ^= gf_mul(f, s);
+                }
+            }
+        }
+        self.pivots[col] = Some((row, sym));
+        self.rank += 1;
+
+        if self.rank < k {
             return Ok(None);
         }
-        let mut piece = [0u8; KEM_PIECE_LEN];
-        piece.copy_from_slice(&frame[KEM_HEADER_LEN..]);
-        self.pieces.push((idx, piece));
-        if self.pieces.len() == self.expected_k {
-            let decoded = decode_kem_pieces(self.expected_k, self.total_len, &self.pieces)?;
-            return Ok(Some(decoded));
+
+        let mut out = Vec::with_capacity(k * KEM_PIECE_LEN);
+        for slot in &self.pivots {
+            let Some((_, ref s)) = slot else {
+                return Err(CryptoError::Kem("incomplete KEM basis".to_string()));
+            };
+            let sym_len = u16::from_be_bytes([s[0], s[1]]) as usize;
+            if sym_len != KEM_PIECE_LEN {
+                return Err(CryptoError::Kem("corrupted KEM symbol length".to_string()));
+            }
+            out.extend_from_slice(&s[2..2 + KEM_PIECE_LEN]);
         }
-        Ok(None)
+        out.truncate(self.total_len);
+        Ok(Some(out))
     }
 }
 
@@ -1893,12 +2009,16 @@ impl KemUpgradeExchange {
         let dk = Box::new(DecapsulationKey::<MlKem768>::from_seed(kem_seed.into()));
         zeroize_bytes(&mut kem_seed);
         let ek = dk.encapsulation_key().to_bytes().as_slice().to_vec();
-        let piece_seed = gen_nonzero_u32();
-        let frames = encode_kem_frames(KEM_KIND_EK, &ek, KEM_EK_K, piece_seed);
+        let frames = encode_kem_frames(KEM_KIND_EK_SOURCE, KEM_KIND_EK_REPAIR, &ek, KEM_EK_K);
         (
             Self {
                 role: KemRole::Initiator { dk, ek },
-                collector: KemCollector::new(KEM_KIND_CT, KEM_CT_K, MLKEM768_CT_LEN),
+                collector: KemCollector::new(
+                    KEM_KIND_CT_SOURCE,
+                    KEM_KIND_CT_REPAIR,
+                    KEM_CT_K,
+                    MLKEM768_CT_LEN,
+                ),
                 done: false,
             },
             frames,
@@ -1908,7 +2028,12 @@ impl KemUpgradeExchange {
     pub fn new_responder() -> Self {
         Self {
             role: KemRole::Responder,
-            collector: KemCollector::new(KEM_KIND_EK, KEM_EK_K, MLKEM768_EK_LEN),
+            collector: KemCollector::new(
+                KEM_KIND_EK_SOURCE,
+                KEM_KIND_EK_REPAIR,
+                KEM_EK_K,
+                MLKEM768_EK_LEN,
+            ),
             done: false,
         }
     }
@@ -1931,8 +2056,8 @@ impl KemUpgradeExchange {
                     .map_err(|_| CryptoError::Kem("invalid ML-KEM-768 ek".to_string()))?;
                 let (ct, ss) = ek.encapsulate();
                 let ct_bytes = ct.as_slice().to_vec();
-                let piece_seed = gen_nonzero_u32();
-                let frames = encode_kem_frames(KEM_KIND_CT, &ct_bytes, KEM_CT_K, piece_seed);
+                let frames =
+                    encode_kem_frames(KEM_KIND_CT_SOURCE, KEM_KIND_CT_REPAIR, &ct_bytes, KEM_CT_K);
                 let mut transcript = Vec::with_capacity(assembled.len() + ct_bytes.len());
                 transcript.extend_from_slice(&assembled);
                 transcript.extend_from_slice(&ct_bytes);
@@ -2417,5 +2542,125 @@ mod tests {
         );
         let packed_near_wrap = (1u64 << 63) | 0x00FF_FFFE;
         assert_eq!(reconstruct_num24(packed_near_wrap, 0x00_0001), 0x0100_0001);
+    }
+
+    #[test]
+    fn kem_frames_align_with_protocol_v2_kinds_symbols_and_128_280_wire_padding() {
+        use std::collections::HashSet;
+
+        let (mut kem_cli, ek_frames) = KemUpgradeExchange::new_initiator();
+        assert!(
+            (2 * KEM_EK_K..=2 * KEM_EK_K + 4).contains(&ek_frames.len()),
+            "unexpected EK flight count {}",
+            ek_frames.len()
+        );
+
+        let mut ek_wire_lens = HashSet::new();
+        for (i, f) in ek_frames.iter().enumerate() {
+            assert_eq!(f[0], TYPE_KEM);
+            let inner_pkt_len = SHORT_HEADER_SIZE + f.len() + TAG_SIZE;
+            assert!(
+                (HS_PAD_TO..=HS_MAX).contains(&inner_pkt_len),
+                "EK frame {i} inner packet len {inner_pkt_len} outside 128..=280"
+            );
+            ek_wire_lens.insert(inner_pkt_len);
+            assert_eq!(f[2] as usize, KEM_EK_K);
+            if i < KEM_EK_K {
+                assert_eq!(f[1], 1, "EK source frame must use kind=1");
+                assert_eq!(f[3] as usize, i);
+                assert_eq!(f[8] as usize, KEM_PIECE_LEN);
+                assert!(f[KEM_HEADER_LEN + KEM_PIECE_LEN..].iter().all(|&b| b == 0));
+            } else {
+                assert_eq!(f[1], 2, "EK repair frame must use kind=2");
+                assert_eq!(f[8] as usize, KEM_PIECE_LEN + 2);
+                assert!(f[KEM_HEADER_LEN + KEM_PIECE_LEN + 2..].iter().all(|&b| b == 0));
+            }
+        }
+        assert!(
+            ek_wire_lens.len() >= 4,
+            "KEM packet lengths must be randomized across 128..=280, got {ek_wire_lens:?}"
+        );
+
+        // Decode EK using ONLY repair frames (drop all 14 kind=1 source frames!).
+        let mut kem_srv = KemUpgradeExchange::new_responder();
+        let mut reply_step = None;
+        for f in ek_frames.iter().skip(KEM_EK_K) {
+            match kem_srv.ingest(f).expect("ingest EK repair") {
+                KemStep::NeedMore => {}
+                step @ KemStep::Reply { .. } => {
+                    reply_step = Some(step);
+                    break;
+                }
+                KemStep::Ready { .. } => panic!("unexpected Ready from responder"),
+            }
+        }
+        let Some(KemStep::Reply {
+            frames: ct_frames,
+            shared: srv_shared,
+            transcript: srv_tr,
+        }) = reply_step
+        else {
+            panic!("responder failed to reconstruct EK from kind=2 repair frames");
+        };
+        assert!(
+            (2 * KEM_CT_K..=2 * KEM_CT_K + 4).contains(&ct_frames.len()),
+            "unexpected CT flight count {}",
+            ct_frames.len()
+        );
+        for (i, f) in ct_frames.iter().enumerate() {
+            let inner_pkt_len = SHORT_HEADER_SIZE + f.len() + TAG_SIZE;
+            assert!((HS_PAD_TO..=HS_MAX).contains(&inner_pkt_len));
+            if i < KEM_CT_K {
+                assert_eq!(f[1], 3, "CT source frame must use kind=3");
+                assert_eq!(f[8] as usize, KEM_PIECE_LEN);
+            } else {
+                assert_eq!(f[1], 4, "CT repair frame must use kind=4");
+                assert_eq!(f[8] as usize, KEM_PIECE_LEN + 2);
+            }
+        }
+
+        // Drop 10 of 13 CT source frames and recover via kind=4 repairs.
+        let mut cli_ready = None;
+        for (i, f) in ct_frames.iter().enumerate() {
+            if (0..10).contains(&i) {
+                continue;
+            }
+            match kem_cli.ingest(f).expect("ingest CT") {
+                KemStep::NeedMore => {}
+                step @ KemStep::Ready { .. } => {
+                    cli_ready = Some(step);
+                    break;
+                }
+                KemStep::Reply { .. } => panic!("unexpected Reply from initiator"),
+            }
+        }
+        let Some(KemStep::Ready {
+            shared: cli_shared,
+            transcript: cli_tr,
+        }) = cli_ready
+        else {
+            panic!("initiator failed to reconstruct CT from mixed kind=3/4 frames");
+        };
+        assert_eq!(&*cli_shared, &*srv_shared);
+        assert_eq!(cli_tr, srv_tr);
+
+        // Verify HybridMultiResponder::respond_at_with_sealed_len pads reply inside AEAD.
+        let psk = [0x66u8; PSK_SIZE];
+        let caps = Caps::CAP_PQ | Caps::CAP_STREAM | Caps::CAP_312 | Caps::CAP_ELSEWHERE;
+        let responder = HybridMultiResponder::new(
+            vec![PeerKeyEntry {
+                binding_id: "pad-test".to_string(),
+                psk,
+            }],
+            caps,
+        );
+        let (hi_state, hi_msg) = HybridInitiator::new(psk, caps, None).expect("hi");
+        let (_, srv_s, _, padded_reply) = responder
+            .respond_at_with_sealed_len(&hi_msg, unix_now_secs(), &[9001, 9002], Some(1153), |_, _| false)
+            .expect("respond padded");
+        assert_eq!(padded_reply.sealed.len(), 1153);
+        let (cli_s, meta) = hi_state.finish_with_meta(&padded_reply).expect("finish padded");
+        assert_eq!(cli_s.id(), srv_s.id());
+        assert_eq!(meta.spare_ports, vec![9001, 9002]);
     }
 }
