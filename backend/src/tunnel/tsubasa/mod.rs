@@ -4,6 +4,8 @@ pub mod crypto;
 pub mod fec;
 pub mod mimic_quic;
 pub mod obfs;
+pub mod path;
+pub mod session;
 pub mod stream;
 
 use crate::config;

@@ -2366,7 +2366,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         pairs.insert(pair);
     }
 
-    let mut listeners: Vec<(String, i64, String)> = Vec::new();
+    let mut listeners: Vec<(String, i64, i64, String)> = Vec::new();
     if s.node.role == "server" {
         let srv_tunnels = effective_server_tunnels(&s.node, local);
         for entry in &srv_tunnels {
@@ -2399,22 +2399,26 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
                         return bad("server TLS certificate and key required");
                     }
                 }
-                let network = if t_local.hysteria2.enabled()
+                let (network, port_end) = if t_local.tsubasa.enabled() {
+                    let end = t_local.listen_port + i64::from(t_local.tsubasa.effective_port_count()) - 1;
+                    ("udp", end)
+                } else if t_local.hysteria2.enabled()
                     || (t_local.xhttp.enabled() && t_local.xhttp.http_version == "3")
                 {
-                    "udp"
+                    ("udp", t_local.listen_port)
                 } else {
-                    "tcp"
+                    ("tcp", t_local.listen_port)
                 };
                 let h = listen_host(&t_local.listen_host).to_string();
                 let ip: IpAddr = h.parse().unwrap();
-                for (eh, ep, en) in &listeners {
+                for (eh, estart, eend, en) in &listeners {
                     let eip: IpAddr = eh.parse().unwrap();
-                    if *en == network && *ep == t_local.listen_port && listen_overlap_ips(ip, eip) {
+                    let range_overlaps = t_local.listen_port <= *eend && *estart <= port_end;
+                    if *en == network && range_overlaps && listen_overlap_ips(ip, eip) {
                         return bad("overlapping listeners");
                     }
                 }
-                listeners.push((h, t_local.listen_port, network.to_string()));
+                listeners.push((h, t_local.listen_port, port_end, network.to_string()));
             }
         }
     }
@@ -2467,13 +2471,17 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
             let h = listen_host(&m.listen_host).to_string();
             let ip: IpAddr = h.parse().unwrap();
             let network = mapping_net(&m.network).to_string();
-            for (eh, ep, en) in &listeners {
+            for (eh, estart, eend, en) in &listeners {
                 let eip: IpAddr = eh.parse().unwrap();
-                if *en == network && *ep == m.listen_port && listen_overlap_ips(ip, eip) {
+                if *en == network
+                    && m.listen_port <= *eend
+                    && *estart <= m.listen_port
+                    && listen_overlap_ips(ip, eip)
+                {
                     return bad("overlapping listeners");
                 }
             }
-            listeners.push((h, m.listen_port, network));
+            listeners.push((h, m.listen_port, m.listen_port, network));
         }
     }
     if s.node.role == "client" && s.bindings.is_empty() && local.reality.enabled() {
@@ -3271,6 +3279,34 @@ fn pick_hy2_session(
     best.cloned()
 }
 
+fn pick_tsubasa_session(
+    tsubasa_sessions: &Arc<Mutex<HashMap<String, Vec<Arc<tsubasa::session::TsubasaServerSession>>>>>,
+    binding_id: &str,
+) -> Option<Arc<tsubasa::session::TsubasaServerSession>> {
+    let now_ms = mono_now_ms();
+    let mut guard = tsubasa_sessions.lock().unwrap();
+    let list = guard.get_mut(binding_id)?;
+    list.retain(|x| !x.is_closed());
+    if list.is_empty() {
+        return None;
+    }
+    let mut best: Option<&Arc<tsubasa::session::TsubasaServerSession>> = None;
+    let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX, usize::MAX);
+    for (idx, sess) in list.iter().enumerate() {
+        let active = sess.active_streams.load(Ordering::Relaxed);
+        let tier = active / HY2_SOFT_STREAMS_PER_CONN;
+        let last_data = sess.last_data_ms.load(Ordering::Relaxed);
+        let is_warm =
+            last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+        let key = (tier, !is_warm, u64::MAX.saturating_sub(last_data), active, idx);
+        if key < best_key {
+            best_key = key;
+            best = Some(sess);
+        }
+    }
+    best.cloned()
+}
+
 /// Unregister a finished session and drop its stream senders so that every
 /// mapping task bound to it observes EOF. Returns true when the binding has
 /// no live session left.
@@ -3503,12 +3539,16 @@ struct ServerTransportHandle {
     listeners: Vec<std::net::TcpListener>,
     udp_sockets: Vec<std::net::UdpSocket>,
     quic_endpoints: Vec<quinn::Endpoint>,
+    tsubasa_endpoint: Option<Arc<tsubasa::session::TsubasaServerEndpoint>>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 
 impl ServerTransportHandle {
     fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
+        if let Some(ep) = self.tsubasa_endpoint.take() {
+            ep.close();
+        }
         for ep in self.quic_endpoints.drain(..) {
             ep.close(0u32.into(), b"");
             if let Ok(dummy) = std::net::UdpSocket::bind("127.0.0.1:0") {
@@ -3543,7 +3583,7 @@ type Hy2UdpRouteMap = Arc<
 >;
 
 struct ServerMappingHandle {
-    listen_key: (String, i64, String, bool),
+    listen_key: (String, i64, String, u8),
     route: Arc<parking_lot::RwLock<Mapping>>,
     up_limiter: LiveLimiter,
     dn_limiter: LiveLimiter,
@@ -3577,8 +3617,11 @@ struct ServerRuntime {
     mux_notify: Arc<tokio::sync::Notify>,
     hy2_sessions: Arc<Mutex<HashMap<String, Vec<Arc<hysteria2::Hy2ServerSession>>>>>,
     hy2_udp_routes: Hy2UdpRouteMap,
+    tsubasa_sessions: Arc<Mutex<HashMap<String, Vec<Arc<tsubasa::session::TsubasaServerSession>>>>>,
+    tsubasa_udp_routes: Hy2UdpRouteMap,
     app_req_seq: Arc<AtomicU32>,
     hy2_udp_sid_seq: Arc<AtomicU32>,
+    tsubasa_udp_sid_seq: Arc<AtomicU32>,
     /// Mappings whose own listener could not be bound (mapping id -> last error). They are
     /// isolated from the rest of the gateway and retried on every reconcile.
     failed_mappings: HashMap<String, String>,
@@ -3595,8 +3638,11 @@ impl ServerRuntime {
             mux_notify: Arc::new(tokio::sync::Notify::new()),
             hy2_sessions: Arc::new(Mutex::new(HashMap::new())),
             hy2_udp_routes: Arc::new(Mutex::new(HashMap::new())),
+            tsubasa_sessions: Arc::new(Mutex::new(HashMap::new())),
+            tsubasa_udp_routes: Arc::new(Mutex::new(HashMap::new())),
             app_req_seq: Arc::new(AtomicU32::new(1)),
             hy2_udp_sid_seq: Arc::new(AtomicU32::new(1)),
+            tsubasa_udp_sid_seq: Arc::new(AtomicU32::new(1)),
             failed_mappings: HashMap::new(),
         }
     }
@@ -3635,6 +3681,19 @@ impl ServerRuntime {
                 }
             });
         }
+        {
+            let mut tg = self.tsubasa_sessions.lock().unwrap();
+            tg.retain(|bid, list| {
+                if keep_ids.contains(bid) {
+                    true
+                } else {
+                    for s in list.drain(..) {
+                        s.close();
+                    }
+                    false
+                }
+            });
+        }
         self.mux_pool
             .lock()
             .unwrap()
@@ -3665,6 +3724,7 @@ impl ServerRuntime {
         let dummy_notify = tokio::sync::Notify::new();
         self.evict_removed_bindings(&empty, linked, &dummy_notify);
         self.hy2_udp_routes.lock().unwrap().clear();
+        self.tsubasa_udp_routes.lock().unwrap().clear();
         self.failed_mappings.clear();
     }
 }
@@ -4890,8 +4950,16 @@ fn start_server_transport(
 
     let mut transport_ln: Option<std::net::TcpListener> = None;
     let mut transport_udp: Option<std::net::UdpSocket> = None;
+    let mut tsubasa_endpoint: Option<Arc<tsubasa::session::TsubasaServerEndpoint>> = None;
     let addr = crate::config::join_host_port(listen_host(&local.listen_host), local.listen_port);
-    if local.hysteria2.enabled() || (local.xhttp.enabled() && local.xhttp.http_version == "3") {
+    if local.tsubasa.enabled() {
+        let ep = tsubasa::session::TsubasaServerEndpoint::bind(
+            local,
+            bindings_live.clone(),
+            stop_rx.clone(),
+        )?;
+        tsubasa_endpoint = Some(ep);
+    } else if local.hysteria2.enabled() || (local.xhttp.enabled() && local.xhttp.http_version == "3") {
         let sock = bind_udp_with_retry(&addr)
             .map_err(|e| format!("bind transport udp {}: {}", addr, e))?;
         if let Ok(cloned) = sock.try_clone() {
@@ -4930,7 +4998,141 @@ fn start_server_transport(
         } else {
             None
         };
-        if local.hysteria2.enabled() {
+        if let Some(ts_ep) = tsubasa_endpoint.clone() {
+            let sessions_clone = server.sessions.clone();
+            let pending_apps_c = server.pending_apps.clone();
+            let mux_pool_c = server.mux_pool.clone();
+            let mux_notify_c = server.mux_notify.clone();
+            let ts_sessions_c = server.tsubasa_sessions.clone();
+            let ts_udp_routes_c = server.tsubasa_udp_routes.clone();
+            let linked_clone = linked.clone();
+            let notify_clone = state_notify.clone();
+            let logger_clone = logger.clone();
+            let mut rx = stop_rx.clone();
+            let jh = handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            ts_ep.close();
+                            break;
+                        }
+                        inc = ts_ep.accept_session() => {
+                            let Some(ts_sess) = inc else { break };
+                            let binding_id = ts_sess.binding.id.clone();
+                            {
+                                let mut g = ts_sessions_c.lock().unwrap();
+                                let list = g.entry(binding_id.clone()).or_default();
+                                list.retain(|x| !x.is_closed());
+                                while list.len() >= MAX_BINDING_SESSIONS {
+                                    if let Some(idle_idx) = list
+                                        .iter()
+                                        .position(|x| x.active_streams.load(Ordering::Relaxed) == 0)
+                                    {
+                                        let evicted = list.remove(idle_idx);
+                                        evicted.close();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                list.push(ts_sess.clone());
+                            }
+                            notify_clone.notify_waiters();
+                            let sessions = sessions_clone.clone();
+                            let pa = pending_apps_c.clone();
+                            let mp = mux_pool_c.clone();
+                            let mn = mux_notify_c.clone();
+                            let ts_map = ts_sessions_c.clone();
+                            let udp_routes = ts_udp_routes_c.clone();
+                            let linked = linked_clone.clone();
+                            let notify_c = notify_clone.clone();
+                            let log_c = logger_clone.clone();
+                            let mut conn_stop = rx.clone();
+                            tokio::spawn(async move {
+                                let dgram_sess = ts_sess.clone();
+                                let mut dgram_stop = conn_stop.clone();
+                                let dgram_task = tokio::spawn(async move {
+                                    let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
+                                    loop {
+                                        tokio::select! {
+                                            _ = dgram_stop.changed() => break,
+                                            dg_res = dgram_sess.recv_datagram() => {
+                                                let Ok(dg) = dg_res else { break };
+                                                if let Some((sid, _addr, payload)) = defrag.push(&dg) {
+                                                    let route = udp_routes.lock().unwrap().get(&sid).cloned();
+                                                    if let Some((peer_sa, sock, _mid, t_cnt, dn_lim)) = route {
+                                                        dn_lim.wait(payload.len()).await;
+                                                        t_cnt.add(0, payload.len());
+                                                        let _ = sock.send_to(&payload, peer_sa).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                loop {
+                                    tokio::select! {
+                                        _ = conn_stop.changed() => break,
+                                        accepted = ts_sess.accept_stream() => {
+                                            let Ok((stream, target_addr)) = accepted else {
+                                                if ts_sess.is_closed() {
+                                                    break;
+                                                }
+                                                continue;
+                                            };
+                                            let port = hysteria2::parse_hy2_addr(&target_addr)
+                                                .map(|(_, p)| p)
+                                                .unwrap_or(mux_proto::PORT_CONTROL);
+                                            let b_st = ts_sess.binding.clone();
+                                            let s_st = sessions.clone();
+                                            let pa_st = pa.clone();
+                                            let mp_st = mp.clone();
+                                            let mn_st = mn.clone();
+                                            let l_st = linked.clone();
+                                            let n_st = notify_c.clone();
+                                            let lg_st = log_c.clone();
+                                            let cs_st = conn_stop.clone();
+                                            tokio::spawn(async move {
+                                                let boxed: BoxStream = Box::new(stream);
+                                                if port == mux_proto::PORT_APPLICATION
+                                                    || port == mux_proto::PORT_SING_MUX
+                                                {
+                                                    accept_reverse_subchannel(
+                                                        boxed, port, &b_st, &pa_st, &mp_st, &mn_st,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    serve_established_session(
+                                                        boxed,
+                                                        b_st,
+                                                        s_st,
+                                                        Some(pa_st),
+                                                        l_st,
+                                                        n_st,
+                                                        lg_st,
+                                                        cs_st,
+                                                    )
+                                                    .await;
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                dgram_task.abort();
+                                ts_sess.close();
+                                let mut g = ts_map.lock().unwrap();
+                                if let Some(list) = g.get_mut(&binding_id) {
+                                    list.retain(|x| !Arc::ptr_eq(x, &ts_sess) && !x.is_closed());
+                                    if list.is_empty() {
+                                        g.remove(&binding_id);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            tasks.push(jh.abort_handle());
+        } else if local.hysteria2.enabled() {
             if let Some(std_udp) = transport_udp {
                 let server_cfg = hysteria2::build_quic_server_config(local)?;
                 if let Ok(quic_ep) = quinn::Endpoint::new(
@@ -5368,21 +5570,24 @@ fn start_server_transport(
         listeners,
         udp_sockets,
         quic_endpoints,
+        tsubasa_endpoint,
         tasks,
     })
 }
 
 fn start_server_mapping(
     m: &Mapping,
-    is_hy2_server: bool,
+    transport_kind: u8,
     server: &ServerRuntime,
     traffic: Arc<Traffic>,
     state_notify: Arc<tokio::sync::Notify>,
 ) -> Result<ServerMappingHandle, String> {
+    let is_hy2_server = transport_kind == 1;
+    let is_tsubasa_server = transport_kind == 2;
     let net = mapping_net(&m.network).to_string();
     let host_key = listen_host(&m.listen_host).to_string();
     let addr = crate::config::join_host_port(&host_key, m.listen_port);
-    let listen_key = (host_key, m.listen_port, net.clone(), is_hy2_server);
+    let listen_key = (host_key, m.listen_port, net.clone(), transport_kind);
     let (stop_tx, stop_rx) = watch::channel(false);
     let route = Arc::new(parking_lot::RwLock::new(m.clone()));
     let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
@@ -5402,6 +5607,9 @@ fn start_server_mapping(
                 let hy2_sessions_u = server.hy2_sessions.clone();
                 let hy2_routes_u = server.hy2_udp_routes.clone();
                 let hy2_sid_gen = server.hy2_udp_sid_seq.clone();
+                let ts_sessions_u = server.tsubasa_sessions.clone();
+                let ts_routes_u = server.tsubasa_udp_routes.clone();
+                let ts_sid_gen = server.tsubasa_udp_sid_seq.clone();
                 let t_cnt_udp = traffic_cnt.clone();
                 let route_ref = route.clone();
                 let up_lim_ref = up_limiter.clone();
@@ -5412,9 +5620,12 @@ fn start_server_mapping(
                     rand::rng().fill_bytes(&mut xudp_base_key);
                     let mut peer_streams: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
                     let mut peer_hy2_sids: HashMap<SocketAddr, (u32, std::time::Instant)> = HashMap::new();
+                    let mut peer_ts_sids: HashMap<SocketAddr, (u32, std::time::Instant)> = HashMap::new();
                     let mut last_hy2_prune = std::time::Instant::now();
+                    let mut last_ts_prune = std::time::Instant::now();
                     let mut last_target: Option<(String, String, i64, String, String)> = None;
                     let mut hy2_pkt_id: u16 = 0;
+                    let mut ts_pkt_id: u16 = 0;
                     let mut next_xudp_sid: u16 = 1;
                     let mut buf = vec![0u8; 65535];
                     loop {
@@ -5447,6 +5658,12 @@ fn start_server_mapping(
                                         let mut hrg = hy2_routes_u.lock().unwrap();
                                         for (_, (sid, _)) in peer_hy2_sids.drain() {
                                             hrg.remove(&sid);
+                                        }
+                                    }
+                                    if !peer_ts_sids.is_empty() {
+                                        let mut trg = ts_routes_u.lock().unwrap();
+                                        for (_, (sid, _)) in peer_ts_sids.drain() {
+                                            trg.remove(&sid);
                                         }
                                     }
                                     last_target = Some(cur_t);
@@ -5527,6 +5744,77 @@ fn start_server_mapping(
                                         }
                                         continue;
                                     }
+                                }
+                                if is_tsubasa_server {
+                                    let Some(ts_sess) = pick_tsubasa_session(&ts_sessions_u, cur_bid) else {
+                                        continue;
+                                    };
+                                    let now_inst = std::time::Instant::now();
+                                    if peer_ts_sids.len() >= 1024
+                                        && !peer_ts_sids.contains_key(&peer_addr)
+                                        && now_inst.saturating_duration_since(last_ts_prune)
+                                            >= Duration::from_secs(1)
+                                    {
+                                        last_ts_prune = now_inst;
+                                        let mut expired_sids = Vec::new();
+                                        peer_ts_sids.retain(|_, (sid, ts)| {
+                                            if now_inst.saturating_duration_since(*ts) < Duration::from_secs(60) {
+                                                true
+                                            } else {
+                                                expired_sids.push(*sid);
+                                                false
+                                            }
+                                        });
+                                        if !expired_sids.is_empty() {
+                                            let mut rg = ts_routes_u.lock().unwrap();
+                                            for sid in expired_sids {
+                                                rg.remove(&sid);
+                                            }
+                                        }
+                                    }
+                                    if peer_ts_sids.len() >= 4096
+                                        && !peer_ts_sids.contains_key(&peer_addr)
+                                    {
+                                        continue;
+                                    }
+                                    let sid = match peer_ts_sids.get_mut(&peer_addr) {
+                                        Some((sid, ts)) => {
+                                            *ts = now_inst;
+                                            *sid
+                                        }
+                                        None => {
+                                            let mut sid = ts_sid_gen.fetch_add(1, Ordering::Relaxed);
+                                            if sid == 0 {
+                                                sid = ts_sid_gen.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            peer_ts_sids.insert(peer_addr, (sid, now_inst));
+                                            ts_routes_u.lock().unwrap().insert(
+                                                sid,
+                                                (
+                                                    peer_addr,
+                                                    udp_sock.clone(),
+                                                    cur_mid.clone(),
+                                                    t_cnt_udp.clone(),
+                                                    dn_lim_ref.clone(),
+                                                ),
+                                            );
+                                            sid
+                                        }
+                                    };
+                                    up_lim_ref.wait(n).await;
+                                    t_cnt_udp.add(n, 0);
+                                    ts_pkt_id = ts_pkt_id.wrapping_add(1);
+                                    let max_dg = ts_sess.max_datagram_size();
+                                    for dg in hysteria2::encode_hy2_udp_datagrams(
+                                        sid,
+                                        ts_pkt_id,
+                                        cur_hy2_addr,
+                                        &buf[..n],
+                                        max_dg,
+                                    ) {
+                                        let _ = ts_sess.send_datagram(dg.to_vec()).await;
+                                    }
+                                    continue;
                                 }
 
                                 if n + 64 > MAX_PAYLOAD {
@@ -5672,6 +5960,7 @@ fn start_server_mapping(
             if let Ok(tokio_ln) = TcpListener::from_std(std_ln) {
                 let sessions_clone = server.sessions.clone();
                 let hy2_sessions_tcp = server.hy2_sessions.clone();
+                let ts_sessions_tcp = server.tsubasa_sessions.clone();
                 let pending_apps_c = server.pending_apps.clone();
                 let mux_pool_c = server.mux_pool.clone();
                 let mux_notify_c = server.mux_notify.clone();
@@ -5698,6 +5987,7 @@ fn start_server_mapping(
                                 let mux_t = m_clone.effective_mux_type().unwrap_or_default();
                                 let sessions_req = sessions_clone.clone();
                                 let hy2_req = hy2_sessions_tcp.clone();
+                                let ts_req = ts_sessions_tcp.clone();
                                 let pa_req = pending_apps_c.clone();
                                 let mp_req = mux_pool_c.clone();
                                 let mn_req = mux_notify_c.clone();
@@ -5778,6 +6068,73 @@ fn start_server_mapping(
                                             .await;
                                             return;
                                         }
+                                    }
+
+                                    // Fast Path 1b: Tsubasa 0-RTT server-initiated even bidi stream
+                                    if is_tsubasa_server && mux_t.is_empty() {
+                                        if pick_tsubasa_session(&ts_req, &m_clone.binding_id).is_none() {
+                                            let deadline =
+                                                tokio::time::Instant::now() + Duration::from_millis(1500);
+                                            while tokio::time::Instant::now() < deadline {
+                                                let notified = notify_req.notified();
+                                                tokio::select! {
+                                                    _ = stop_req.changed() => return,
+                                                    _ = notified => {}
+                                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                                }
+                                                if pick_tsubasa_session(&ts_req, &m_clone.binding_id)
+                                                    .is_some()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let target_addr = hysteria2::format_hy2_addr(
+                                            &m_clone.target_host,
+                                            m_clone.target_port as u16,
+                                        );
+                                        let mut ts_opened: Option<(BoxStream, hysteria2::ActiveStreamGuard)> = None;
+                                        for _ in 0..2 {
+                                            let Some(ts_sess) =
+                                                pick_tsubasa_session(&ts_req, &m_clone.binding_id)
+                                            else {
+                                                break;
+                                            };
+                                            if !init_bytes.is_empty() {
+                                                up_lim.wait(init_bytes.len()).await;
+                                            }
+                                            let guard = hysteria2::ActiveStreamGuard(
+                                                ts_sess.active_streams.clone(),
+                                            );
+                                            match ts_sess
+                                                .open_reverse_tcp_with_init(
+                                                    &target_addr,
+                                                    &init_bytes,
+                                                )
+                                                .await
+                                            {
+                                                Ok(s) => {
+                                                    if !init_bytes.is_empty() {
+                                                        traffic_conn.add(init_bytes.len(), 0);
+                                                    }
+                                                    ts_opened = Some((Box::new(s), guard));
+                                                    break;
+                                                }
+                                                Err(_) => continue,
+                                            }
+                                        }
+                                        if let Some((remote_stream, _active_guard)) = ts_opened {
+                                            relay_raw_streams_gateway(
+                                                pub_stream,
+                                                remote_stream,
+                                                up_lim,
+                                                dn_lim,
+                                                traffic_conn,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        return;
                                     }
 
                                     let mut sess_opt = pick_session(&sessions_req, &m_clone.binding_id);
@@ -6025,14 +6382,21 @@ fn reconcile_server(
 ) -> Result<(), String> {
     let srv_tunnels = effective_server_tunnels(&s.node, local);
     let mut desired_transports: Vec<(String, LocalTLS, Vec<Binding>)> = Vec::new();
-    let mut binding_is_hy2: HashMap<String, bool> = HashMap::new();
+    let mut binding_kind: HashMap<String, u8> = HashMap::new();
 
     if !s.node.disabled && !s.bindings.is_empty() {
         let mut by_tid: HashMap<String, Vec<Binding>> = HashMap::new();
         for b in &s.bindings {
             let (eff_tid, entry) =
                 resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))?;
-            binding_is_hy2.insert(b.id.clone(), entry.tunnel.hysteria2.enabled());
+            let kind = if entry.tunnel.tsubasa.enabled() {
+                2u8
+            } else if entry.tunnel.hysteria2.enabled() {
+                1u8
+            } else {
+                0u8
+            };
+            binding_kind.insert(b.id.clone(), kind);
             by_tid.entry(eff_tid).or_default().push(b.clone());
         }
         for entry in &srv_tunnels {
@@ -6060,6 +6424,7 @@ fn reconcile_server(
             e.enabled
                 && port_ok(e.tunnel.listen_port)
                 && !e.tunnel.hysteria2.enabled()
+                && !e.tunnel.tsubasa.enabled()
                 && !(e.tunnel.xhttp.enabled() && e.tunnel.xhttp.http_version == "3")
         })
         .filter_map(|e| {
@@ -6144,12 +6509,18 @@ fn reconcile_server(
     }
 
     // 2. Reconcile per-mapping listeners in complete isolation (keyed by mapping.id).
-    let default_is_hy2 = local.hysteria2.enabled();
-    let mapping_is_hy2 = |m: &Mapping| -> bool {
-        binding_is_hy2
+    let default_kind = if local.tsubasa.enabled() {
+        2u8
+    } else if local.hysteria2.enabled() {
+        1u8
+    } else {
+        0u8
+    };
+    let mapping_kind = |m: &Mapping| -> u8 {
+        binding_kind
             .get(&m.binding_id)
             .copied()
-            .unwrap_or(default_is_hy2)
+            .unwrap_or(default_kind)
     };
     let mut desired: HashMap<String, &Mapping> = HashMap::new();
     if !s.node.disabled {
@@ -6168,7 +6539,7 @@ fn reconcile_server(
                     listen_host(&m.listen_host).to_string(),
                     m.listen_port,
                     mapping_net(&m.network).to_string(),
-                    mapping_is_hy2(m),
+                    mapping_kind(m),
                 );
                 if existing.listen_key != key {
                     to_stop_ids.push(mid.clone());
@@ -6183,6 +6554,11 @@ fn reconcile_server(
         }
         inst.server
             .hy2_udp_routes
+            .lock()
+            .unwrap()
+            .retain(|_, (_, _, route_mid, _, _)| route_mid != mid);
+        inst.server
+            .tsubasa_udp_routes
             .lock()
             .unwrap()
             .retain(|_, (_, _, route_mid, _, _)| route_mid != mid);
@@ -6210,7 +6586,7 @@ fn reconcile_server(
         }
         match start_server_mapping(
             m,
-            mapping_is_hy2(m),
+            mapping_kind(m),
             &inst.server,
             traffic.clone(),
             state_notify.clone(),
@@ -6289,7 +6665,67 @@ fn spawn_client_worker(
             let maybe_connected: Result<
                 (BoxStream, ClientSubchannelDialer, Vec<tokio::task::AbortHandle>),
                 String,
-            > = if cfg_clone.hysteria2.enabled() {
+            > = if cfg_clone.tsubasa.enabled() {
+                match resolve_socket_addrs(&dial_ep.host, dial_ep.port).await {
+                    Ok(addrs) => {
+                        let port_count = cfg_clone.tsubasa.effective_port_count();
+                        let ts_eps: Vec<(SocketAddr, u16)> =
+                            addrs.into_iter().map(|sa| (sa, port_count)).collect();
+                        match tsubasa::session::tsubasa_connect_session(
+                            &ts_eps,
+                            &cfg_clone,
+                            &b_clone,
+                            &gw_addr,
+                        )
+                        .await
+                        {
+                            Ok(ts_sess) => {
+                                let ctrl_domain = if b_clone.domain.trim().is_empty() {
+                                    "localhost"
+                                } else {
+                                    b_clone.domain.trim()
+                                };
+                                let ctrl_target = hysteria2::format_hy2_addr(
+                                    ctrl_domain,
+                                    mux_proto::PORT_CONTROL,
+                                );
+                                match ts_sess.open_stream(&ctrl_target).await {
+                                    Ok(ctrl_s) => {
+                                        let aux_aborts = vec![
+                                            spawn_tsubasa_client_udp_responder(
+                                                ts_sess.clone(),
+                                                b_clone.clone(),
+                                                shared.clone(),
+                                                rx.clone(),
+                                            ),
+                                            spawn_tsubasa_client_rev_acceptor(
+                                                ts_sess.clone(),
+                                                b_clone.clone(),
+                                                shared.clone(),
+                                                rx.clone(),
+                                            ),
+                                        ];
+                                        let dialer = ClientSubchannelDialer::Tsubasa(
+                                            ts_sess,
+                                            b_clone.clone(),
+                                        );
+                                        Ok((Box::new(ctrl_s), dialer, aux_aborts))
+                                    }
+                                    Err(e) => {
+                                        ts_sess.close();
+                                        Err(e)
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                invalidate_dns_cache(&dial_ep.host, dial_ep.port);
+                                Err(e)
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if cfg_clone.hysteria2.enabled() {
                 match resolve_socket_addrs(&dial_ep.host, dial_ep.port).await {
                     Ok(addrs) => {
                         let mut last_e = String::from("no hy2 remote addresses");
@@ -6844,6 +7280,7 @@ async fn resolve_socket_addr(host: &str, port: i64) -> Result<SocketAddr, String
 #[derive(Clone)]
 enum ClientSubchannelDialer {
     Hy2(Arc<hysteria2::Hy2ClientSession>, Binding),
+    Tsubasa(Arc<tsubasa::session::TsubasaClientSession>, Binding),
     Vless {
         dial_ep: ConnectEndpoint,
         all_eps: Vec<ConnectEndpoint>,
@@ -6859,6 +7296,15 @@ impl ClientSubchannelDialer {
     async fn dial_port(&self, port: u16) -> Result<BoxStream, String> {
         match self {
             Self::Hy2(sess, binding) => sess.open_tcp_stream(binding.domain.trim(), port).await,
+            Self::Tsubasa(sess, binding) => {
+                let dom = if binding.domain.trim().is_empty() {
+                    "localhost"
+                } else {
+                    binding.domain.trim()
+                };
+                let target = hysteria2::format_hy2_addr(dom, port);
+                sess.open_stream(&target).await.map(|s| Box::new(s) as BoxStream)
+            }
             Self::Vless {
                 dial_ep,
                 all_eps,
@@ -7264,6 +7710,152 @@ async fn relay_raw_streams_client(
     );
 
     let _ = tokio::join!(target_to_tunnel, tunnel_to_target);
+}
+
+fn spawn_tsubasa_client_rev_acceptor(
+    ts_sess: Arc<tsubasa::session::TsubasaClientSession>,
+    binding: Binding,
+    shared: Arc<ClientSharedTable>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                accepted = ts_sess.accept_reverse_tcp() => {
+                    let Ok((rev_stream, host, port)) = accepted else {
+                        if ts_sess.is_closed() {
+                            break;
+                        }
+                        continue;
+                    };
+                    let Some((m, _)) = shared.find_dial_app(&binding.id, &host, port as i64) else {
+                        rev_stream.reset();
+                        continue;
+                    };
+                    let mid = m.id;
+                    let shared_c = shared.clone();
+                    tokio::spawn(async move {
+                        let Ok(addrs) = resolve_socket_addrs(&host, port as i64).await else {
+                            rev_stream.reset();
+                            return;
+                        };
+                        let Ok(Ok(target_stream)) = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            TcpStream::connect(addrs.as_slice()),
+                        )
+                        .await
+                        else {
+                            rev_stream.reset();
+                            return;
+                        };
+                        configure_tcp_stream(&target_stream);
+                        relay_raw_streams_client(
+                            target_stream,
+                            Box::new(rev_stream),
+                            shared_c,
+                            mid,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    })
+    .abort_handle()
+}
+
+fn spawn_tsubasa_client_udp_responder(
+    ts_sess: Arc<tsubasa::session::TsubasaClientSession>,
+    binding: Binding,
+    shared: Arc<ClientSharedTable>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
+        let mut sessions: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                dg_res = ts_sess.recv_datagram() => {
+                    let Ok(dg) = dg_res else { break };
+                    let Some((sid, addr_str, payload)) = defrag.push(&dg) else {
+                        continue;
+                    };
+                    let mut payload_opt = Some(payload);
+                    if let Some(tx) = sessions.get(&sid) {
+                        match tx.try_send(payload_opt.take().unwrap()) {
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                payload_opt = Some(returned);
+                                sessions.remove(&sid);
+                            }
+                        }
+                    }
+                    let Ok((host, port)) = hysteria2::parse_hy2_addr(&addr_str) else {
+                        continue;
+                    };
+                    let Some((_m, dn_lim)) = shared.find_hy2_udp(&binding.id, &host, port as i64) else {
+                        continue;
+                    };
+                    if sessions.len() >= 256 {
+                        sessions.retain(|_, tx| !tx.is_closed());
+                        if sessions.len() >= 2048 {
+                            continue;
+                        }
+                    }
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+                    if let Some(pkt) = payload_opt {
+                        let _ = tx.try_send(pkt);
+                    }
+                    sessions.insert(sid, tx);
+                    let sess_c = ts_sess.clone();
+                    tokio::spawn(async move {
+                        let Ok(target_sa) = resolve_socket_addr(&host, port as i64).await else {
+                            return;
+                        };
+                        let Ok(udp_sock) = bind_client_udp_ephemeral(target_sa) else {
+                            return;
+                        };
+                        let udp_arc = Arc::new(udp_sock);
+                        let udp_recv = udp_arc.clone();
+                        let sess_reply = sess_c.clone();
+                        let addr_reply = addr_str.clone();
+                        let read_task = tokio::spawn(async move {
+                            let mut buf = vec![0u8; 65535];
+                            let mut pkt_id: u16 = 0;
+                            while let Ok(Ok(n)) =
+                                tokio::time::timeout(Duration::from_secs(30), udp_recv.recv(&mut buf)).await
+                            {
+                                dn_lim.wait(n).await;
+                                pkt_id = pkt_id.wrapping_add(1);
+                                let max_dg = sess_reply.max_datagram_size();
+                                for out_dg in hysteria2::encode_hy2_udp_datagrams(
+                                    sid,
+                                    pkt_id,
+                                    &addr_reply,
+                                    &buf[..n],
+                                    max_dg,
+                                ) {
+                                    let _ = sess_reply.send_datagram(out_dg.to_vec()).await;
+                                }
+                            }
+                        });
+                        while let Ok(Some(pkt)) =
+                            tokio::time::timeout(Duration::from_secs(60), rx.recv()).await
+                        {
+                            if udp_arc.send(&pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                        read_task.abort();
+                    });
+                }
+            }
+        }
+    })
+    .abort_handle()
 }
 
 fn spawn_hy2_client_rev_acceptor(
@@ -7793,6 +8385,18 @@ async fn dial_client_session_once(
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     port: u16,
 ) -> Result<BoxStream, String> {
+    if client_cfg.tsubasa.enabled() {
+        let eps = [(remote_addr, client_cfg.tsubasa.effective_port_count())];
+        let sess =
+            tsubasa::session::tsubasa_connect_session(&eps, client_cfg, binding, gw_addr).await?;
+        let dom = if binding.domain.trim().is_empty() {
+            "localhost"
+        } else {
+            binding.domain.trim()
+        };
+        let target = hysteria2::format_hy2_addr(dom, port);
+        return sess.open_stream(&target).await.map(|s| Box::new(s) as BoxStream);
+    }
     if client_cfg.hysteria2.enabled() {
         let sess = hysteria2::hy2_connect_session(remote_addr, client_cfg, binding, gw_addr).await?;
         return sess.open_tcp_stream(binding.domain.trim(), port).await;

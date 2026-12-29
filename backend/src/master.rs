@@ -351,6 +351,7 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
                 continue;
             }
             let is_udp = entry.tunnel.hysteria2.enabled()
+                || entry.tunnel.tsubasa.enabled()
                 || (entry.tunnel.xhttp.enabled() && entry.tunnel.xhttp.http_version == "3");
             if is_udp {
                 continue;

@@ -301,11 +301,20 @@ fn argon2_semaphore() -> &'static Semaphore {
 }
 
 #[cfg(test)]
-static CACHE_COMPUTE_COUNT: AtomicU64 = AtomicU64::new(0);
+fn cache_compute_counts() -> &'static Mutex<HashMap<[u8; 32], u64>> {
+    static COUNTS: OnceLock<Mutex<HashMap<[u8; 32], u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[cfg(test)]
-pub(crate) fn cache_compute_count() -> u64 {
-    CACHE_COMPUTE_COUNT.load(Ordering::Relaxed)
+pub(crate) fn cache_compute_count_for(password: &str) -> u64 {
+    let key: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+    cache_compute_counts()
+        .lock()
+        .unwrap()
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
 }
 
 pub fn derive_base_psk_sync(password: &str) -> [u8; PSK_SIZE] {
@@ -334,7 +343,9 @@ pub async fn derive_base_psk_cached(password: &str) -> Result<[u8; PSK_SIZE], St
     let pw = password.to_owned();
     let derived = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        CACHE_COMPUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+        {
+            *cache_compute_counts().lock().unwrap().entry(key).or_insert(0) += 1;
+        }
         derive_base_psk_sync(&pw)
     })
     .await
@@ -1936,11 +1947,11 @@ mod tests {
     #[tokio::test]
     async fn binding_psk_isolation_and_lru_cache() {
         let pw = "veilink-cache-test-password";
-        let before = cache_compute_count();
+        let before = cache_compute_count_for(pw);
         let base1 = derive_base_psk_cached(pw).await.expect("first derive");
-        let after_first = cache_compute_count();
+        let after_first = cache_compute_count_for(pw);
         let base2 = derive_base_psk_cached(pw).await.expect("cached derive");
-        let after_second = cache_compute_count();
+        let after_second = cache_compute_count_for(pw);
 
         assert_eq!(base1, base2);
         assert_eq!(after_first, before + 1);
