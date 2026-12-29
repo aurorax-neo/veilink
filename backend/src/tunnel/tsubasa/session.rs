@@ -81,14 +81,20 @@ fn tx_overhead_for(local: &LocalTLS, is_client: bool) -> usize {
 }
 
 fn make_udp_socket(sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let is_explicit_port = sa.port() != 0;
+    if is_explicit_port {
+        crate::tunnel::ensure_exclusive_bind(sa, true)?;
+    }
     let sock = socket2::Socket::new(
         socket2::Domain::for_address(sa),
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    let _ = sock.set_reuse_address(true);
-    #[cfg(unix)]
-    let _ = sock.set_reuse_port(true);
+    if is_explicit_port {
+        let _ = sock.set_reuse_address(true);
+        #[cfg(unix)]
+        let _ = sock.set_reuse_port(true);
+    }
     let _ = sock.set_nonblocking(true);
     if let SocketAddr::V6(v6) = sa {
         let _ = sock.set_only_v6(!v6.ip().is_unspecified());
@@ -104,7 +110,14 @@ fn make_udp_socket(sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
         }
     }
     sock.bind(&sa.into())?;
-    Ok(sock.into())
+    let std_sock: std::net::UdpSocket = sock.into();
+    if is_explicit_port {
+        let actual = std_sock.local_addr().unwrap_or(sa);
+        crate::tunnel::bound_addr_registry()
+            .lock()
+            .insert((true, actual));
+    }
+    Ok(std_sock)
 }
 
 fn make_client_udp_socket(target: SocketAddr) -> io::Result<Arc<UdpSocket>> {
@@ -335,10 +348,9 @@ impl SessionShared {
     }
 
     fn close_and_abort(&self, mux: &TsubasaStreamMux) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            mux.close();
         }
-        mux.close();
         let handles: Vec<tokio::task::AbortHandle> = self.aborts.lock().drain(..).collect();
         for h in handles {
             h.abort();
@@ -3282,20 +3294,22 @@ mod tests {
         }
         assert!(rotated, "expected dead path 0 to rotate onto healthy port");
 
-        // Verify track_abort prunes finished handles while running.
-        let finished_h = tokio::spawn(async {});
+        // Verify track_abort prunes finished handles while running (bounded across rotations).
+        let f1 = tokio::spawn(async {});
+        let f2 = tokio::spawn(async {});
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            while !finished_h.is_finished() {
+            while !f1.is_finished() || !f2.is_finished() {
                 tokio::task::yield_now().await;
             }
         })
         .await;
-        let before_prune = cli.tracked_abort_handles().len();
-        cli.shared.track_abort(finished_h.abort_handle());
-        let after_prune = cli.tracked_abort_handles().len();
-        assert!(
-            after_prune <= before_prune + 1,
-            "expected finished handles to be pruned"
+        cli.shared.track_abort(f1.abort_handle());
+        let after_first_prune = cli.tracked_abort_handles().len();
+        cli.shared.track_abort(f2.abort_handle());
+        let after_second_prune = cli.tracked_abort_handles().len();
+        assert_eq!(
+            after_second_prune, after_first_prune,
+            "expected finished handle to be pruned on subsequent track_abort"
         );
 
         let handles = cli.tracked_abort_handles();
@@ -3573,5 +3587,61 @@ mod tests {
         );
         assert_eq!(ticker.await.unwrap(), 42);
         drop(occupied);
+    }
+
+    #[test]
+    fn make_udp_socket_registers_explicit_ports_and_enforces_exclusive_bind() {
+        // Ephemeral port (0) must NOT set SO_REUSEPORT or pollute bound_addr_registry().
+        let eph = super::make_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let eph_sa = eph.local_addr().unwrap();
+        assert!(
+            !crate::tunnel::bound_addr_registry()
+                .lock()
+                .contains(&(true, eph_sa)),
+            "ephemeral port {eph_sa} must not be added to bound_addr_registry()"
+        );
+        #[cfg(unix)]
+        assert!(
+            !socket2::SockRef::from(&eph).reuse_port().unwrap(),
+            "ephemeral socket must not enable SO_REUSEPORT"
+        );
+        drop(eph);
+
+        // Explicit server port must register in bound_addr_registry() and allow same-process rebind.
+        let port = reserve_udp() as u16;
+        let srv_sa: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let first = super::make_udp_socket(srv_sa).expect("first explicit bind");
+        assert!(
+            crate::tunnel::bound_addr_registry()
+                .lock()
+                .contains(&(true, srv_sa)),
+            "explicit server port {srv_sa} must be registered in bound_addr_registry()"
+        );
+        #[cfg(unix)]
+        let second = super::make_udp_socket(srv_sa).expect("same-process hot-reload rebind");
+        #[cfg(unix)]
+        drop(second);
+        drop(first);
+
+        // On Linux, a foreign SO_REUSEPORT UDP socket on an unregistered port must be rejected.
+        #[cfg(target_os = "linux")]
+        {
+            let foreign = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            foreign.set_reuse_address(true).unwrap();
+            foreign.set_reuse_port(true).unwrap();
+            foreign
+                .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+                .unwrap();
+            let f_sa = foreign.local_addr().unwrap().as_socket().unwrap();
+            let err = super::make_udp_socket(f_sa)
+                .expect_err("foreign SO_REUSEPORT UDP port must be rejected by ensure_exclusive_bind");
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            drop(foreign);
+        }
     }
 }

@@ -4015,7 +4015,7 @@ impl RunningInstance {
 /// Addresses this process has already bound at least once. Re-binding them (hot reload of a
 /// transport or mapping on the same port) relies on SO_REUSEPORT and must skip the exclusivity
 /// probe, because the previous socket of this same process may still be draining.
-fn bound_addr_registry() -> &'static parking_lot::Mutex<HashSet<(bool, SocketAddr)>> {
+pub(crate) fn bound_addr_registry() -> &'static parking_lot::Mutex<HashSet<(bool, SocketAddr)>> {
     static REG: std::sync::OnceLock<parking_lot::Mutex<HashSet<(bool, SocketAddr)>>> =
         std::sync::OnceLock::new();
     REG.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
@@ -4026,7 +4026,7 @@ fn bound_addr_registry() -> &'static parking_lot::Mutex<HashSet<(bool, SocketAdd
 /// SO_REUSEPORT so a port already held by another process fails loudly with EADDRINUSE.
 /// TCP probes keep SO_REUSEADDR so lingering TIME_WAIT connections do not cause false alarms.
 #[cfg(target_os = "linux")]
-fn ensure_exclusive_bind(sa: SocketAddr, udp: bool) -> std::io::Result<()> {
+pub(crate) fn ensure_exclusive_bind(sa: SocketAddr, udp: bool) -> std::io::Result<()> {
     if bound_addr_registry().lock().contains(&(udp, sa)) {
         return Ok(());
     }
@@ -4057,7 +4057,7 @@ fn ensure_exclusive_bind(sa: SocketAddr, udp: bool) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ensure_exclusive_bind(_sa: SocketAddr, _udp: bool) -> std::io::Result<()> {
+pub(crate) fn ensure_exclusive_bind(_sa: SocketAddr, _udp: bool) -> std::io::Result<()> {
     Ok(())
 }
 
