@@ -1,6 +1,6 @@
 //! Striped 0-RTT reliable bidirectional stream multiplexer over Tsubasa datagrams.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,7 +49,12 @@ const MIN_MAX_PAYLOAD: usize = 64;
 
 const FEC_ENCODER_WINDOW: usize = 16;
 const MAX_PENDING_TX: usize = 256;
+const MAX_CTRL_PENDING_TX: usize = MAX_PENDING_TX + 64;
 const MAX_DATAGRAM_QUEUE: usize = 512;
+const MAX_OOO_CHUNKS_PER_STREAM: usize = 512;
+const MAX_CONCURRENT_REMOTE_STREAMS: usize = 1024;
+const MAX_GAP_TRACK_ENTRIES: usize = 512;
+const MAX_RETIRED_REMOTE_IDS: usize = 4096;
 const BASE_RTO_MS: u64 = 70;
 const MAX_RTO_MS: u64 = 350;
 const NACK_DELAY_MS: u64 = 35;
@@ -210,8 +215,33 @@ impl StreamState {
         for k in to_remove {
             self.ooo_chunks.remove(&k);
         }
-        if !bytes.is_empty() {
+        if !bytes.is_empty()
+            && (offset <= self.recv_contiguous
+                || self.ooo_chunks.len() < MAX_OOO_CHUNKS_PER_STREAM
+                || self.ooo_chunks.contains_key(&offset))
+        {
             self.ooo_chunks.insert(offset, bytes);
+        }
+    }
+
+    fn prune_gap_maps(&mut self, active_gaps: &[(u64, u64)]) {
+        self.gap_first_seen
+            .retain(|k, _| active_gaps.iter().any(|&(s, _)| s == *k));
+        self.nack_last_sent
+            .retain(|k, _| active_gaps.iter().any(|&(s, _)| s == *k));
+        while self.gap_first_seen.len() > MAX_GAP_TRACK_ENTRIES {
+            if let Some(&max_k) = self.gap_first_seen.keys().max() {
+                self.gap_first_seen.remove(&max_k);
+            } else {
+                break;
+            }
+        }
+        while self.nack_last_sent.len() > MAX_GAP_TRACK_ENTRIES {
+            if let Some(&max_k) = self.nack_last_sent.keys().max() {
+                self.nack_last_sent.remove(&max_k);
+            } else {
+                break;
+            }
         }
     }
 
@@ -344,6 +374,8 @@ struct MuxInner {
     peer_loss_rate: f64,
 
     streams: HashMap<u32, StreamState>,
+    retired_remote_watermark: u32,
+    retired_remote_set: HashSet<u32>,
     accept_queue: VecDeque<(u32, String)>,
     datagram_queue: VecDeque<Vec<u8>>,
     pending_tx: VecDeque<Vec<u8>>,
@@ -408,8 +440,79 @@ impl MuxInner {
         wakers
     }
 
+    fn is_remote_id(&self, id: u32) -> bool {
+        id != 0 && ((id & 1 == 0) == self.is_client)
+    }
+
+    fn is_remote_retired(&self, id: u32) -> bool {
+        self.is_remote_id(id)
+            && (id <= self.retired_remote_watermark || self.retired_remote_set.contains(&id))
+    }
+
+    fn retire_remote_id(&mut self, id: u32) {
+        if !self.is_remote_id(id) || id <= self.retired_remote_watermark {
+            return;
+        }
+        self.retired_remote_set.insert(id);
+        loop {
+            let next = if self.retired_remote_watermark == 0 {
+                if self.is_client {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                match self.retired_remote_watermark.checked_add(2) {
+                    Some(v) => v,
+                    None => break,
+                }
+            };
+            if self.retired_remote_set.remove(&next) {
+                self.retired_remote_watermark = next;
+            } else {
+                break;
+            }
+        }
+        if self.retired_remote_set.len() > MAX_RETIRED_REMOTE_IDS {
+            if let Some(&min_id) = self.retired_remote_set.iter().min() {
+                self.retired_remote_watermark = self.retired_remote_watermark.max(min_id);
+                let wm = self.retired_remote_watermark;
+                self.retired_remote_set.retain(|&x| x > wm);
+            }
+        }
+    }
+
+    fn remote_stream_count(&self) -> usize {
+        self.streams
+            .keys()
+            .filter(|&&sid| self.is_remote_id(sid))
+            .count()
+    }
+
+    fn emit_terminal_tally(&mut self, id: u32, cum_ack: u64, flags: u8) {
+        if self.pending_tx.len() >= MAX_CTRL_PENDING_TX {
+            return;
+        }
+        let mut frame = Vec::with_capacity(16);
+        frame.push(TYPE_STREAM);
+        frame.push(ST_TALLY);
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&cum_ack.to_be_bytes());
+        frame.push(flags);
+        frame.push(0);
+        self.emit_control_frame(frame);
+    }
+
     fn reap_finished(&mut self) {
-        self.streams.retain(|_, st| !st.can_reap());
+        let reaped: Vec<u32> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, st)| st.can_reap().then_some(id))
+            .collect();
+        for id in reaped {
+            self.streams.remove(&id);
+            self.retire_remote_id(id);
+        }
     }
 
     fn maybe_emit_conn_maxdata(&mut self, force: bool, now_ms: Option<u64>) {
@@ -615,6 +718,8 @@ impl TsubasaStreamMux {
                 fec_dec: SlidingFecDecoder::new(),
                 peer_loss_rate: 0.0,
                 streams: HashMap::new(),
+                retired_remote_watermark: 0,
+                retired_remote_set: HashSet::new(),
                 accept_queue: VecDeque::new(),
                 datagram_queue: VecDeque::new(),
                 pending_tx: VecDeque::new(),
@@ -719,16 +824,19 @@ impl TsubasaStreamMux {
                     frame.push(TYPE_DATA);
                     frame.extend_from_slice(&payload);
                     inner.emit_source_inner(frame);
-                    let res = self.drain_tx_locked(&mut inner);
-                    return if res.1 {
-                        Err(io::Error::new(ErrorKind::BrokenPipe, "packet channel closed"))
-                    } else {
-                        drop(inner);
-                        for w in res.0 {
-                            w.wake();
-                        }
-                        Ok(())
-                    };
+                    let (wakers, closed_now) = self.drain_tx_locked(&mut inner);
+                    drop(inner);
+                    for w in wakers {
+                        w.wake();
+                    }
+                    if closed_now {
+                        self.notify_all_closed();
+                        return Err(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "packet channel closed",
+                        ));
+                    }
+                    return Ok(());
                 }
                 self.drain_tx_locked(&mut inner)
             };
@@ -891,24 +999,47 @@ impl TsubasaStreamMux {
                     let addr = String::from_utf8_lossy(&buf[..addr_len]).into_owned();
                     buf = &buf[addr_len..];
 
+                    if !inner.is_remote_id(id) {
+                        continue;
+                    }
+                    if inner.is_remote_retired(id) {
+                        inner.emit_terminal_tally(id, 0, 0);
+                        continue;
+                    }
+
+                    let mut emit_tally = false;
                     let should_queue = match inner.streams.get_mut(&id) {
                         None => {
+                            if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS
+                                || inner.accept_queue.len() >= MAX_CONCURRENT_REMOTE_STREAMS
+                            {
+                                continue;
+                            }
                             inner
                                 .streams
                                 .insert(id, StreamState::new_remote(id, addr.clone(), false));
                             if let Some(st) = inner.streams.get_mut(&id) {
                                 st.tally_dirty = true;
                             }
+                            emit_tally = true;
                             true
                         }
                         Some(st) if st.pending_open => {
-                            st.target_addr = addr.clone();
-                            st.pending_open = false;
-                            st.tally_dirty = true;
-                            true
+                            if st.reset {
+                                false
+                            } else if inner.accept_queue.len() >= MAX_CONCURRENT_REMOTE_STREAMS {
+                                continue;
+                            } else {
+                                st.target_addr = addr.clone();
+                                st.pending_open = false;
+                                st.tally_dirty = true;
+                                emit_tally = true;
+                                true
+                            }
                         }
                         Some(st) => {
                             st.tally_dirty = true;
+                            emit_tally = true;
                             false
                         }
                     };
@@ -916,7 +1047,9 @@ impl TsubasaStreamMux {
                         inner.accept_queue.push_back((id, addr));
                         *notify_accept = true;
                     }
-                    inner.emit_tally_for_stream(id);
+                    if emit_tally && inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                        inner.emit_tally_for_stream(id);
+                    }
                 }
                 ST_DATA => {
                     if buf.len() < 15 {
@@ -933,16 +1066,33 @@ impl TsubasaStreamMux {
                     let data = &buf[..data_len];
                     buf = &buf[data_len..];
 
+                    if id == 0 {
+                        continue;
+                    }
                     let end = offset.saturating_add(data_len as u64);
+                    if !inner.streams.contains_key(&id) {
+                        if !inner.is_remote_id(id) {
+                            continue;
+                        }
+                        if inner.is_remote_retired(id) {
+                            if (flags & ST_FLAG_FIN) != 0 {
+                                inner.emit_terminal_tally(id, end, TALLY_FLAG_FIN_SEEN);
+                            }
+                            continue;
+                        }
+                        if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS {
+                            continue;
+                        }
+                        inner
+                            .streams
+                            .insert(id, StreamState::new_remote(id, String::new(), true));
+                    }
+
                     let mut should_tally = false;
                     let mut conn_delta = 0u64;
-                    let mut created_remote = false;
 
-                    let st = inner.streams.entry(id).or_insert_with(|| {
-                        created_remote = true;
-                        StreamState::new_remote(id, String::new(), true)
-                    });
-                    if !created_remote && !st.pending_open {
+                    let st = inner.streams.get_mut(&id).unwrap();
+                    if !st.pending_open {
                         st.open_acked = true;
                     }
                     if st.reset || st.recv_dropped {
@@ -963,11 +1113,13 @@ impl TsubasaStreamMux {
                                     wake_read.push(w);
                                 }
                             }
+                            let gaps = st.missing_gaps();
                             if let Some(now) = inner.current_now_ms {
-                                for (gs, _) in st.missing_gaps() {
+                                for &(gs, _) in &gaps {
                                     st.gap_first_seen.entry(gs).or_insert(now);
                                 }
                             }
+                            st.prune_gap_maps(&gaps);
                         }
                         st.highest_recv_offset = st.highest_recv_offset.max(end);
                         if (flags & ST_FLAG_FIN) != 0 {
@@ -991,9 +1143,11 @@ impl TsubasaStreamMux {
                     if conn_delta > 0 {
                         inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
                         let now = inner.current_now_ms;
-                        inner.maybe_emit_conn_maxdata(false, now);
+                        if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                            inner.maybe_emit_conn_maxdata(false, now);
+                        }
                     }
-                    if should_tally {
+                    if should_tally && inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
                         inner.emit_tally_for_stream(id);
                     }
                 }
@@ -1005,11 +1159,29 @@ impl TsubasaStreamMux {
                     let final_off = u64::from_be_bytes(buf[4..12].try_into().unwrap());
                     buf = &buf[12..];
 
-                    let st = inner
-                        .streams
-                        .entry(id)
-                        .or_insert_with(|| StreamState::new_remote(id, String::new(), true));
-                    st.open_acked = true;
+                    if id == 0 {
+                        continue;
+                    }
+                    if !inner.streams.contains_key(&id) {
+                        if !inner.is_remote_id(id) {
+                            continue;
+                        }
+                        if inner.is_remote_retired(id) {
+                            inner.emit_terminal_tally(id, final_off, TALLY_FLAG_FIN_SEEN);
+                            continue;
+                        }
+                        if inner.remote_stream_count() >= MAX_CONCURRENT_REMOTE_STREAMS {
+                            continue;
+                        }
+                        inner
+                            .streams
+                            .insert(id, StreamState::new_remote(id, String::new(), true));
+                    }
+
+                    let st = inner.streams.get_mut(&id).unwrap();
+                    if !st.pending_open {
+                        st.open_acked = true;
+                    }
                     st.recv_fin_offset = Some(final_off);
                     st.tally_dirty = true;
                     if st.fin_reached() {
@@ -1017,7 +1189,9 @@ impl TsubasaStreamMux {
                             wake_read.push(w);
                         }
                     }
-                    inner.emit_tally_for_stream(id);
+                    if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                        inner.emit_tally_for_stream(id);
+                    }
                 }
                 ST_RST => {
                     if buf.len() < 5 {
@@ -1025,21 +1199,37 @@ impl TsubasaStreamMux {
                     }
                     let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
                     buf = &buf[5..];
+                    if id == 0 {
+                        continue;
+                    }
+                    let mut remove_unaccepted = false;
+                    let mut conn_delta = 0u64;
                     if let Some(st) = inner.streams.get_mut(&id) {
                         st.reset = true;
+                        st.pending_open = false;
                         st.open_acked = true;
                         st.fin_acked = true;
                         st.sent_chunks.clear();
-                        let delta = st.credit_remaining_conn();
+                        st.gap_first_seen.clear();
+                        st.nack_last_sent.clear();
+                        conn_delta = st.credit_remaining_conn();
                         if let Some(w) = st.read_waker.take() {
                             wake_read.push(w);
                         }
                         if let Some(w) = st.write_waker.take() {
                             wake_write.push(w);
                         }
-                        if delta > 0 {
-                            inner.conn_read_offset = inner.conn_read_offset.saturating_add(delta);
+                        if !st.accepted {
+                            remove_unaccepted = true;
                         }
+                    }
+                    if conn_delta > 0 {
+                        inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                    }
+                    if remove_unaccepted {
+                        inner.accept_queue.retain(|&(qid, _)| qid != id);
+                        inner.streams.remove(&id);
+                        inner.retire_remote_id(id);
                     }
                 }
                 ST_TALLY => {
@@ -1062,6 +1252,9 @@ impl TsubasaStreamMux {
                         if e > s {
                             sacks.push((s, e));
                         }
+                    }
+                    if id == 0 {
+                        continue;
                     }
                     if let Some(st) = inner.streams.get_mut(&id) {
                         st.apply_tally(cum_ack, flags, &sacks);
@@ -1109,6 +1302,7 @@ impl TsubasaStreamMux {
         inner.fec_enc.set_loss_rate(loss);
 
         let now = inner.current_now_ms.unwrap_or(0);
+        let mut avail_data_budget = MAX_PENDING_TX.saturating_sub(inner.pending_tx.len());
         let mut open_retx = Vec::new();
         let mut data_retx: Vec<(u32, u64, Vec<u8>)> = Vec::new();
 
@@ -1121,15 +1315,21 @@ impl TsubasaStreamMux {
             let end = u64::from_be_bytes(buf[12..20].try_into().unwrap());
             buf = &buf[20..];
 
+            if id == 0 {
+                continue;
+            }
             if start == 0 && end == 0 {
                 open_retx.push(id);
                 continue;
             }
-            if end <= start {
+            if end <= start || avail_data_budget == 0 {
                 continue;
             }
             if let Some(st) = inner.streams.get_mut(&id) {
                 for (&off, chunk) in &mut st.sent_chunks {
+                    if avail_data_budget == 0 || data_retx.len() >= MAX_RETX_PER_TICK {
+                        break;
+                    }
                     let c_end = off.saturating_add(chunk.data.len() as u64);
                     if c_end <= start || off >= end {
                         continue;
@@ -1137,19 +1337,24 @@ impl TsubasaStreamMux {
                     let due = chunk
                         .last_sent_ms
                         .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS);
-                    if due && data_retx.len() < MAX_RETX_PER_TICK {
+                    if due {
                         chunk.last_sent_ms = inner.current_now_ms;
                         chunk.retransmits = chunk.retransmits.saturating_add(1);
                         data_retx.push((id, off, chunk.data.clone()));
+                        avail_data_budget = avail_data_budget.saturating_sub(1);
                     }
                 }
             }
         }
 
         for id in open_retx {
+            if inner.pending_tx.len() >= MAX_PENDING_TX {
+                break;
+            }
             let due = inner.streams.get(&id).is_some_and(|st| {
                 st.open_sent
                     && !st.open_acked
+                    && !st.reset
                     && st
                         .open_last_sent_ms
                         .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS)
@@ -1159,6 +1364,15 @@ impl TsubasaStreamMux {
             }
         }
         for (id, off, data) in data_retx {
+            if inner.pending_tx.len() >= MAX_PENDING_TX {
+                if let Some(st) = inner.streams.get_mut(&id) {
+                    if let Some(chunk) = st.sent_chunks.get_mut(&off) {
+                        chunk.last_sent_ms = None;
+                        chunk.retransmits = chunk.retransmits.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
             let mut frame = Vec::with_capacity(1 + STREAM_DATA_HDR_LEN + data.len());
             frame.push(TYPE_STREAM);
             encode_data(&mut frame, id, off, 0, &data);
@@ -1192,21 +1406,26 @@ impl TsubasaStreamMux {
                 let mut retx_chunks: Vec<(u32, u64, Vec<u8>)> = Vec::new();
                 let mut dirty_tallies = Vec::new();
                 let mut nack_ranges: Vec<(u32, u64, u64)> = Vec::new();
+                let pending_len = inner.pending_tx.len();
+                let can_send_data = pending_len < MAX_PENDING_TX;
+                let can_send_ctrl = pending_len < MAX_CTRL_PENDING_TX;
 
                 for id in &ids {
                     let Some(st) = inner.streams.get_mut(id) else {
                         continue;
                     };
-                    if !st.open_sent && !st.reset {
-                        unsent_opens.push(*id);
-                    } else if st.open_sent && !st.open_acked && !st.reset {
-                        match st.open_last_sent_ms {
-                            None => st.open_last_sent_ms = Some(now_ms),
-                            Some(last) => {
-                                let rto = (BASE_RTO_MS << st.open_retransmits.min(3))
-                                    .min(MAX_RTO_MS);
-                                if now_ms.saturating_sub(last) >= rto {
-                                    retx_opens.push(*id);
+                    if can_send_data {
+                        if !st.open_sent && !st.reset {
+                            unsent_opens.push(*id);
+                        } else if st.open_sent && !st.open_acked && !st.reset {
+                            match st.open_last_sent_ms {
+                                None => st.open_last_sent_ms = Some(now_ms),
+                                Some(last) => {
+                                    let rto = (BASE_RTO_MS << st.open_retransmits.min(3))
+                                        .min(MAX_RTO_MS);
+                                    if now_ms.saturating_sub(last) >= rto {
+                                        retx_opens.push(*id);
+                                    }
                                 }
                             }
                         }
@@ -1218,16 +1437,20 @@ impl TsubasaStreamMux {
                         match chunk.last_sent_ms {
                             None => chunk.last_sent_ms = Some(now_ms),
                             Some(last) => {
-                                let rto =
-                                    (BASE_RTO_MS << chunk.retransmits.min(3)).min(MAX_RTO_MS);
-                                if now_ms.saturating_sub(last) >= rto {
-                                    chunk_candidates.push(off);
+                                if can_send_data {
+                                    let rto =
+                                        (BASE_RTO_MS << chunk.retransmits.min(3)).min(MAX_RTO_MS);
+                                    if now_ms.saturating_sub(last) >= rto {
+                                        chunk_candidates.push(off);
+                                    }
                                 }
                             }
                         }
                     }
                     for off in chunk_candidates {
-                        if retx_chunks.len() >= MAX_RETX_PER_TICK {
+                        if retx_chunks.len() >= MAX_RETX_PER_TICK
+                            || pending_len + retx_chunks.len() >= MAX_PENDING_TX
+                        {
                             break;
                         }
                         if let Some(chunk) = st.sent_chunks.get_mut(&off) {
@@ -1242,10 +1465,12 @@ impl TsubasaStreamMux {
                             match st.fin_last_sent_ms {
                                 None => st.fin_last_sent_ms = Some(now_ms),
                                 Some(last) => {
-                                    let rto = (BASE_RTO_MS << st.fin_retransmits.min(3))
-                                        .min(MAX_RTO_MS);
-                                    if now_ms.saturating_sub(last) >= rto {
-                                        retx_fins.push((*id, fin_off));
+                                    if can_send_data {
+                                        let rto = (BASE_RTO_MS << st.fin_retransmits.min(3))
+                                            .min(MAX_RTO_MS);
+                                        if now_ms.saturating_sub(last) >= rto {
+                                            retx_fins.push((*id, fin_off));
+                                        }
                                     }
                                 }
                             }
@@ -1256,19 +1481,21 @@ impl TsubasaStreamMux {
                         dirty_tallies.push(*id);
                     }
 
-                    if st.pending_open {
+                    if st.pending_open && !st.reset {
                         let due = st
                             .open_nack_last_sent_ms
                             .is_none_or(|t| now_ms.saturating_sub(t) >= NACK_COOLDOWN_MS);
-                        if due {
+                        if due && can_send_ctrl {
                             st.open_nack_last_sent_ms = Some(now_ms);
                             nack_ranges.push((*id, 0, 0));
                         }
                     }
 
-                    for (gs, ge) in st.missing_gaps() {
+                    let gaps = st.missing_gaps();
+                    st.prune_gap_maps(&gaps);
+                    for (gs, ge) in gaps {
                         let first_seen = *st.gap_first_seen.entry(gs).or_insert(now_ms);
-                        if now_ms.saturating_sub(first_seen) >= NACK_DELAY_MS {
+                        if now_ms.saturating_sub(first_seen) >= NACK_DELAY_MS && can_send_ctrl {
                             let due = st
                                 .nack_last_sent
                                 .get(&gs)
@@ -1282,27 +1509,51 @@ impl TsubasaStreamMux {
                 }
 
                 for id in unsent_opens {
+                    if inner.pending_tx.len() >= MAX_PENDING_TX {
+                        break;
+                    }
                     inner.flush_stream_open(id);
                 }
                 for id in retx_opens {
+                    if inner.pending_tx.len() >= MAX_PENDING_TX {
+                        break;
+                    }
                     inner.retransmit_open(id, now_ms);
                 }
                 for (id, off, data) in retx_chunks {
+                    if inner.pending_tx.len() >= MAX_PENDING_TX {
+                        if let Some(st) = inner.streams.get_mut(&id) {
+                            if let Some(chunk) = st.sent_chunks.get_mut(&off) {
+                                chunk.last_sent_ms = None;
+                                chunk.retransmits = chunk.retransmits.saturating_sub(1);
+                            }
+                        }
+                        continue;
+                    }
                     let mut frame = Vec::with_capacity(1 + STREAM_DATA_HDR_LEN + data.len());
                     frame.push(TYPE_STREAM);
                     encode_data(&mut frame, id, off, 0, &data);
                     inner.emit_source_inner(frame);
                 }
                 for (id, fin_off) in retx_fins {
+                    if inner.pending_tx.len() >= MAX_PENDING_TX {
+                        break;
+                    }
                     inner.retransmit_fin(id, fin_off, now_ms);
                 }
                 for id in dirty_tallies {
+                    if inner.pending_tx.len() >= MAX_CTRL_PENDING_TX {
+                        break;
+                    }
                     inner.emit_tally_for_stream(id);
                 }
 
-                if !ids.is_empty() {
+                if !ids.is_empty() && inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
                     inner.maybe_emit_conn_maxdata(true, Some(now_ms));
                     for id in ids {
+                        if inner.pending_tx.len() >= MAX_CTRL_PENDING_TX {
+                            break;
+                        }
                         inner.maybe_emit_stream_maxdata(id, true, Some(now_ms));
                     }
                 }
@@ -1310,7 +1561,9 @@ impl TsubasaStreamMux {
                 let send_loss_report = inner
                     .last_loss_report_ms
                     .is_none_or(|last| now_ms.saturating_sub(last) >= LOSS_REPORT_INTERVAL_MS);
-                if !nack_ranges.is_empty() || send_loss_report {
+                if (!nack_ranges.is_empty() || send_loss_report)
+                    && inner.pending_tx.len() < MAX_CTRL_PENDING_TX
+                {
                     inner.last_loss_report_ms = Some(now_ms);
                     let loss = inner.fec_dec.observed_loss_rate();
                     let loss_permille = (loss * 1000.0).round().clamp(0.0, 1000.0) as u16;
@@ -1333,9 +1586,14 @@ impl TsubasaStreamMux {
                 }
 
                 // Flush trailing FEC repairs so short flights and final chunks get protection.
-                let tail_repairs = inner.fec_enc.flush_repairs();
-                for r in tail_repairs {
-                    inner.pending_tx.push_back(r);
+                if inner.pending_tx.len() < MAX_PENDING_TX {
+                    let tail_repairs = inner.fec_enc.flush_repairs();
+                    for r in tail_repairs {
+                        if inner.pending_tx.len() >= MAX_PENDING_TX {
+                            break;
+                        }
+                        inner.pending_tx.push_back(r);
+                    }
                 }
 
                 inner.reap_finished();
@@ -1530,117 +1788,128 @@ impl TsubasaStreamMux {
                     "stream mux closed",
                 )));
             }
-            let (w0, c0) = self.drain_tx_locked(&mut inner);
-            if c0 {
-                for w in w0 {
-                    w.wake();
-                }
-                self.notify_all_closed();
-                return Poll::Ready(Err(io::Error::new(
+            let (mut wakers, mut closed_now) = self.drain_tx_locked(&mut inner);
+            let poll_res = if closed_now {
+                Poll::Ready(Err(io::Error::new(
                     ErrorKind::BrokenPipe,
                     "packet channel closed",
-                )));
-            }
-
-            if inner.pending_tx.len() >= MAX_PENDING_TX {
+                )))
+            } else if inner.pending_tx.len() >= MAX_PENDING_TX {
                 if let Some(st) = inner.streams.get_mut(&id) {
                     st.write_waker = Some(cx.waker().clone());
                 }
-                return Poll::Pending;
-            }
+                Poll::Pending
+            } else {
+                let budget = inner.source_budget();
+                let now_ms = inner.current_now_ms;
+                let conn_avail = inner
+                    .conn_send_max_data
+                    .saturating_sub(inner.conn_sent_offset);
 
-            let budget = inner.source_budget();
-            let now_ms = inner.current_now_ms;
-            let conn_avail = inner
-                .conn_send_max_data
-                .saturating_sub(inner.conn_sent_offset);
+                let outcome = {
+                    let Some(st) = inner.streams.get_mut(&id) else {
+                        return {
+                            drop(inner);
+                            for w in wakers {
+                                w.wake();
+                            }
+                            Poll::Ready(Err(io::Error::new(
+                                ErrorKind::BrokenPipe,
+                                "stream closed",
+                            )))
+                        };
+                    };
+                    if st.reset {
+                        Err(Poll::Ready(Err(io::Error::new(
+                            ErrorKind::ConnectionReset,
+                            "stream reset by peer",
+                        ))))
+                    } else if st.local_fin_sent {
+                        Err(Poll::Ready(Err(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "stream write half closed",
+                        ))))
+                    } else {
+                        let stream_avail = st.send_max_data.saturating_sub(st.next_write_offset);
+                        let avail = stream_avail.min(conn_avail);
+                        if avail == 0 {
+                            st.write_waker = Some(cx.waker().clone());
+                            Err(Poll::Pending)
+                        } else {
+                            let open_cost = if !st.open_sent {
+                                STREAM_OPEN_HDR_LEN + st.target_addr.len()
+                            } else {
+                                0
+                            };
+                            let fixed = 1 + open_cost + STREAM_DATA_HDR_LEN;
+                            if fixed >= budget {
+                                // Address + data header won't fit together; flush OPEN separately first.
+                                Ok((true, 0usize, None))
+                            } else {
+                                let take = buf.len().min(avail as usize).min(budget - fixed);
+                                let off = st.next_write_offset;
+                                st.next_write_offset =
+                                    st.next_write_offset.saturating_add(take as u64);
 
-            let (needs_separate_open, wrote, frame_to_emit) = {
-                let Some(st) = inner.streams.get_mut(&id) else {
-                    return Poll::Ready(Err(io::Error::new(
-                        ErrorKind::BrokenPipe,
-                        "stream closed",
-                    )));
-                };
-                if st.reset {
-                    return Poll::Ready(Err(io::Error::new(
-                        ErrorKind::ConnectionReset,
-                        "stream reset by peer",
-                    )));
-                }
-                if st.local_fin_sent {
-                    return Poll::Ready(Err(io::Error::new(
-                        ErrorKind::BrokenPipe,
-                        "stream write half closed",
-                    )));
-                }
-                let stream_avail = st.send_max_data.saturating_sub(st.next_write_offset);
-                let avail = stream_avail.min(conn_avail);
-                if avail == 0 {
-                    st.write_waker = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-
-                let open_cost = if !st.open_sent {
-                    STREAM_OPEN_HDR_LEN + st.target_addr.len()
-                } else {
-                    0
-                };
-                let fixed = 1 + open_cost + STREAM_DATA_HDR_LEN;
-                if fixed >= budget {
-                    // Address + data header won't fit together; flush OPEN separately first.
-                    (true, 0usize, None)
-                } else {
-                    let take = buf.len().min(avail as usize).min(budget - fixed);
-                    let off = st.next_write_offset;
-                    st.next_write_offset = st.next_write_offset.saturating_add(take as u64);
-
-                    let mut frame = Vec::with_capacity(fixed + take);
-                    frame.push(TYPE_STREAM);
-                    if !st.open_sent {
-                        st.open_sent = true;
-                        st.open_last_sent_ms = now_ms;
-                        encode_open(&mut frame, st.id, &st.target_addr);
+                                let mut frame = Vec::with_capacity(fixed + take);
+                                frame.push(TYPE_STREAM);
+                                if !st.open_sent {
+                                    st.open_sent = true;
+                                    st.open_last_sent_ms = now_ms;
+                                    encode_open(&mut frame, st.id, &st.target_addr);
+                                }
+                                encode_data(&mut frame, st.id, off, 0, &buf[..take]);
+                                st.sent_chunks.insert(
+                                    off,
+                                    SentChunk {
+                                        data: buf[..take].to_vec(),
+                                        last_sent_ms: now_ms,
+                                        retransmits: 0,
+                                    },
+                                );
+                                Ok((false, take, Some(frame)))
+                            }
+                        }
                     }
-                    encode_data(&mut frame, st.id, off, 0, &buf[..take]);
-                    st.sent_chunks.insert(
-                        off,
-                        SentChunk {
-                            data: buf[..take].to_vec(),
-                            last_sent_ms: now_ms,
-                            retransmits: 0,
-                        },
-                    );
-                    (false, take, Some(frame))
+                };
+
+                match outcome {
+                    Err(early_poll) => early_poll,
+                    Ok((true, _, _)) => {
+                        inner.flush_stream_open(id);
+                        let (w1, c1) = self.drain_tx_locked(&mut inner);
+                        wakers.extend(w1);
+                        closed_now = c1;
+                        if c1 {
+                            Poll::Ready(Err(io::Error::new(
+                                ErrorKind::BrokenPipe,
+                                "packet channel closed",
+                            )))
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    }
+                    Ok((false, wrote, frame_to_emit)) => {
+                        inner.conn_sent_offset = inner.conn_sent_offset.saturating_add(wrote as u64);
+                        if let Some(frame) = frame_to_emit {
+                            inner.emit_source_inner(frame);
+                        }
+                        let (w1, c1) = self.drain_tx_locked(&mut inner);
+                        wakers.extend(w1);
+                        closed_now = c1;
+                        if c1 {
+                            Poll::Ready(Err(io::Error::new(
+                                ErrorKind::BrokenPipe,
+                                "packet channel closed",
+                            )))
+                        } else {
+                            Poll::Ready(Ok(wrote))
+                        }
+                    }
                 }
             };
-
-            if needs_separate_open {
-                inner.flush_stream_open(id);
-                let (mut w1, c1) = self.drain_tx_locked(&mut inner);
-                w1.extend(w0);
-                for w in w1 {
-                    w.wake();
-                }
-                if c1 {
-                    self.notify_all_closed();
-                    return Poll::Ready(Err(io::Error::new(
-                        ErrorKind::BrokenPipe,
-                        "packet channel closed",
-                    )));
-                }
-                // Re-poll immediately to write data now that OPEN is flushed.
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-
-            inner.conn_sent_offset = inner.conn_sent_offset.saturating_add(wrote as u64);
-            if let Some(frame) = frame_to_emit {
-                inner.emit_source_inner(frame);
-            }
-            let (mut w1, c1) = self.drain_tx_locked(&mut inner);
-            w1.extend(w0);
-            (Poll::Ready(Ok(wrote)), w1, c1)
+            (poll_res, wakers, closed_now)
         };
 
         for w in wakers {
@@ -2387,5 +2656,289 @@ mod tests {
         s_tick.abort();
         fwd_c.abort();
         fwd_s.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_write_wakes_other_streams_when_early_returning_on_flow_control() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        fn counting_waker(counter: Arc<AtomicUsize>) -> Waker {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                let arc = Arc::from_raw(ptr as *const AtomicUsize);
+                let cloned = arc.clone();
+                std::mem::forget(arc);
+                RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+            }
+            unsafe fn wake_fn(ptr: *const ()) {
+                let arc = Arc::from_raw(ptr as *const AtomicUsize);
+                arc.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe fn wake_by_ref_fn(ptr: *const ()) {
+                let arc = Arc::from_raw(ptr as *const AtomicUsize);
+                arc.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(arc);
+            }
+            unsafe fn drop_fn(ptr: *const ()) {
+                drop(Arc::from_raw(ptr as *const AtomicUsize));
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+            unsafe {
+                Waker::from_raw(RawWaker::new(Arc::into_raw(counter) as *const (), &VTABLE))
+            }
+        }
+
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx.clone(), 1200, false);
+
+        let mut s1 = client.open_stream("127.0.0.1:1001").await.unwrap();
+        let mut s3 = client.open_stream("127.0.0.1:1003").await.unwrap();
+
+        // Fill c_tx (cap 8) AND pending_tx (MAX_PENDING_TX) so s3 genuinely blocks on MAX_PENDING_TX.
+        for _ in 0..8 {
+            c_tx.try_send(vec![TYPE_KEEPALIVE]).unwrap();
+        }
+        {
+            let mut inner = client.inner.lock();
+            if let Some(st1) = inner.streams.get_mut(&s1.id()) {
+                st1.next_write_offset = st1.send_max_data;
+            }
+            for _ in 0..MAX_PENDING_TX {
+                inner.pending_tx.push_back(vec![TYPE_KEEPALIVE]);
+            }
+        }
+
+        // s3 hits MAX_PENDING_TX and registers its write_waker.
+        let s3_wakes = Arc::new(AtomicUsize::new(0));
+        let w3 = counting_waker(s3_wakes.clone());
+        let mut cx3 = Context::from_waker(&w3);
+        assert!(Pin::new(&mut s3).poll_write(&mut cx3, b"hi").is_pending());
+        assert_eq!(s3_wakes.load(Ordering::SeqCst), 0);
+
+        // Drain channel receiver so drain_tx_locked() inside s1's poll_write frees pending_tx.
+        let drain = tokio::spawn(async move {
+            let mut drained = 0usize;
+            while c_rx.recv().await.is_some() {
+                drained += 1;
+                if drained >= 16 {
+                    break;
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // s1 calls poll_write, drains pending_tx (collecting s3's write_waker into w0),
+        // then early-returns Poll::Pending because s1's own avail == 0.
+        let s1_wakes = Arc::new(AtomicUsize::new(0));
+        let w1 = counting_waker(s1_wakes);
+        let mut cx1 = Context::from_waker(&w1);
+        assert!(Pin::new(&mut s1).poll_write(&mut cx1, b"blocked").is_pending());
+
+        assert!(
+            s3_wakes.load(Ordering::SeqCst) >= 1,
+            "s3's write_waker must not be dropped when s1 early-returns on avail == 0"
+        );
+
+        client.close();
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn reaped_remote_stream_and_pending_open_rst_never_resurrect_or_nack() {
+        let (c_tx, mut c_rx) = mpsc::channel(64);
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1200, false);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
+
+        // Client opens stream 1, sends data + FIN, server accepts and finishes both halves.
+        let mut c1 = client.open_stream("127.0.0.1:8080").await.unwrap();
+        c1.write_all(b"hello").await.unwrap();
+        c1.shutdown().await.unwrap();
+        let pkt_open_data = c_rx.recv().await.unwrap();
+        let pkt_fin = c_rx.recv().await.unwrap();
+        server.ingest_frame(&pkt_open_data);
+        server.ingest_frame(&pkt_fin);
+
+        let (mut s1, _) = server.accept_stream().await.unwrap();
+        let mut got = Vec::new();
+        s1.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+        s1.shutdown().await.unwrap();
+        // Ack server's FIN back so server reaps stream 1.
+        let mut srv_fin_pkt = None;
+        while let Ok(pkt) = s_rx.try_recv() {
+            client.ingest_frame(&pkt);
+            if srv_fin_pkt.is_none() {
+                srv_fin_pkt = Some(pkt);
+            }
+        }
+        client.tick(100);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+        drop(s1);
+        server.tick(120);
+        assert_eq!(server.active_stream_count(), 0);
+        while s_rx.try_recv().is_ok() {}
+
+        // Replay late ST_DATA, ST_FIN, and ST_OPEN for already-reaped stream 1.
+        let mut late_data = vec![TYPE_STREAM];
+        encode_data(&mut late_data, 1, 0, 0, b"stale");
+        let mut late_fin = vec![TYPE_STREAM];
+        encode_fin(&mut late_fin, 1, 5);
+        let mut late_open = vec![TYPE_STREAM];
+        encode_open(&mut late_open, 1, "127.0.0.1:8080");
+        server.ingest_frame(&late_data);
+        server.ingest_frame(&late_fin);
+        server.ingest_frame(&late_open);
+        assert_eq!(
+            server.active_stream_count(),
+            0,
+            "late frames must not resurrect reaped remote stream 1"
+        );
+        assert!(
+            server.inner.lock().accept_queue.is_empty(),
+            "late ST_OPEN must not re-queue a reaped remote stream"
+        );
+
+        // Send ST_DATA for stream 3 (creates pending_open), then ST_RST for stream 3.
+        let mut data3 = vec![TYPE_STREAM];
+        encode_data(&mut data3, 3, 10, 0, b"early");
+        let mut rst3 = vec![TYPE_STREAM];
+        encode_rst(&mut rst3, 3, 1);
+        server.ingest_frame(&data3);
+        server.ingest_frame(&rst3);
+        while s_rx.try_recv().is_ok() {}
+        server.tick(200);
+        assert_eq!(
+            server.active_stream_count(),
+            0,
+            "ST_RST on pending_open stream must reap it immediately"
+        );
+        while let Ok(pkt) = s_rx.try_recv() {
+            if (pkt[0] & FRAME_TYPE_MASK) == TYPE_NACK {
+                assert_eq!(
+                    pkt[3], 0,
+                    "reaped/reset pending_open stream must emit zero NACK entries"
+                );
+            }
+        }
+
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn inbound_wrong_parity_and_zero_stream_ids_are_rejected() {
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
+
+        // Server opens local even stream 2; client must not collide via id 0, even id 2, or future even id 4.
+        let mut local_s2 = server.open_stream("127.0.0.1:2002").await.unwrap();
+        assert_eq!(local_s2.id(), 2);
+        local_s2.write_all(b"local").await.unwrap();
+        let before_count = server.active_stream_count();
+
+        // Reject id 0 and future local parity id 4 across ST_OPEN/ST_DATA/ST_FIN/ST_RST/ST_TALLY.
+        for bad_id in [0u32, 4u32] {
+            let mut open_f = vec![TYPE_STREAM];
+            encode_open(&mut open_f, bad_id, "127.0.0.1:9999");
+            let mut data_f = vec![TYPE_STREAM];
+            encode_data(&mut data_f, bad_id, 0, 0, b"evil");
+            let mut fin_f = vec![TYPE_STREAM];
+            encode_fin(&mut fin_f, bad_id, 4);
+            let mut rst_f = vec![TYPE_STREAM];
+            encode_rst(&mut rst_f, bad_id, 1);
+            server.ingest_frame(&open_f);
+            server.ingest_frame(&data_f);
+            server.ingest_frame(&fin_f);
+            server.ingest_frame(&rst_f);
+        }
+
+        // Wrong-parity ST_OPEN on already-active local stream 2 must also be ignored
+        // (while inbound ST_DATA/ST_FIN on already-open bidirectional stream 2 remains valid).
+        let mut open_2 = vec![TYPE_STREAM];
+        encode_open(&mut open_2, 2, "127.0.0.1:9999");
+        server.ingest_frame(&open_2);
+
+        assert_eq!(server.active_stream_count(), before_count);
+        assert!(server.inner.lock().accept_queue.is_empty());
+        assert!(!server.inner.lock().streams.contains_key(&0));
+        assert!(!server.inner.lock().streams.contains_key(&4));
+        {
+            let inner = server.inner.lock();
+            let st2 = inner.streams.get(&2).expect("local stream 2 must remain");
+            assert_eq!(st2.target_addr, "127.0.0.1:2002");
+            assert_eq!(st2.recv_contiguous, 0);
+            assert!(st2.recv_fin_offset.is_none());
+            assert!(st2.read_ready_is_empty());
+        }
+        while s_rx.try_recv().is_ok() {}
+
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn send_datagram_closed_channel_notifies_and_tick_nack_ooo_are_bounded() {
+        // 1. send_datagram on a closed pkt_tx wakes pending accept_stream / recv_datagram.
+        let (tx, rx) = mpsc::channel(4);
+        let mux = TsubasaStreamMux::new_with_fec(true, tx, 1200, false);
+        drop(rx);
+        let accept_wait = {
+            let m = mux.clone();
+            tokio::spawn(async move { m.accept_stream().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(mux.send_datagram(b"boom".to_vec()).await.is_err());
+        assert!(mux.is_closed());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), accept_wait)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        // 2. Under stalled pkt_tx, tick() and ingest_nack_locked() stay bounded by MAX_CTRL_PENDING_TX.
+        let (stx, _srx) = mpsc::channel(1);
+        let srv = TsubasaStreamMux::new_with_fec(false, stx, 1200, false);
+        let mut s2 = srv.open_stream("127.0.0.1:7000").await.unwrap();
+        s2.write_all(b"chunk0").await.unwrap();
+        {
+            let mut inner = srv.inner.lock();
+            while inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                inner.pending_tx.push_back(vec![TYPE_KEEPALIVE]);
+            }
+        }
+        let mut nack = vec![TYPE_NACK, 0, 200, 1];
+        nack.extend_from_slice(&2u32.to_be_bytes());
+        nack.extend_from_slice(&0u64.to_be_bytes());
+        nack.extend_from_slice(&6u64.to_be_bytes());
+        srv.ingest_frame(&nack);
+        srv.tick(200);
+        srv.tick(400);
+        assert!(
+            srv.inner.lock().pending_tx.len() <= MAX_CTRL_PENDING_TX + 1,
+            "pending_tx must remain bounded under stalled channel"
+        );
+
+        // 3. ooo_chunks is capped at MAX_OOO_CHUNKS_PER_STREAM.
+        let mut open1 = vec![TYPE_STREAM];
+        encode_open(&mut open1, 1, "127.0.0.1:80");
+        srv.ingest_frame(&open1);
+        for i in 1u64..(MAX_OOO_CHUNKS_PER_STREAM as u64 + 100) {
+            let mut df = vec![TYPE_STREAM];
+            encode_data(&mut df, 1, i * 10, 0, b"x");
+            srv.ingest_frame(&df);
+        }
+        {
+            let inner = srv.inner.lock();
+            let st1 = inner.streams.get(&1).unwrap();
+            assert!(st1.ooo_chunks.len() <= MAX_OOO_CHUNKS_PER_STREAM);
+            assert!(st1.gap_first_seen.len() <= MAX_GAP_TRACK_ENTRIES);
+            assert!(st1.nack_last_sent.len() <= MAX_GAP_TRACK_ENTRIES);
+        }
+        srv.close();
     }
 }

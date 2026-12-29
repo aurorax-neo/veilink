@@ -675,18 +675,22 @@ impl SlidingFecDecoder {
         mut row: EquationRow,
         worklist: &mut VecDeque<(u32, Vec<u8>)>,
     ) {
-        // Reduce against all existing pivots so row-echelon uniqueness is preserved.
+        // Fully reduce against EVERY existing pivot anywhere in `row.terms`
+        // so the equation table remains strictly in reduced row-echelon form (RREF).
         loop {
+            let match_info = row.terms.iter().find_map(|&(term_seq, term_coeff)| {
+                self.equations
+                    .iter()
+                    .position(|r| r.pivot_seq() == term_seq)
+                    .map(|eq_idx| (eq_idx, term_coeff))
+            });
+            let Some((eq_idx, factor)) = match_info else {
+                break;
+            };
+            let existing_clone = self.equations[eq_idx].clone();
+            row.subtract_scaled(&existing_clone, factor);
             if row.terms.is_empty() {
                 return;
-            }
-            let pivot_seq = row.pivot_seq();
-            if let Some(existing) = self.equations.iter().find(|r| r.pivot_seq() == pivot_seq) {
-                let factor = row.terms[0].1;
-                let existing_clone = existing.clone();
-                row.subtract_scaled(&existing_clone, factor);
-            } else {
-                break;
             }
         }
 
@@ -924,5 +928,36 @@ mod tests {
         for (seq, expected) in originals {
             assert_eq!(recovered.get(&seq), Some(&expected));
         }
+    }
+
+    #[test]
+    fn rref_eliminates_non_leading_existing_pivots_and_recovers_packet_1() {
+        let mut dec = SlidingFecDecoder::new();
+        let pkt1_payload = b"recovered-via-rref-elimination!".to_vec();
+        let pkt1_sym = encode_symbol(&pkt1_payload);
+        let mut worklist = VecDeque::new();
+
+        // R1: 1*P5 + 2*P7 = rhs1 (pivot 5). Here rhs1 is zero for simplicity since
+        // R2 adds 5*(1*P5 + 2*P7) = 5*P5 + 10*P7.
+        let r1 = EquationRow {
+            terms: vec![(5, 1), (7, 2)],
+            rhs: vec![0u8; pkt1_sym.len()],
+        };
+        let mut r2_rhs = vec![0u8; pkt1_sym.len()];
+        add_mul(&mut r2_rhs, &pkt1_sym, 3);
+        let r2 = EquationRow {
+            terms: vec![(1, 3), (5, 5), (7, gmul(5, 2))],
+            rhs: r2_rhs,
+        };
+
+        dec.reduce_and_insert(r1, &mut worklist);
+        assert!(worklist.is_empty());
+        dec.reduce_and_insert(r2, &mut worklist);
+
+        assert_eq!(
+            worklist.pop_front(),
+            Some((1, pkt1_payload)),
+            "RREF must eliminate existing non-leading pivot 5 (and 7) to solve packet 1 immediately"
+        );
     }
 }
