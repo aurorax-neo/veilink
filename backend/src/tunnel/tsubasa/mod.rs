@@ -1,8 +1,10 @@
 use std::net::IpAddr;
 
 pub mod crypto;
+pub mod fec;
 pub mod mimic_quic;
 pub mod obfs;
+pub mod stream;
 
 use crate::config;
 use crate::model::{bandwidth_bytes, LocalTLS};

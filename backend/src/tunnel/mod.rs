@@ -129,6 +129,14 @@ pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
         let (r, w) = s.into_split();
         return (Box::new(r), Box::new(w));
     }
+    if tid == TypeId::of::<tsubasa::stream::TsubasaBidiStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<tsubasa::stream::TsubasaBidiStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
     let (rd, wr) = tokio::io::split(stream);
     (Box::new(rd), Box::new(wr))
 }

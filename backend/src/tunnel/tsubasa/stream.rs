@@ -1,0 +1,2391 @@
+//! Striped 0-RTT reliable bidirectional stream multiplexer over Tsubasa datagrams.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, Notify};
+
+pub use super::crypto::{TYPE_DATA, TYPE_KEM, TYPE_STREAM};
+pub use super::fec::{TYPE_REPAIR, TYPE_SOURCE};
+
+use super::fec::{SlidingFecDecoder, SlidingFecEncoder};
+
+pub const TYPE_FRAG: u8 = 0x02;
+pub const TYPE_KEEPALIVE: u8 = 0x03;
+pub const TYPE_PROBE_REQ: u8 = 0x04;
+pub const TYPE_PROBE: u8 = 0x05;
+pub const TYPE_NACK: u8 = 0x0D;
+pub const FLAG_FIELDS: u8 = 0x80;
+pub const FLAG_WANT: u8 = 0x40;
+pub const FRAME_TYPE_MASK: u8 = 0x3F;
+
+pub const STREAM_RECV_WINDOW: u64 = 2 * 1024 * 1024;
+pub const CONN_RECV_WINDOW: u64 = 8 * 1024 * 1024;
+
+const ST_OPEN: u8 = 1;
+const ST_DATA: u8 = 2;
+const ST_FIN: u8 = 3;
+const ST_RST: u8 = 4;
+const ST_TALLY: u8 = 5;
+const ST_MAXDATA: u8 = 6;
+
+const ST_FLAG_FIN: u8 = 0x01;
+const TALLY_FLAG_FIN_SEEN: u8 = 0x01;
+const TALLY_FLAG_OPEN_NEEDED: u8 = 0x02;
+
+const SOURCE_OVERHEAD: usize = 5; // TYPE_SOURCE(1) + seq(4)
+const STREAM_DATA_HDR_LEN: usize = 16; // kind(1) + sid(4) + off(8) + flags(1) + len(2)
+const STREAM_OPEN_HDR_LEN: usize = 7; // kind(1) + sid(4) + addr_len(2)
+const STREAM_FIN_LEN: usize = 13; // kind(1) + sid(4) + off(8)
+const STREAM_RST_LEN: usize = 6; // kind(1) + sid(4) + code(1)
+const STREAM_MAXDATA_LEN: usize = 13; // kind(1) + sid(4) + max(8)
+const MIN_MAX_PAYLOAD: usize = 64;
+
+const FEC_ENCODER_WINDOW: usize = 16;
+const MAX_PENDING_TX: usize = 256;
+const MAX_DATAGRAM_QUEUE: usize = 512;
+const BASE_RTO_MS: u64 = 70;
+const MAX_RTO_MS: u64 = 350;
+const NACK_DELAY_MS: u64 = 35;
+const NACK_COOLDOWN_MS: u64 = 45;
+const NACK_RETX_COOLDOWN_MS: u64 = 35;
+const MAX_RETX_PER_TICK: usize = 64;
+const MAXDATA_REFRESH_MS: u64 = 200;
+const LOSS_REPORT_INTERVAL_MS: u64 = 100;
+const TALLY_EVERY_N_DATA: u32 = 4;
+const MAX_SACK_RANGES: usize = 32;
+
+struct SentChunk {
+    data: Vec<u8>,
+    last_sent_ms: Option<u64>,
+    retransmits: u32,
+}
+
+struct StreamState {
+    id: u32,
+    target_addr: String,
+    accepted: bool,
+    pending_open: bool,
+
+    // Outbound state
+    open_sent: bool,
+    open_acked: bool,
+    open_last_sent_ms: Option<u64>,
+    open_retransmits: u32,
+    next_write_offset: u64,
+    send_max_data: u64,
+    sent_chunks: BTreeMap<u64, SentChunk>,
+    fin_offset: Option<u64>,
+    fin_sent: bool,
+    fin_acked: bool,
+    fin_last_sent_ms: Option<u64>,
+    fin_retransmits: u32,
+    local_fin_sent: bool,
+    send_dropped: bool,
+    write_waker: Option<Waker>,
+
+    // Inbound state
+    recv_contiguous: u64,
+    highest_recv_offset: u64,
+    read_offset: u64,
+    credited_conn_offset: u64,
+    recv_max_data: u64,
+    recv_max_sent: u64,
+    max_data_last_sent_ms: Option<u64>,
+    ooo_chunks: BTreeMap<u64, Vec<u8>>,
+    read_ready: VecDeque<Vec<u8>>,
+    read_head_pos: usize,
+    recv_fin_offset: Option<u64>,
+    tally_dirty: bool,
+    data_since_tally: u32,
+    gap_first_seen: HashMap<u64, u64>,
+    nack_last_sent: HashMap<u64, u64>,
+    open_nack_last_sent_ms: Option<u64>,
+    recv_dropped: bool,
+    read_waker: Option<Waker>,
+
+    reset: bool,
+}
+
+impl StreamState {
+    fn new_local(id: u32, target_addr: String) -> Self {
+        Self {
+            id,
+            target_addr,
+            accepted: true,
+            pending_open: false,
+            open_sent: false,
+            open_acked: false,
+            open_last_sent_ms: None,
+            open_retransmits: 0,
+            next_write_offset: 0,
+            send_max_data: STREAM_RECV_WINDOW,
+            sent_chunks: BTreeMap::new(),
+            fin_offset: None,
+            fin_sent: false,
+            fin_acked: false,
+            fin_last_sent_ms: None,
+            fin_retransmits: 0,
+            local_fin_sent: false,
+            send_dropped: false,
+            write_waker: None,
+            recv_contiguous: 0,
+            highest_recv_offset: 0,
+            read_offset: 0,
+            credited_conn_offset: 0,
+            recv_max_data: STREAM_RECV_WINDOW,
+            recv_max_sent: STREAM_RECV_WINDOW,
+            max_data_last_sent_ms: None,
+            ooo_chunks: BTreeMap::new(),
+            read_ready: VecDeque::new(),
+            read_head_pos: 0,
+            recv_fin_offset: None,
+            tally_dirty: false,
+            data_since_tally: 0,
+            gap_first_seen: HashMap::new(),
+            nack_last_sent: HashMap::new(),
+            open_nack_last_sent_ms: None,
+            recv_dropped: false,
+            read_waker: None,
+            reset: false,
+        }
+    }
+
+    fn new_remote(id: u32, target_addr: String, pending_open: bool) -> Self {
+        let mut s = Self::new_local(id, target_addr);
+        s.accepted = false;
+        s.pending_open = pending_open;
+        s.open_sent = true;
+        s.open_acked = true;
+        s
+    }
+
+    fn can_reap(&self) -> bool {
+        self.accepted
+            && self.recv_dropped
+            && self.send_dropped
+            && self.sent_chunks.is_empty()
+            && (self.reset || self.fin_acked)
+    }
+
+    fn push_ooo(&mut self, mut offset: u64, mut bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Trim against preceding chunk.
+        if let Some((&prev_off, prev_buf)) = self.ooo_chunks.range(..=offset).next_back() {
+            let prev_end = prev_off.saturating_add(prev_buf.len() as u64);
+            if prev_end > offset {
+                let end = offset.saturating_add(bytes.len() as u64);
+                if prev_end >= end {
+                    return;
+                }
+                let trim = (prev_end - offset) as usize;
+                bytes.drain(..trim);
+                offset = prev_end;
+            }
+        }
+        // Resolve overlap with subsequent chunks.
+        let mut to_remove = Vec::new();
+        let my_end = offset.saturating_add(bytes.len() as u64);
+        for (&next_off, next_buf) in self.ooo_chunks.range(offset..) {
+            if next_off >= my_end {
+                break;
+            }
+            let next_end = next_off.saturating_add(next_buf.len() as u64);
+            if next_end <= my_end {
+                to_remove.push(next_off);
+            } else {
+                let keep = (next_off - offset) as usize;
+                bytes.truncate(keep);
+                break;
+            }
+        }
+        for k in to_remove {
+            self.ooo_chunks.remove(&k);
+        }
+        if !bytes.is_empty() {
+            self.ooo_chunks.insert(offset, bytes);
+        }
+    }
+
+    fn drain_contiguous(&mut self) -> bool {
+        let mut advanced = false;
+        while let Some((&start, _)) = self.ooo_chunks.first_key_value() {
+            if start > self.recv_contiguous {
+                break;
+            }
+            let mut chunk = self.ooo_chunks.remove(&start).unwrap();
+            if start < self.recv_contiguous {
+                let skip = (self.recv_contiguous - start) as usize;
+                if skip >= chunk.len() {
+                    continue;
+                }
+                chunk.drain(..skip);
+            }
+            self.recv_contiguous = self.recv_contiguous.saturating_add(chunk.len() as u64);
+            self.read_ready.push_back(chunk);
+            advanced = true;
+        }
+        if advanced {
+            let cont = self.recv_contiguous;
+            self.gap_first_seen.retain(|&s, _| s >= cont);
+            self.nack_last_sent.retain(|&s, _| s >= cont);
+        }
+        advanced
+    }
+
+    fn sack_ranges(&self, max_ranges: usize) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (&off, buf) in &self.ooo_chunks {
+            let end = off.saturating_add(buf.len() as u64);
+            if let Some(last) = out.last_mut() {
+                if off <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            if out.len() >= max_ranges {
+                break;
+            }
+            out.push((off, end));
+        }
+        out
+    }
+
+    fn missing_gaps(&self) -> Vec<(u64, u64)> {
+        let mut gaps = Vec::new();
+        let mut cursor = self.recv_contiguous;
+        for (start, end) in self.sack_ranges(MAX_SACK_RANGES) {
+            if start > cursor {
+                gaps.push((cursor, start));
+            }
+            cursor = cursor.max(end);
+        }
+        gaps
+    }
+
+    fn read_ready_is_empty(&self) -> bool {
+        self.read_ready.is_empty()
+    }
+
+    fn fin_reached(&self) -> bool {
+        self.recv_fin_offset
+            .is_some_and(|fin| self.recv_contiguous >= fin)
+    }
+
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) -> usize {
+        let mut copied = 0usize;
+        while buf.remaining() > 0 {
+            let Some(front) = self.read_ready.front() else {
+                break;
+            };
+            let avail = front.len() - self.read_head_pos;
+            let n = avail.min(buf.remaining());
+            buf.put_slice(&front[self.read_head_pos..self.read_head_pos + n]);
+            self.read_head_pos += n;
+            copied += n;
+            if self.read_head_pos >= front.len() {
+                self.read_ready.pop_front();
+                self.read_head_pos = 0;
+            }
+        }
+        if copied > 0 {
+            self.read_offset = self.read_offset.saturating_add(copied as u64);
+        }
+        copied
+    }
+
+    fn apply_tally(&mut self, cum_ack: u64, flags: u8, sacks: &[(u64, u64)]) {
+        if (flags & TALLY_FLAG_OPEN_NEEDED) == 0 {
+            self.open_acked = true;
+        }
+        if (flags & TALLY_FLAG_FIN_SEEN) != 0 && self.fin_offset.is_some() {
+            self.fin_acked = true;
+        }
+        let acked_keys: Vec<u64> = self
+            .sent_chunks
+            .iter()
+            .filter_map(|(&off, chunk)| {
+                let end = off.saturating_add(chunk.data.len() as u64);
+                if end <= cum_ack || sacks.iter().any(|&(s, e)| s <= off && end <= e) {
+                    Some(off)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in acked_keys {
+            self.sent_chunks.remove(&k);
+        }
+    }
+
+    fn credit_remaining_conn(&mut self) -> u64 {
+        let target = self.highest_recv_offset.max(self.read_offset);
+        let delta = target.saturating_sub(self.credited_conn_offset);
+        self.credited_conn_offset = target;
+        delta
+    }
+}
+
+struct MuxInner {
+    is_client: bool,
+    next_stream_id: u32,
+    max_payload: usize,
+    fec_enabled: bool,
+    fec_enc: SlidingFecEncoder,
+    fec_dec: SlidingFecDecoder,
+    peer_loss_rate: f64,
+
+    streams: HashMap<u32, StreamState>,
+    accept_queue: VecDeque<(u32, String)>,
+    datagram_queue: VecDeque<Vec<u8>>,
+    pending_tx: VecDeque<Vec<u8>>,
+
+    conn_sent_offset: u64,
+    conn_send_max_data: u64,
+    conn_read_offset: u64,
+    conn_recv_max_data: u64,
+    conn_recv_max_sent: u64,
+    conn_max_data_last_sent_ms: Option<u64>,
+
+    last_loss_report_ms: Option<u64>,
+    current_now_ms: Option<u64>,
+    closed: bool,
+}
+
+impl MuxInner {
+    fn source_budget(&self) -> usize {
+        if self.fec_enabled {
+            self.max_payload.saturating_sub(SOURCE_OVERHEAD).max(32)
+        } else {
+            self.max_payload.max(32)
+        }
+    }
+
+    fn emit_source_inner(&mut self, inner_frame: Vec<u8>) {
+        if self.fec_enabled {
+            let (src, repairs) = self.fec_enc.encode_source(&inner_frame);
+            self.pending_tx.push_back(src);
+            for r in repairs {
+                self.pending_tx.push_back(r);
+            }
+        } else {
+            self.pending_tx.push_back(inner_frame);
+        }
+    }
+
+    fn emit_control_frame(&mut self, frame: Vec<u8>) {
+        self.pending_tx.push_back(frame);
+    }
+
+    fn collect_wake_all(&mut self) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        for st in self.streams.values_mut() {
+            if let Some(w) = st.read_waker.take() {
+                wakers.push(w);
+            }
+            if let Some(w) = st.write_waker.take() {
+                wakers.push(w);
+            }
+        }
+        wakers
+    }
+
+    fn collect_write_wakers(&mut self) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        for st in self.streams.values_mut() {
+            if let Some(w) = st.write_waker.take() {
+                wakers.push(w);
+            }
+        }
+        wakers
+    }
+
+    fn reap_finished(&mut self) {
+        self.streams.retain(|_, st| !st.can_reap());
+    }
+
+    fn maybe_emit_conn_maxdata(&mut self, force: bool, now_ms: Option<u64>) {
+        let target = self.conn_read_offset.saturating_add(CONN_RECV_WINDOW);
+        let threshold = self.conn_recv_max_sent.saturating_add(CONN_RECV_WINDOW / 4);
+        let due_periodic = force
+            && now_ms.is_some_and(|now| {
+                self.conn_max_data_last_sent_ms
+                    .is_none_or(|last| now.saturating_sub(last) >= MAXDATA_REFRESH_MS)
+            });
+        if target >= threshold || due_periodic {
+            self.conn_recv_max_data = target;
+            self.conn_recv_max_sent = target;
+            self.conn_max_data_last_sent_ms = now_ms;
+            let mut frame = Vec::with_capacity(1 + STREAM_MAXDATA_LEN);
+            frame.push(TYPE_STREAM);
+            encode_maxdata(&mut frame, 0, target);
+            self.emit_control_frame(frame);
+        }
+    }
+
+    fn maybe_emit_stream_maxdata(&mut self, id: u32, force: bool, now_ms: Option<u64>) {
+        let mut emit_val = None;
+        if let Some(st) = self.streams.get_mut(&id) {
+            if st.reset || st.recv_dropped || st.pending_open {
+                return;
+            }
+            let target = st.read_offset.saturating_add(STREAM_RECV_WINDOW);
+            let threshold = st.recv_max_sent.saturating_add(STREAM_RECV_WINDOW / 4);
+            let due_periodic = force
+                && now_ms.is_some_and(|now| {
+                    st.max_data_last_sent_ms
+                        .is_none_or(|last| now.saturating_sub(last) >= MAXDATA_REFRESH_MS)
+                });
+            if target >= threshold || due_periodic {
+                st.recv_max_data = target;
+                st.recv_max_sent = target;
+                st.max_data_last_sent_ms = now_ms;
+                emit_val = Some(target);
+            }
+        }
+        if let Some(target) = emit_val {
+            let mut frame = Vec::with_capacity(1 + STREAM_MAXDATA_LEN);
+            frame.push(TYPE_STREAM);
+            encode_maxdata(&mut frame, id, target);
+            self.emit_control_frame(frame);
+        }
+    }
+
+    fn emit_tally_for_stream(&mut self, id: u32) {
+        let max_len = self.max_payload.max(MIN_MAX_PAYLOAD);
+        let max_sacks = max_len
+            .saturating_sub(1 + 1 + 4 + 8 + 1 + 1)
+            .checked_div(16)
+            .unwrap_or(0)
+            .min(MAX_SACK_RANGES);
+
+        let frame = {
+            let Some(st) = self.streams.get_mut(&id) else {
+                return;
+            };
+            st.tally_dirty = false;
+            st.data_since_tally = 0;
+            let mut flags = 0u8;
+            if st.recv_fin_offset.is_some() {
+                flags |= TALLY_FLAG_FIN_SEEN;
+            }
+            if st.pending_open {
+                flags |= TALLY_FLAG_OPEN_NEEDED;
+            }
+            let sacks = st.sack_ranges(max_sacks);
+            let mut frame = Vec::with_capacity(1 + 15 + sacks.len() * 16);
+            frame.push(TYPE_STREAM);
+            frame.push(ST_TALLY);
+            frame.extend_from_slice(&id.to_be_bytes());
+            frame.extend_from_slice(&st.recv_contiguous.to_be_bytes());
+            frame.push(flags);
+            frame.push(sacks.len() as u8);
+            for (s, e) in sacks {
+                frame.extend_from_slice(&s.to_be_bytes());
+                frame.extend_from_slice(&e.to_be_bytes());
+            }
+            frame
+        };
+        self.emit_control_frame(frame);
+    }
+
+    fn flush_stream_open(&mut self, id: u32) {
+        let frame = {
+            let Some(st) = self.streams.get_mut(&id) else {
+                return;
+            };
+            if st.open_sent {
+                return;
+            }
+            st.open_sent = true;
+            st.open_last_sent_ms = self.current_now_ms;
+            let mut frame = Vec::with_capacity(1 + STREAM_OPEN_HDR_LEN + st.target_addr.len());
+            frame.push(TYPE_STREAM);
+            encode_open(&mut frame, st.id, &st.target_addr);
+            frame
+        };
+        self.emit_source_inner(frame);
+    }
+
+    fn retransmit_open(&mut self, id: u32, now_ms: u64) {
+        let frame = {
+            let Some(st) = self.streams.get_mut(&id) else {
+                return;
+            };
+            if !st.open_sent || st.open_acked || st.reset {
+                return;
+            }
+            st.open_last_sent_ms = Some(now_ms);
+            st.open_retransmits = st.open_retransmits.saturating_add(1);
+            let mut frame = Vec::with_capacity(1 + STREAM_OPEN_HDR_LEN + st.target_addr.len());
+            frame.push(TYPE_STREAM);
+            encode_open(&mut frame, st.id, &st.target_addr);
+            frame
+        };
+        self.emit_source_inner(frame);
+    }
+
+    fn retransmit_fin(&mut self, id: u32, fin_off: u64, now_ms: u64) {
+        let frame = {
+            let Some(st) = self.streams.get_mut(&id) else {
+                return;
+            };
+            st.fin_last_sent_ms = Some(now_ms);
+            st.fin_retransmits = st.fin_retransmits.saturating_add(1);
+            let mut frame = Vec::with_capacity(1 + STREAM_FIN_LEN);
+            frame.push(TYPE_STREAM);
+            encode_fin(&mut frame, id, fin_off);
+            frame
+        };
+        self.emit_source_inner(frame);
+    }
+}
+
+fn encode_open(out: &mut Vec<u8>, id: u32, addr: &str) {
+    out.push(ST_OPEN);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+    out.extend_from_slice(addr.as_bytes());
+}
+
+fn encode_data(out: &mut Vec<u8>, id: u32, offset: u64, flags: u8, data: &[u8]) {
+    out.push(ST_DATA);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.push(flags);
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+fn encode_fin(out: &mut Vec<u8>, id: u32, final_offset: u64) {
+    out.push(ST_FIN);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&final_offset.to_be_bytes());
+}
+
+fn encode_rst(out: &mut Vec<u8>, id: u32, code: u8) {
+    out.push(ST_RST);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.push(code);
+}
+
+fn encode_maxdata(out: &mut Vec<u8>, id: u32, max_offset: u64) {
+    out.push(ST_MAXDATA);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&max_offset.to_be_bytes());
+}
+
+pub struct TsubasaStreamMux {
+    inner: Mutex<MuxInner>,
+    pkt_tx: mpsc::Sender<Vec<u8>>,
+    accept_notify: Notify,
+    datagram_notify: Notify,
+    tx_notify: Notify,
+    closed_flag: AtomicBool,
+    peer_loss_bits: AtomicU64,
+}
+
+impl TsubasaStreamMux {
+    pub fn new(is_client: bool, pkt_tx: mpsc::Sender<Vec<u8>>, max_payload: usize) -> Arc<Self> {
+        Self::new_with_fec(is_client, pkt_tx, max_payload, true)
+    }
+
+    pub fn new_with_fec(
+        is_client: bool,
+        pkt_tx: mpsc::Sender<Vec<u8>>,
+        max_payload: usize,
+        fec_enabled: bool,
+    ) -> Arc<Self> {
+        let initial_id = if is_client { 1 } else { 2 };
+        Arc::new(Self {
+            inner: Mutex::new(MuxInner {
+                is_client,
+                next_stream_id: initial_id,
+                max_payload: max_payload.max(MIN_MAX_PAYLOAD),
+                fec_enabled,
+                fec_enc: SlidingFecEncoder::new(fec_enabled, FEC_ENCODER_WINDOW),
+                fec_dec: SlidingFecDecoder::new(),
+                peer_loss_rate: 0.0,
+                streams: HashMap::new(),
+                accept_queue: VecDeque::new(),
+                datagram_queue: VecDeque::new(),
+                pending_tx: VecDeque::new(),
+                conn_sent_offset: 0,
+                conn_send_max_data: CONN_RECV_WINDOW,
+                conn_read_offset: 0,
+                conn_recv_max_data: CONN_RECV_WINDOW,
+                conn_recv_max_sent: CONN_RECV_WINDOW,
+                conn_max_data_last_sent_ms: None,
+                last_loss_report_ms: None,
+                current_now_ms: None,
+                closed: false,
+            }),
+            pkt_tx,
+            accept_notify: Notify::new(),
+            datagram_notify: Notify::new(),
+            tx_notify: Notify::new(),
+            closed_flag: AtomicBool::new(false),
+            peer_loss_bits: AtomicU64::new(0.0f64.to_bits()),
+        })
+    }
+
+    pub async fn open_stream(
+        self: &Arc<Self>,
+        target_addr: &str,
+    ) -> Result<TsubasaBidiStream, io::Error> {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "stream mux closed",
+            ));
+        }
+        let budget = inner.source_budget();
+        if target_addr.len() > u16::MAX as usize
+            || STREAM_OPEN_HDR_LEN + 1 + target_addr.len() > budget
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "target address exceeds stream frame payload limit",
+            ));
+        }
+        let id = inner.next_stream_id;
+        inner.next_stream_id = inner.next_stream_id.wrapping_add(2);
+        if inner.next_stream_id == 0 {
+            inner.next_stream_id = if inner.is_client { 1 } else { 2 };
+        }
+        inner
+            .streams
+            .insert(id, StreamState::new_local(id, target_addr.to_string()));
+        drop(inner);
+        Ok(self.make_bidi(id))
+    }
+
+    pub async fn accept_stream(self: &Arc<Self>) -> Result<(TsubasaBidiStream, String), io::Error> {
+        loop {
+            let notified = self.accept_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock();
+                if let Some((id, addr)) = inner.accept_queue.pop_front() {
+                    if let Some(st) = inner.streams.get_mut(&id) {
+                        st.accepted = true;
+                    }
+                    drop(inner);
+                    return Ok((self.make_bidi(id), addr));
+                }
+                if inner.closed {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "stream mux closed",
+                    ));
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn send_datagram(&self, payload: Vec<u8>) -> Result<(), io::Error> {
+        loop {
+            let notified = self.tx_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (wake_all, closed_now) = {
+                let mut inner = self.inner.lock();
+                if inner.closed {
+                    return Err(io::Error::new(
+                        ErrorKind::NotConnected,
+                        "stream mux closed",
+                    ));
+                }
+                let budget = inner.source_budget();
+                if 1 + payload.len() > budget {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "datagram exceeds max payload",
+                    ));
+                }
+                if inner.pending_tx.len() < MAX_PENDING_TX {
+                    let mut frame = Vec::with_capacity(1 + payload.len());
+                    frame.push(TYPE_DATA);
+                    frame.extend_from_slice(&payload);
+                    inner.emit_source_inner(frame);
+                    let res = self.drain_tx_locked(&mut inner);
+                    return if res.1 {
+                        Err(io::Error::new(ErrorKind::BrokenPipe, "packet channel closed"))
+                    } else {
+                        drop(inner);
+                        for w in res.0 {
+                            w.wake();
+                        }
+                        Ok(())
+                    };
+                }
+                self.drain_tx_locked(&mut inner)
+            };
+            for w in wake_all {
+                w.wake();
+            }
+            if closed_now {
+                self.notify_all_closed();
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "packet channel closed"));
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn recv_datagram(&self) -> Result<Vec<u8>, io::Error> {
+        loop {
+            let notified = self.datagram_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock();
+                if let Some(dg) = inner.datagram_queue.pop_front() {
+                    return Ok(dg);
+                }
+                if inner.closed {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "stream mux closed",
+                    ));
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn ingest_frame(&self, plain_frame: &[u8]) {
+        let Some(&first) = plain_frame.first() else {
+            return;
+        };
+        let ftype = first & FRAME_TYPE_MASK;
+        let mut wake_read = Vec::new();
+        let mut wake_write = Vec::new();
+        let mut notify_accept = false;
+        let mut notify_dg = false;
+        let closed_now;
+
+        {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return;
+            }
+            match ftype {
+                TYPE_SOURCE | TYPE_REPAIR => {
+                    let recovered = inner.fec_dec.ingest_frame(plain_frame);
+                    for (_, payload) in recovered {
+                        self.dispatch_inner_locked(
+                            &mut inner,
+                            &payload,
+                            &mut wake_read,
+                            &mut wake_write,
+                            &mut notify_accept,
+                            &mut notify_dg,
+                        );
+                    }
+                }
+                _ => {
+                    self.dispatch_inner_locked(
+                        &mut inner,
+                        plain_frame,
+                        &mut wake_read,
+                        &mut wake_write,
+                        &mut notify_accept,
+                        &mut notify_dg,
+                    );
+                }
+            }
+            inner.reap_finished();
+            let (tx_wakers, tx_closed) = self.drain_tx_locked(&mut inner);
+            wake_write.extend(tx_wakers);
+            closed_now = tx_closed;
+        }
+
+        for w in wake_read {
+            w.wake();
+        }
+        for w in wake_write {
+            w.wake();
+        }
+        if notify_accept {
+            self.accept_notify.notify_waiters();
+        }
+        if notify_dg {
+            self.datagram_notify.notify_waiters();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+    }
+
+    fn dispatch_inner_locked(
+        &self,
+        inner: &mut MuxInner,
+        frame: &[u8],
+        wake_read: &mut Vec<Waker>,
+        wake_write: &mut Vec<Waker>,
+        notify_accept: &mut bool,
+        notify_dg: &mut bool,
+    ) {
+        let Some(&first) = frame.first() else {
+            return;
+        };
+        match first & FRAME_TYPE_MASK {
+            TYPE_STREAM => {
+                self.ingest_stream_frame_locked(
+                    inner,
+                    &frame[1..],
+                    wake_read,
+                    wake_write,
+                    notify_accept,
+                );
+            }
+            TYPE_DATA => {
+                if inner.datagram_queue.len() >= MAX_DATAGRAM_QUEUE {
+                    inner.datagram_queue.pop_front();
+                }
+                inner.datagram_queue.push_back(frame[1..].to_vec());
+                *notify_dg = true;
+            }
+            TYPE_NACK => {
+                self.ingest_nack_locked(inner, &frame[1..]);
+            }
+            _ => {
+                // Keepalive / probe / KEM frames are handled outside the stream mux.
+            }
+        }
+    }
+
+    fn ingest_stream_frame_locked(
+        &self,
+        inner: &mut MuxInner,
+        mut buf: &[u8],
+        wake_read: &mut Vec<Waker>,
+        wake_write: &mut Vec<Waker>,
+        notify_accept: &mut bool,
+    ) {
+        while !buf.is_empty() {
+            let kind = buf[0];
+            buf = &buf[1..];
+            match kind {
+                ST_OPEN => {
+                    if buf.len() < 6 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let addr_len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+                    buf = &buf[6..];
+                    if buf.len() < addr_len {
+                        return;
+                    }
+                    let addr = String::from_utf8_lossy(&buf[..addr_len]).into_owned();
+                    buf = &buf[addr_len..];
+
+                    let should_queue = match inner.streams.get_mut(&id) {
+                        None => {
+                            inner
+                                .streams
+                                .insert(id, StreamState::new_remote(id, addr.clone(), false));
+                            if let Some(st) = inner.streams.get_mut(&id) {
+                                st.tally_dirty = true;
+                            }
+                            true
+                        }
+                        Some(st) if st.pending_open => {
+                            st.target_addr = addr.clone();
+                            st.pending_open = false;
+                            st.tally_dirty = true;
+                            true
+                        }
+                        Some(st) => {
+                            st.tally_dirty = true;
+                            false
+                        }
+                    };
+                    if should_queue {
+                        inner.accept_queue.push_back((id, addr));
+                        *notify_accept = true;
+                    }
+                    inner.emit_tally_for_stream(id);
+                }
+                ST_DATA => {
+                    if buf.len() < 15 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let offset = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+                    let flags = buf[12];
+                    let data_len = u16::from_be_bytes([buf[13], buf[14]]) as usize;
+                    buf = &buf[15..];
+                    if buf.len() < data_len {
+                        return;
+                    }
+                    let data = &buf[..data_len];
+                    buf = &buf[data_len..];
+
+                    let end = offset.saturating_add(data_len as u64);
+                    let mut should_tally = false;
+                    let mut conn_delta = 0u64;
+                    let mut created_remote = false;
+
+                    let st = inner.streams.entry(id).or_insert_with(|| {
+                        created_remote = true;
+                        StreamState::new_remote(id, String::new(), true)
+                    });
+                    if !created_remote && !st.pending_open {
+                        st.open_acked = true;
+                    }
+                    if st.reset || st.recv_dropped {
+                        st.highest_recv_offset = st.highest_recv_offset.max(end);
+                        conn_delta = st.credit_remaining_conn();
+                        should_tally = true;
+                    } else if end <= st.recv_max_data {
+                        if end > st.recv_contiguous {
+                            let trim = if offset < st.recv_contiguous {
+                                (st.recv_contiguous - offset) as usize
+                            } else {
+                                0
+                            };
+                            let adj_off = offset.saturating_add(trim as u64);
+                            st.push_ooo(adj_off, data[trim..].to_vec());
+                            if st.drain_contiguous() {
+                                if let Some(w) = st.read_waker.take() {
+                                    wake_read.push(w);
+                                }
+                            }
+                            if let Some(now) = inner.current_now_ms {
+                                for (gs, _) in st.missing_gaps() {
+                                    st.gap_first_seen.entry(gs).or_insert(now);
+                                }
+                            }
+                        }
+                        st.highest_recv_offset = st.highest_recv_offset.max(end);
+                        if (flags & ST_FLAG_FIN) != 0 {
+                            st.recv_fin_offset = Some(end);
+                            st.tally_dirty = true;
+                            if st.fin_reached() {
+                                if let Some(w) = st.read_waker.take() {
+                                    wake_read.push(w);
+                                }
+                            }
+                        }
+                        st.data_since_tally = st.data_since_tally.saturating_add(1);
+                        st.tally_dirty = true;
+                        if st.data_since_tally >= TALLY_EVERY_N_DATA || (flags & ST_FLAG_FIN) != 0 {
+                            should_tally = true;
+                        }
+                    } else {
+                        // Outside advertised receive window; request peer to slow down via tally.
+                        should_tally = true;
+                    }
+                    if conn_delta > 0 {
+                        inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                        let now = inner.current_now_ms;
+                        inner.maybe_emit_conn_maxdata(false, now);
+                    }
+                    if should_tally {
+                        inner.emit_tally_for_stream(id);
+                    }
+                }
+                ST_FIN => {
+                    if buf.len() < 12 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let final_off = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+                    buf = &buf[12..];
+
+                    let st = inner
+                        .streams
+                        .entry(id)
+                        .or_insert_with(|| StreamState::new_remote(id, String::new(), true));
+                    st.open_acked = true;
+                    st.recv_fin_offset = Some(final_off);
+                    st.tally_dirty = true;
+                    if st.fin_reached() {
+                        if let Some(w) = st.read_waker.take() {
+                            wake_read.push(w);
+                        }
+                    }
+                    inner.emit_tally_for_stream(id);
+                }
+                ST_RST => {
+                    if buf.len() < 5 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    buf = &buf[5..];
+                    if let Some(st) = inner.streams.get_mut(&id) {
+                        st.reset = true;
+                        st.open_acked = true;
+                        st.fin_acked = true;
+                        st.sent_chunks.clear();
+                        let delta = st.credit_remaining_conn();
+                        if let Some(w) = st.read_waker.take() {
+                            wake_read.push(w);
+                        }
+                        if let Some(w) = st.write_waker.take() {
+                            wake_write.push(w);
+                        }
+                        if delta > 0 {
+                            inner.conn_read_offset = inner.conn_read_offset.saturating_add(delta);
+                        }
+                    }
+                }
+                ST_TALLY => {
+                    if buf.len() < 14 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let cum_ack = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+                    let flags = buf[12];
+                    let sack_count = buf[13] as usize;
+                    buf = &buf[14..];
+                    if buf.len() < sack_count * 16 {
+                        return;
+                    }
+                    let mut sacks = Vec::with_capacity(sack_count);
+                    for _ in 0..sack_count {
+                        let s = u64::from_be_bytes(buf[..8].try_into().unwrap());
+                        let e = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+                        buf = &buf[16..];
+                        if e > s {
+                            sacks.push((s, e));
+                        }
+                    }
+                    if let Some(st) = inner.streams.get_mut(&id) {
+                        st.apply_tally(cum_ack, flags, &sacks);
+                    }
+                }
+                ST_MAXDATA => {
+                    if buf.len() < 12 {
+                        return;
+                    }
+                    let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let max_off = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+                    buf = &buf[12..];
+                    if id == 0 {
+                        if max_off > inner.conn_send_max_data {
+                            inner.conn_send_max_data = max_off;
+                            wake_write.extend(inner.collect_write_wakers());
+                        }
+                    } else if let Some(st) = inner.streams.get_mut(&id) {
+                        if max_off > st.send_max_data {
+                            st.send_max_data = max_off;
+                            if let Some(w) = st.write_waker.take() {
+                                wake_write.push(w);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ingest_nack_locked(&self, inner: &mut MuxInner, mut buf: &[u8]) {
+        if buf.len() < 3 {
+            return;
+        }
+        let loss_permille = u16::from_be_bytes([buf[0], buf[1]]).min(1000);
+        let nack_count = buf[2] as usize;
+        buf = &buf[3..];
+
+        let loss = (loss_permille as f64) / 1000.0;
+        inner.peer_loss_rate = loss;
+        self.peer_loss_bits.store(loss.to_bits(), Ordering::Relaxed);
+        inner.fec_enc.set_loss_rate(loss);
+
+        let now = inner.current_now_ms.unwrap_or(0);
+        let mut open_retx = Vec::new();
+        let mut data_retx: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+
+        for _ in 0..nack_count {
+            if buf.len() < 20 {
+                break;
+            }
+            let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let start = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+            let end = u64::from_be_bytes(buf[12..20].try_into().unwrap());
+            buf = &buf[20..];
+
+            if start == 0 && end == 0 {
+                open_retx.push(id);
+                continue;
+            }
+            if end <= start {
+                continue;
+            }
+            if let Some(st) = inner.streams.get_mut(&id) {
+                for (&off, chunk) in &mut st.sent_chunks {
+                    let c_end = off.saturating_add(chunk.data.len() as u64);
+                    if c_end <= start || off >= end {
+                        continue;
+                    }
+                    let due = chunk
+                        .last_sent_ms
+                        .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS);
+                    if due && data_retx.len() < MAX_RETX_PER_TICK {
+                        chunk.last_sent_ms = inner.current_now_ms;
+                        chunk.retransmits = chunk.retransmits.saturating_add(1);
+                        data_retx.push((id, off, chunk.data.clone()));
+                    }
+                }
+            }
+        }
+
+        for id in open_retx {
+            let due = inner.streams.get(&id).is_some_and(|st| {
+                st.open_sent
+                    && !st.open_acked
+                    && st
+                        .open_last_sent_ms
+                        .is_none_or(|t| now.saturating_sub(t) >= NACK_RETX_COOLDOWN_MS)
+            });
+            if due {
+                inner.retransmit_open(id, now);
+            }
+        }
+        for (id, off, data) in data_retx {
+            let mut frame = Vec::with_capacity(1 + STREAM_DATA_HDR_LEN + data.len());
+            frame.push(TYPE_STREAM);
+            encode_data(&mut frame, id, off, 0, &data);
+            inner.emit_source_inner(frame);
+        }
+    }
+
+    pub fn tick(&self, now_ms: u64) {
+        let mut wake_write = Vec::new();
+        let closed_now;
+
+        {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return;
+            }
+            inner.current_now_ms = Some(now_ms);
+
+            // Drain any already-queued packets first to free channel headroom.
+            let (w, c) = self.drain_tx_locked(&mut inner);
+            wake_write.extend(w);
+            if c {
+                closed_now = true;
+            } else {
+                let ids: Vec<u32> = inner.streams.keys().copied().collect();
+
+                // 1. Flush unsent OPEN frames (e.g. server-speaks-first streams).
+                let mut unsent_opens = Vec::new();
+                let mut retx_opens = Vec::new();
+                let mut retx_fins = Vec::new();
+                let mut retx_chunks: Vec<(u32, u64, Vec<u8>)> = Vec::new();
+                let mut dirty_tallies = Vec::new();
+                let mut nack_ranges: Vec<(u32, u64, u64)> = Vec::new();
+
+                for id in &ids {
+                    let Some(st) = inner.streams.get_mut(id) else {
+                        continue;
+                    };
+                    if !st.open_sent && !st.reset {
+                        unsent_opens.push(*id);
+                    } else if st.open_sent && !st.open_acked && !st.reset {
+                        match st.open_last_sent_ms {
+                            None => st.open_last_sent_ms = Some(now_ms),
+                            Some(last) => {
+                                let rto = (BASE_RTO_MS << st.open_retransmits.min(3))
+                                    .min(MAX_RTO_MS);
+                                if now_ms.saturating_sub(last) >= rto {
+                                    retx_opens.push(*id);
+                                }
+                            }
+                        }
+                    }
+
+                    // Initialize timestamps on chunks first written before any tick().
+                    let mut chunk_candidates = Vec::new();
+                    for (&off, chunk) in &mut st.sent_chunks {
+                        match chunk.last_sent_ms {
+                            None => chunk.last_sent_ms = Some(now_ms),
+                            Some(last) => {
+                                let rto =
+                                    (BASE_RTO_MS << chunk.retransmits.min(3)).min(MAX_RTO_MS);
+                                if now_ms.saturating_sub(last) >= rto {
+                                    chunk_candidates.push(off);
+                                }
+                            }
+                        }
+                    }
+                    for off in chunk_candidates {
+                        if retx_chunks.len() >= MAX_RETX_PER_TICK {
+                            break;
+                        }
+                        if let Some(chunk) = st.sent_chunks.get_mut(&off) {
+                            chunk.last_sent_ms = Some(now_ms);
+                            chunk.retransmits = chunk.retransmits.saturating_add(1);
+                            retx_chunks.push((*id, off, chunk.data.clone()));
+                        }
+                    }
+
+                    if let Some(fin_off) = st.fin_offset {
+                        if st.fin_sent && !st.fin_acked && !st.reset {
+                            match st.fin_last_sent_ms {
+                                None => st.fin_last_sent_ms = Some(now_ms),
+                                Some(last) => {
+                                    let rto = (BASE_RTO_MS << st.fin_retransmits.min(3))
+                                        .min(MAX_RTO_MS);
+                                    if now_ms.saturating_sub(last) >= rto {
+                                        retx_fins.push((*id, fin_off));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if st.tally_dirty {
+                        dirty_tallies.push(*id);
+                    }
+
+                    if st.pending_open {
+                        let due = st
+                            .open_nack_last_sent_ms
+                            .is_none_or(|t| now_ms.saturating_sub(t) >= NACK_COOLDOWN_MS);
+                        if due {
+                            st.open_nack_last_sent_ms = Some(now_ms);
+                            nack_ranges.push((*id, 0, 0));
+                        }
+                    }
+
+                    for (gs, ge) in st.missing_gaps() {
+                        let first_seen = *st.gap_first_seen.entry(gs).or_insert(now_ms);
+                        if now_ms.saturating_sub(first_seen) >= NACK_DELAY_MS {
+                            let due = st
+                                .nack_last_sent
+                                .get(&gs)
+                                .is_none_or(|&t| now_ms.saturating_sub(t) >= NACK_COOLDOWN_MS);
+                            if due {
+                                st.nack_last_sent.insert(gs, now_ms);
+                                nack_ranges.push((*id, gs, ge));
+                            }
+                        }
+                    }
+                }
+
+                for id in unsent_opens {
+                    inner.flush_stream_open(id);
+                }
+                for id in retx_opens {
+                    inner.retransmit_open(id, now_ms);
+                }
+                for (id, off, data) in retx_chunks {
+                    let mut frame = Vec::with_capacity(1 + STREAM_DATA_HDR_LEN + data.len());
+                    frame.push(TYPE_STREAM);
+                    encode_data(&mut frame, id, off, 0, &data);
+                    inner.emit_source_inner(frame);
+                }
+                for (id, fin_off) in retx_fins {
+                    inner.retransmit_fin(id, fin_off, now_ms);
+                }
+                for id in dirty_tallies {
+                    inner.emit_tally_for_stream(id);
+                }
+
+                if !ids.is_empty() {
+                    inner.maybe_emit_conn_maxdata(true, Some(now_ms));
+                    for id in ids {
+                        inner.maybe_emit_stream_maxdata(id, true, Some(now_ms));
+                    }
+                }
+
+                let send_loss_report = inner
+                    .last_loss_report_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= LOSS_REPORT_INTERVAL_MS);
+                if !nack_ranges.is_empty() || send_loss_report {
+                    inner.last_loss_report_ms = Some(now_ms);
+                    let loss = inner.fec_dec.observed_loss_rate();
+                    let loss_permille = (loss * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                    let max_nacks = inner
+                        .max_payload
+                        .saturating_sub(4)
+                        .checked_div(20)
+                        .unwrap_or(0)
+                        .min(nack_ranges.len());
+                    let mut frame = Vec::with_capacity(4 + max_nacks * 20);
+                    frame.push(TYPE_NACK);
+                    frame.extend_from_slice(&loss_permille.to_be_bytes());
+                    frame.push(max_nacks as u8);
+                    for (id, s, e) in nack_ranges.into_iter().take(max_nacks) {
+                        frame.extend_from_slice(&id.to_be_bytes());
+                        frame.extend_from_slice(&s.to_be_bytes());
+                        frame.extend_from_slice(&e.to_be_bytes());
+                    }
+                    inner.emit_control_frame(frame);
+                }
+
+                // Flush trailing FEC repairs so short flights and final chunks get protection.
+                let tail_repairs = inner.fec_enc.flush_repairs();
+                for r in tail_repairs {
+                    inner.pending_tx.push_back(r);
+                }
+
+                inner.reap_finished();
+                let (w2, c2) = self.drain_tx_locked(&mut inner);
+                wake_write.extend(w2);
+                closed_now = c2;
+            }
+        }
+
+        for w in wake_write {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+    }
+
+    pub fn close(&self) {
+        let wakers = {
+            let mut inner = self.inner.lock();
+            inner.closed = true;
+            self.closed_flag.store(true, Ordering::Release);
+            inner.collect_wake_all()
+        };
+        for w in wakers {
+            w.wake();
+        }
+        self.accept_notify.notify_waiters();
+        self.datagram_notify.notify_waiters();
+        self.tx_notify.notify_waiters();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.inner.lock().streams.len()
+    }
+
+    pub fn set_max_payload(&self, max_payload: usize) {
+        self.inner.lock().max_payload = max_payload.max(MIN_MAX_PAYLOAD);
+    }
+
+    pub fn set_fec_enabled(&self, enabled: bool) {
+        let mut inner = self.inner.lock();
+        inner.fec_enabled = enabled;
+        inner.fec_enc.set_enabled(enabled);
+    }
+
+    pub fn peer_loss_rate(&self) -> f64 {
+        f64::from_bits(self.peer_loss_bits.load(Ordering::Relaxed))
+    }
+
+    fn make_bidi(self: &Arc<Self>, id: u32) -> TsubasaBidiStream {
+        TsubasaBidiStream {
+            recv: TsubasaRecvStream {
+                mux: self.clone(),
+                id,
+                dropped: false,
+            },
+            send: TsubasaSendStream {
+                mux: self.clone(),
+                id,
+                dropped: false,
+            },
+        }
+    }
+
+    fn drain_tx_locked(&self, inner: &mut MuxInner) -> (Vec<Waker>, bool) {
+        let prev_len = inner.pending_tx.len();
+        let mut closed_now = false;
+        while let Some(pkt) = inner.pending_tx.pop_front() {
+            match self.pkt_tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                    inner.pending_tx.push_front(pkt);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    inner.closed = true;
+                    self.closed_flag.store(true, Ordering::Release);
+                    closed_now = true;
+                    break;
+                }
+            }
+        }
+        if closed_now {
+            return (inner.collect_wake_all(), true);
+        }
+        if prev_len >= MAX_PENDING_TX && inner.pending_tx.len() < MAX_PENDING_TX {
+            self.tx_notify.notify_waiters();
+            return (inner.collect_write_wakers(), false);
+        }
+        if inner.pending_tx.len() < MAX_PENDING_TX {
+            self.tx_notify.notify_waiters();
+        }
+        (Vec::new(), false)
+    }
+
+    fn notify_all_closed(&self) {
+        self.accept_notify.notify_waiters();
+        self.datagram_notify.notify_waiters();
+        self.tx_notify.notify_waiters();
+    }
+
+    fn poll_read_stream(
+        &self,
+        id: u32,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let (result, wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "stream mux closed",
+                )));
+            }
+
+            // Server-speaks-first safety: reading before any write immediately flushes OPEN.
+            let needs_open_flush = inner
+                .streams
+                .get(&id)
+                .is_some_and(|st| !st.open_sent && !st.reset);
+            if needs_open_flush {
+                inner.flush_stream_open(id);
+            }
+
+            let mut read_bytes = 0usize;
+            let poll_res;
+            let mut check_maxdata = false;
+
+            if let Some(st) = inner.streams.get_mut(&id) {
+                if !st.read_ready_is_empty() {
+                    read_bytes = st.read_into(buf);
+                    st.credited_conn_offset = st.credited_conn_offset.max(st.read_offset);
+                    check_maxdata = true;
+                    poll_res = Poll::Ready(Ok(()));
+                } else if st.reset {
+                    poll_res = Poll::Ready(Err(io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        "stream reset by peer",
+                    )));
+                } else if st.fin_reached() {
+                    poll_res = Poll::Ready(Ok(()));
+                } else {
+                    st.read_waker = Some(cx.waker().clone());
+                    poll_res = Poll::Pending;
+                }
+            } else {
+                poll_res = Poll::Ready(Ok(()));
+            }
+
+            if read_bytes > 0 {
+                inner.conn_read_offset = inner.conn_read_offset.saturating_add(read_bytes as u64);
+            }
+            if check_maxdata {
+                let now = inner.current_now_ms;
+                inner.maybe_emit_stream_maxdata(id, false, now);
+                inner.maybe_emit_conn_maxdata(false, now);
+            }
+            let (wakers, closed_now) = self.drain_tx_locked(&mut inner);
+            (poll_res, wakers, closed_now)
+        };
+
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+        result
+    }
+
+    fn poll_write_stream(
+        &self,
+        id: u32,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let (result, wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "stream mux closed",
+                )));
+            }
+            let (w0, c0) = self.drain_tx_locked(&mut inner);
+            if c0 {
+                for w in w0 {
+                    w.wake();
+                }
+                self.notify_all_closed();
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "packet channel closed",
+                )));
+            }
+
+            if inner.pending_tx.len() >= MAX_PENDING_TX {
+                if let Some(st) = inner.streams.get_mut(&id) {
+                    st.write_waker = Some(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+
+            let budget = inner.source_budget();
+            let now_ms = inner.current_now_ms;
+            let conn_avail = inner
+                .conn_send_max_data
+                .saturating_sub(inner.conn_sent_offset);
+
+            let (needs_separate_open, wrote, frame_to_emit) = {
+                let Some(st) = inner.streams.get_mut(&id) else {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "stream closed",
+                    )));
+                };
+                if st.reset {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        "stream reset by peer",
+                    )));
+                }
+                if st.local_fin_sent {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "stream write half closed",
+                    )));
+                }
+                let stream_avail = st.send_max_data.saturating_sub(st.next_write_offset);
+                let avail = stream_avail.min(conn_avail);
+                if avail == 0 {
+                    st.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+
+                let open_cost = if !st.open_sent {
+                    STREAM_OPEN_HDR_LEN + st.target_addr.len()
+                } else {
+                    0
+                };
+                let fixed = 1 + open_cost + STREAM_DATA_HDR_LEN;
+                if fixed >= budget {
+                    // Address + data header won't fit together; flush OPEN separately first.
+                    (true, 0usize, None)
+                } else {
+                    let take = buf.len().min(avail as usize).min(budget - fixed);
+                    let off = st.next_write_offset;
+                    st.next_write_offset = st.next_write_offset.saturating_add(take as u64);
+
+                    let mut frame = Vec::with_capacity(fixed + take);
+                    frame.push(TYPE_STREAM);
+                    if !st.open_sent {
+                        st.open_sent = true;
+                        st.open_last_sent_ms = now_ms;
+                        encode_open(&mut frame, st.id, &st.target_addr);
+                    }
+                    encode_data(&mut frame, st.id, off, 0, &buf[..take]);
+                    st.sent_chunks.insert(
+                        off,
+                        SentChunk {
+                            data: buf[..take].to_vec(),
+                            last_sent_ms: now_ms,
+                            retransmits: 0,
+                        },
+                    );
+                    (false, take, Some(frame))
+                }
+            };
+
+            if needs_separate_open {
+                inner.flush_stream_open(id);
+                let (mut w1, c1) = self.drain_tx_locked(&mut inner);
+                w1.extend(w0);
+                for w in w1 {
+                    w.wake();
+                }
+                if c1 {
+                    self.notify_all_closed();
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "packet channel closed",
+                    )));
+                }
+                // Re-poll immediately to write data now that OPEN is flushed.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            inner.conn_sent_offset = inner.conn_sent_offset.saturating_add(wrote as u64);
+            if let Some(frame) = frame_to_emit {
+                inner.emit_source_inner(frame);
+            }
+            let (mut w1, c1) = self.drain_tx_locked(&mut inner);
+            w1.extend(w0);
+            (Poll::Ready(Ok(wrote)), w1, c1)
+        };
+
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+        result
+    }
+
+    fn poll_flush_stream(&self) -> Poll<io::Result<()>> {
+        let (wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "stream mux closed",
+                )));
+            }
+            let tail = inner.fec_enc.flush_repairs();
+            for r in tail {
+                inner.pending_tx.push_back(r);
+            }
+            self.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+            return Poll::Ready(Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "packet channel closed",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn shutdown_stream_locked(&self, inner: &mut MuxInner, id: u32) {
+        let frame = {
+            let Some(st) = inner.streams.get_mut(&id) else {
+                return;
+            };
+            if st.local_fin_sent || st.reset {
+                return;
+            }
+            let fin_off = st.next_write_offset;
+            st.local_fin_sent = true;
+            st.fin_offset = Some(fin_off);
+            st.fin_sent = true;
+            st.fin_last_sent_ms = inner.current_now_ms;
+
+            let open_cost = if !st.open_sent {
+                STREAM_OPEN_HDR_LEN + st.target_addr.len()
+            } else {
+                0
+            };
+            let mut frame = Vec::with_capacity(1 + open_cost + STREAM_FIN_LEN);
+            frame.push(TYPE_STREAM);
+            if !st.open_sent {
+                st.open_sent = true;
+                st.open_last_sent_ms = inner.current_now_ms;
+                encode_open(&mut frame, st.id, &st.target_addr);
+            }
+            encode_fin(&mut frame, st.id, fin_off);
+            frame
+        };
+        inner.emit_source_inner(frame);
+        let tail = inner.fec_enc.flush_repairs();
+        for r in tail {
+            inner.pending_tx.push_back(r);
+        }
+    }
+
+    fn poll_shutdown_stream(&self, id: u32) -> Poll<io::Result<()>> {
+        let (wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return Poll::Ready(Ok(()));
+            }
+            self.shutdown_stream_locked(&mut inner, id);
+            self.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn drop_recv_half(&self, id: u32) {
+        let (wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            let mut conn_delta = 0u64;
+            if let Some(st) = inner.streams.get_mut(&id) {
+                st.recv_dropped = true;
+                st.read_waker = None;
+                st.read_ready.clear();
+                st.ooo_chunks.clear();
+                conn_delta = st.credit_remaining_conn();
+            }
+            if conn_delta > 0 {
+                inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                let now = inner.current_now_ms;
+                inner.maybe_emit_conn_maxdata(false, now);
+            }
+            inner.reap_finished();
+            self.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+    }
+
+    fn drop_send_half(&self, id: u32) {
+        let (wakers, closed_now) = {
+            let mut inner = self.inner.lock();
+            if !inner.closed {
+                self.shutdown_stream_locked(&mut inner, id);
+            }
+            if let Some(st) = inner.streams.get_mut(&id) {
+                st.send_dropped = true;
+                st.write_waker = None;
+            }
+            inner.reap_finished();
+            self.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.notify_all_closed();
+        }
+    }
+}
+
+pub struct TsubasaRecvStream {
+    mux: Arc<TsubasaStreamMux>,
+    id: u32,
+    dropped: bool,
+}
+
+impl Drop for TsubasaRecvStream {
+    fn drop(&mut self) {
+        if !self.dropped {
+            self.dropped = true;
+            self.mux.drop_recv_half(self.id);
+        }
+    }
+}
+
+pub struct TsubasaSendStream {
+    mux: Arc<TsubasaStreamMux>,
+    id: u32,
+    dropped: bool,
+}
+
+impl Drop for TsubasaSendStream {
+    fn drop(&mut self) {
+        if !self.dropped {
+            self.dropped = true;
+            self.mux.drop_send_half(self.id);
+        }
+    }
+}
+
+pub struct TsubasaBidiStream {
+    recv: TsubasaRecvStream,
+    send: TsubasaSendStream,
+}
+
+impl TsubasaBidiStream {
+    pub fn id(&self) -> u32 {
+        self.recv.id
+    }
+
+    pub fn into_split(self) -> (TsubasaRecvStream, TsubasaSendStream) {
+        (self.recv, self.send)
+    }
+
+    pub fn reset(&self) {
+        let (wakers, closed_now) = {
+            let mut inner = self.recv.mux.inner.lock();
+            let mut emit = None;
+            let mut delta = 0u64;
+            if let Some(st) = inner.streams.get_mut(&self.recv.id) {
+                if !st.reset {
+                    st.reset = true;
+                    st.fin_acked = true;
+                    st.sent_chunks.clear();
+                    delta = st.credit_remaining_conn();
+                    let mut frame = Vec::with_capacity(1 + STREAM_RST_LEN);
+                    frame.push(TYPE_STREAM);
+                    encode_rst(&mut frame, st.id, 1);
+                    emit = Some(frame);
+                }
+            }
+            if delta > 0 {
+                inner.conn_read_offset = inner.conn_read_offset.saturating_add(delta);
+            }
+            if let Some(frame) = emit {
+                inner.emit_source_inner(frame);
+            }
+            self.recv.mux.drain_tx_locked(&mut inner)
+        };
+        for w in wakers {
+            w.wake();
+        }
+        if closed_now {
+            self.recv.mux.notify_all_closed();
+        }
+    }
+}
+
+impl AsyncRead for TsubasaRecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.mux.poll_read_stream(self.id, cx, buf)
+    }
+}
+
+impl AsyncWrite for TsubasaSendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.mux.poll_write_stream(self.id, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.mux.poll_flush_stream()
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.mux.poll_shutdown_stream(self.id)
+    }
+}
+
+impl AsyncRead for TsubasaBidiStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.recv.mux.poll_read_stream(self.recv.id, cx, buf)
+    }
+}
+
+impl AsyncWrite for TsubasaBidiStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.send.mux.poll_write_stream(self.send.id, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.send.mux.poll_flush_stream()
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.send.mux.poll_shutdown_stream(self.send.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::split_box_stream;
+    use sha2::{Digest, Sha256};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn make_pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        let mut out = vec![0u8; len];
+        for b in out.iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s & 0xff) as u8;
+        }
+        out
+    }
+
+    /// Deterministic lossy + reordering forwarder:
+    /// - Drops 20% of packets overall, including deterministic 3-packet bursts.
+    /// - Reorders surviving packets uniformly across `0..=25ms`.
+    fn spawn_lossy_link(
+        mut rx: mpsc::Receiver<Vec<u8>>,
+        peer: Arc<TsubasaStreamMux>,
+        seed: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut rng = seed;
+            let mut pkt_idx: u64 = 0;
+            let mut burst_drop_remaining: u8 = 0;
+            let mut in_flight: BinaryHeap<Reverse<(tokio::time::Instant, u64, Vec<u8>)>> =
+                BinaryHeap::new();
+            let mut seq_tie: u64 = 0;
+            let mut closed = false;
+
+            loop {
+                let next_due = in_flight.peek().map(|Reverse((at, _, _))| *at);
+                tokio::select! {
+                    maybe_pkt = rx.recv(), if !closed => {
+                        match maybe_pkt {
+                            Some(pkt) => {
+                                pkt_idx += 1;
+                                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                let drop_pkt = if burst_drop_remaining > 0 {
+                                    burst_drop_remaining -= 1;
+                                    true
+                                } else if pkt_idx % 25 == 5 {
+                                    // 3 consecutive dropped packets every 25 packets (12%).
+                                    burst_drop_remaining = 2;
+                                    true
+                                } else {
+                                    // Plus ~9.1% single random drops -> ~20% total loss.
+                                    ((rng >> 32) % 1000) < 91
+                                };
+                                if drop_pkt {
+                                    continue;
+                                }
+                                let delay_ms = ((rng >> 48) % 26) as u64;
+                                seq_tie += 1;
+                                let due = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+                                in_flight.push(Reverse((due, seq_tie, pkt)));
+                            }
+                            None => {
+                                closed = true;
+                                if in_flight.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ = async {
+                        if let Some(at) = next_due {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        let now = tokio::time::Instant::now();
+                        while let Some(Reverse((at, _, _))) = in_flight.peek() {
+                            if *at <= now {
+                                let Reverse((_, _, pkt)) = in_flight.pop().unwrap();
+                                peer.ingest_frame(&pkt);
+                            } else {
+                                break;
+                            }
+                        }
+                        if closed && in_flight.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn spawn_ticker(mux: Arc<TsubasaStreamMux>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if mux.is_closed() {
+                    break;
+                }
+                mux.tick(start.elapsed().as_millis() as u64);
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn symmetric_0rtt_streams_and_1mib_transfer_under_20pct_loss() {
+        let (c_tx, c_rx) = mpsc::channel(512);
+        let (s_tx, s_rx) = mpsc::channel(512);
+
+        let client = TsubasaStreamMux::new(true, c_tx, 1200);
+        let server = TsubasaStreamMux::new(false, s_tx, 1200);
+
+        let c2s = spawn_lossy_link(c_rx, server.clone(), 0x1111_2222_3333_4444);
+        let s2c = spawn_lossy_link(s_rx, client.clone(), 0xAAAA_BBBB_CCCC_DDDD);
+        let c_tick = spawn_ticker(client.clone());
+        let s_tick = spawn_ticker(server.clone());
+
+        // Client opens odd stream 1 and server opens even stream 2 simultaneously.
+        let mut c_s1 = client.open_stream("127.0.0.1:1").await.unwrap();
+        let s_s2 = server.open_stream("127.0.0.1:8080").await.unwrap();
+        assert_eq!(c_s1.id(), 1);
+        assert_eq!(s_s2.id(), 2);
+
+        // Client writes first on stream 1 (0-RTT coalescing OPEN + DATA).
+        c_s1.write_all(b"ctrl-hello").await.unwrap();
+
+        let (mut s_s1, s_s1_addr) =
+            tokio::time::timeout(Duration::from_secs(5), server.accept_stream())
+                .await
+                .expect("server accept stream 1 timed out")
+                .unwrap();
+        let (c_s2, c_s2_addr) =
+            tokio::time::timeout(Duration::from_secs(5), client.accept_stream())
+                .await
+                .expect("client accept stream 2 timed out")
+                .unwrap();
+        assert_eq!(s_s1.id(), 1);
+        assert_eq!(s_s1_addr, "127.0.0.1:1");
+        assert_eq!(c_s2.id(), 2);
+        assert_eq!(c_s2_addr, "127.0.0.1:8080");
+
+        let mut hello = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(5), s_s1.read_exact(&mut hello))
+            .await
+            .expect("read ctrl-hello timed out")
+            .unwrap();
+        assert_eq!(&hello, b"ctrl-hello");
+
+        // Verify split_box_stream takes the zero-lock TsubasaBidiStream fast path.
+        let (mut c_s2_r, mut c_s2_w) = split_box_stream(Box::new(c_s2));
+        let (mut s_s2_r, mut s_s2_w) = s_s2.into_split();
+
+        let payload_c2s = make_pseudo_random(1024 * 1024, 0xDEAD_BEEF_1234_5678);
+        let payload_s2c = make_pseudo_random(1024 * 1024, 0xCAFE_BABE_8765_4321);
+        let hash_c2s: [u8; 32] = Sha256::digest(&payload_c2s).into();
+        let hash_s2c: [u8; 32] = Sha256::digest(&payload_s2c).into();
+
+        let payload_c2s_clone = payload_c2s.clone();
+        let payload_s2c_clone = payload_s2c.clone();
+
+        let res = tokio::time::timeout(Duration::from_secs(30), async move {
+            let cw = tokio::spawn(async move {
+                c_s2_w.write_all(&payload_c2s_clone).await.unwrap();
+                c_s2_w.shutdown().await.unwrap();
+            });
+            let sw = tokio::spawn(async move {
+                s_s2_w.write_all(&payload_s2c_clone).await.unwrap();
+                s_s2_w.shutdown().await.unwrap();
+            });
+            let cr = tokio::spawn(async move {
+                let mut got = Vec::with_capacity(1024 * 1024);
+                c_s2_r.read_to_end(&mut got).await.unwrap();
+                got
+            });
+            let sr = tokio::spawn(async move {
+                let mut got = Vec::with_capacity(1024 * 1024);
+                s_s2_r.read_to_end(&mut got).await.unwrap();
+                got
+            });
+            cw.await.unwrap();
+            sw.await.unwrap();
+            (cr.await.unwrap(), sr.await.unwrap())
+        })
+        .await
+        .expect("1 MiB bidirectional transfer timed out under 20% loss");
+
+        let got_s2c_hash: [u8; 32] = Sha256::digest(&res.0).into();
+        let got_c2s_hash: [u8; 32] = Sha256::digest(&res.1).into();
+        assert_eq!(res.0.len(), 1024 * 1024);
+        assert_eq!(res.1.len(), 1024 * 1024);
+        assert_eq!(got_s2c_hash, hash_s2c);
+        assert_eq!(got_c2s_hash, hash_c2s);
+
+        client.close();
+        server.close();
+        assert!(client.is_closed());
+        assert!(server.is_closed());
+        c_tick.abort();
+        s_tick.abort();
+        c2s.abort();
+        s2c.abort();
+    }
+
+    #[tokio::test]
+    async fn server_speaks_first_and_datagram_fec_and_close_wakeup() {
+        let (c_tx, mut c_rx) = mpsc::channel(64);
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let client = TsubasaStreamMux::new(true, c_tx, 1200);
+        let server = TsubasaStreamMux::new(false, s_tx, 1200);
+
+        let c_srv = server.clone();
+        let fwd_c = tokio::spawn(async move {
+            while let Some(pkt) = c_rx.recv().await {
+                c_srv.ingest_frame(&pkt);
+            }
+        });
+        let s_cli = client.clone();
+        let fwd_s = tokio::spawn(async move {
+            while let Some(pkt) = s_rx.recv().await {
+                s_cli.ingest_frame(&pkt);
+            }
+        });
+
+        // Client opens stream and immediately reads without writing (server-speaks-first banner).
+        let mut c_s = client.open_stream("127.0.0.1:22").await.unwrap();
+        let read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 11];
+            c_s.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+
+        let (mut s_s, target) =
+            tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
+                .await
+                .expect("accept_stream timed out for server-speaks-first")
+                .unwrap();
+        assert_eq!(target, "127.0.0.1:22");
+        s_s.write_all(b"SSH-2.0-OK!").await.unwrap();
+        let banner = tokio::time::timeout(Duration::from_secs(2), read_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&banner, b"SSH-2.0-OK!");
+
+        // Datagram send/recv round-trip.
+        client.send_datagram(b"udp-ping".to_vec()).await.unwrap();
+        let dg = tokio::time::timeout(Duration::from_secs(2), server.recv_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg, b"udp-ping");
+
+        // Close wakes pending accept_stream and recv_datagram.
+        let accept_wait = {
+            let srv = server.clone();
+            tokio::spawn(async move { srv.accept_stream().await })
+        };
+        let dg_wait = {
+            let srv = server.clone();
+            tokio::spawn(async move { srv.recv_datagram().await })
+        };
+        tokio::task::yield_now().await;
+        server.close();
+        assert!(accept_wait.await.unwrap().is_err());
+        assert!(dg_wait.await.unwrap().is_err());
+
+        client.close();
+        fwd_c.abort();
+        fwd_s.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_coalescing_and_dropped_open_recovery_and_datagram_fec() {
+        let (c_tx, mut c_rx) = mpsc::channel(64);
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let client = TsubasaStreamMux::new(true, c_tx, 1200);
+        let server = TsubasaStreamMux::new(false, s_tx, 1200);
+
+        // 1. Verify OPEN + first DATA coalesce into a single packet.
+        let mut s1 = client.open_stream("127.0.0.1:443").await.unwrap();
+        s1.write_all(b"coalesced-0rtt").await.unwrap();
+        let first_pkt = c_rx.recv().await.expect("expected single coalesced packet");
+        assert_eq!(first_pkt[0] & FRAME_TYPE_MASK, TYPE_SOURCE);
+        assert_eq!(first_pkt[SOURCE_OVERHEAD] & FRAME_TYPE_MASK, TYPE_STREAM);
+        assert_eq!(first_pkt[SOURCE_OVERHEAD + 1], ST_OPEN);
+        let addr_len = u16::from_be_bytes([
+            first_pkt[SOURCE_OVERHEAD + 6],
+            first_pkt[SOURCE_OVERHEAD + 7],
+        ]) as usize;
+        assert_eq!(
+            first_pkt[SOURCE_OVERHEAD + 8 + addr_len],
+            ST_DATA,
+            "ST_DATA must follow ST_OPEN in the same 0-RTT packet"
+        );
+
+        // 2. Drop first packet (containing ST_OPEN), deliver second chunk first,
+        //    then verify NACK(id, 0, 0) triggers OPEN retransmit and zero data is lost.
+        s1.write_all(b"-second").await.unwrap();
+        let second_pkt = c_rx.recv().await.expect("expected second packet");
+        server.ingest_frame(&second_pkt);
+        server.tick(100);
+        while let Ok(pkt) = s_rx.try_recv() {
+            client.ingest_frame(&pkt);
+        }
+        client.tick(100);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+        // Trigger RTO retransmit of OPEN if NACK didn't fire yet.
+        client.tick(200);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+        let (mut srv_s1, addr) =
+            tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(addr, "127.0.0.1:443");
+        // Retransmit first chunk via RTO/FEC.
+        client.tick(300);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+        let mut got = [0u8; 21];
+        tokio::time::timeout(Duration::from_secs(2), srv_s1.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"coalesced-0rtt-second");
+
+        // 3. Datagram FEC recovery: drop TYPE_SOURCE datagram, deliver TYPE_REPAIR only.
+        client.send_datagram(b"fec-protected-udp".to_vec()).await.unwrap();
+        let dropped_dg_src = c_rx.recv().await.unwrap();
+        assert_eq!(dropped_dg_src[0] & FRAME_TYPE_MASK, TYPE_SOURCE);
+        client.tick(350);
+        let mut repair_delivered = false;
+        while let Ok(pkt) = c_rx.try_recv() {
+            if (pkt[0] & FRAME_TYPE_MASK) == TYPE_REPAIR {
+                repair_delivered = true;
+            }
+            server.ingest_frame(&pkt);
+        }
+        assert!(repair_delivered, "expected trailing FEC repair for datagram");
+        let dg = tokio::time::timeout(Duration::from_secs(2), server.recv_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg, b"fec-protected-udp");
+
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn dropped_open_without_fec_still_recovers_via_tally_and_nack() {
+        let (c_tx, mut c_rx) = mpsc::channel(64);
+        let (s_tx, mut s_rx) = mpsc::channel(64);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1200, false);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
+
+        let mut s1 = client.open_stream("127.0.0.1:9443").await.unwrap();
+        s1.write_all(b"part1-").await.unwrap();
+        s1.write_all(b"part2").await.unwrap();
+        // Drop packet 1 (ST_OPEN + "part1-"), deliver only packet 2 ("part2").
+        let _dropped = c_rx.recv().await.unwrap();
+        let pkt2 = c_rx.recv().await.unwrap();
+        server.ingest_frame(&pkt2);
+
+        // Server sends ST_TALLY (with TALLY_FLAG_OPEN_NEEDED) + NACK(1, 0, 0).
+        server.tick(100);
+        while let Ok(pkt) = s_rx.try_recv() {
+            client.ingest_frame(&pkt);
+        }
+        // Client must NOT mark open_acked from pending_open tally, and must retransmit ST_OPEN.
+        client.tick(100);
+        client.tick(200);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+
+        let (mut srv_s1, addr) =
+            tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
+                .await
+                .expect("ST_OPEN retransmit failed without FEC")
+                .unwrap();
+        assert_eq!(addr, "127.0.0.1:9443");
+
+        // Trigger RTO/NACK retransmit of "part1-".
+        server.tick(250);
+        while let Ok(pkt) = s_rx.try_recv() {
+            client.ingest_frame(&pkt);
+        }
+        client.tick(300);
+        while let Ok(pkt) = c_rx.try_recv() {
+            server.ingest_frame(&pkt);
+        }
+
+        let mut buf = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(2), srv_s1.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"part1-part2");
+
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn maxdata_flow_control_advances_past_2mib_stream_window() {
+        let (c_tx, mut c_rx) = mpsc::channel(256);
+        let (s_tx, mut s_rx) = mpsc::channel(256);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1200, false);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
+
+        let srv_in = server.clone();
+        let fwd_c = tokio::spawn(async move {
+            while let Some(pkt) = c_rx.recv().await {
+                srv_in.ingest_frame(&pkt);
+            }
+        });
+        let cli_in = client.clone();
+        let fwd_s = tokio::spawn(async move {
+            while let Some(pkt) = s_rx.recv().await {
+                cli_in.ingest_frame(&pkt);
+            }
+        });
+        let c_tick = spawn_ticker(client.clone());
+        let s_tick = spawn_ticker(server.clone());
+
+        let total = (2 * 1024 * 1024) + (512 * 1024);
+        let payload = make_pseudo_random(total, 0x9988_7766_5544_3322);
+        let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
+
+        let mut c_s = client.open_stream("127.0.0.1:80").await.unwrap();
+        let writer = tokio::spawn(async move {
+            c_s.write_all(&payload).await.unwrap();
+            c_s.shutdown().await.unwrap();
+        });
+        let (mut s_s, _) = tokio::time::timeout(Duration::from_secs(5), server.accept_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut received = Vec::with_capacity(total);
+        tokio::time::timeout(Duration::from_secs(10), s_s.read_to_end(&mut received))
+            .await
+            .expect("2.5 MiB transfer stalled at flow-control window")
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(received.len(), total);
+        let got_hash: [u8; 32] = Sha256::digest(&received).into();
+        assert_eq!(got_hash, expected_hash);
+
+        client.close();
+        server.close();
+        c_tick.abort();
+        s_tick.abort();
+        fwd_c.abort();
+        fwd_s.abort();
+    }
+}
