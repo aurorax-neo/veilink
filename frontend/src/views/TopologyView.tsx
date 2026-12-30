@@ -16,29 +16,40 @@ import {
 import { useConsole } from '../context/ConsoleContext'
 import {
   attentionReasons,
+  effectiveIngressId,
+  effectiveMappingHops,
   effectiveServerTunnels,
   endpoint,
   formatBytes,
   hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
+  mappingApplyFailed,
+  mappingHasHopEdge,
   mappingLinked,
+  mappingNodeChain,
+  mappingRouteMode,
+  mappingUpgradeRequired,
+  nodeHasInbound,
   nodeMatchesProtocol,
+  nodeName,
+  nodeRouteBreakdown,
   presence,
   revisionState,
   serverNowMs,
   tunnelCompactBadges,
+  type Tone,
 } from '../format'
 import { buildTopologyLayout, computeFitTransform } from '../lib/topologyLayout'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
-import type { Mapping, Node } from '../types'
+import type { Mapping, MappingHopStatus, Node } from '../types'
 import {
   TopologyCanvas,
   type TopologyContextMenuRequest,
   type TopologySelection,
   type TopologyZoomCommand,
 } from '../components/TopologyCanvas'
-import { Badge, EmptyState, Tooltip } from '../components/ui/Badge'
+import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
 import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
 import { DetailModal } from '../components/ui/Overlays'
 import { SkeletonTopology } from '../components/ui/Skeleton'
@@ -148,58 +159,63 @@ export function TopologyView() {
     const q = query.trim().toLowerCase()
     const activeNodes = nodes.filter((n) => !n.revoked)
 
-    const eligibleServers = activeNodes.filter((n) => {
-      if (n.role !== 'server') return false
-      if (!nodeMatchesProtocol(n, protocolFilter)) return false
+    const statusEligible = activeNodes.filter((n) => {
       if (statusFilter === 'abnormal' && !isNodeAbnormal(n)) return false
       if (statusFilter === 'ready' && isNodeAbnormal(n)) return false
       return true
     })
+    const statusEligibleIds = new Set(statusEligible.map((n) => n.id))
 
-    const eligibleServerIds = new Set(eligibleServers.map((s) => s.id))
-    const eligibleClients = activeNodes.filter((n) => {
-      if (n.role !== 'client') return false
-      if (statusFilter === 'abnormal' && !isNodeAbnormal(n)) return false
-      if (statusFilter === 'ready' && isNodeAbnormal(n)) return false
-      if (protocolFilter) {
-        const linked = mappings.some((m) => m.client_id === n.id && eligibleServerIds.has(m.server_id))
-        if (!linked) return false
+    let eligibleIds: Set<string>
+    if (!protocolFilter) {
+      eligibleIds = statusEligibleIds
+    } else {
+      const protoIds = new Set(
+        statusEligible.filter((n) => nodeMatchesProtocol(n, protocolFilter)).map((n) => n.id),
+      )
+      eligibleIds = new Set(protoIds)
+      for (const m of mappings) {
+        const chain = mappingNodeChain(m)
+        if (chain.some((id) => protoIds.has(id))) {
+          for (const id of chain) {
+            if (statusEligibleIds.has(id)) eligibleIds.add(id)
+          }
+        }
       }
-      return true
-    })
+    }
 
-    const eligibleIds = new Set([...eligibleServers.map((n) => n.id), ...eligibleClients.map((n) => n.id)])
     let keepIds: Set<string>
-
     if (!q) {
       keepIds = eligibleIds
     } else {
       keepIds = new Set<string>()
-      for (const n of eligibleServers) {
-        if ([n.name, n.id, n.address].join(' ').toLowerCase().includes(q)) keepIds.add(n.id)
+      for (const n of statusEligible) {
+        if (!eligibleIds.has(n.id)) continue
+        if ([n.name, n.id, n.address].join(' ').toLowerCase().includes(q)) {
+          keepIds.add(n.id)
+        }
       }
-      for (const n of eligibleClients) {
-        if ([n.name, n.id].join(' ').toLowerCase().includes(q)) keepIds.add(n.id)
-      }
-      // Expand query matches along mappings strictly within active status/protocol filters
       const seedIds = new Set(keepIds)
       for (const m of mappings) {
-        const serverEligible = eligibleIds.has(m.server_id)
-        const clientEligible = eligibleIds.has(m.client_id)
+        const chain = mappingNodeChain(m)
         const nameHit = m.name.toLowerCase().includes(q)
-        if (nameHit) {
-          if (serverEligible) keepIds.add(m.server_id)
-          if (clientEligible) keepIds.add(m.client_id)
-        } else if (seedIds.has(m.server_id) && clientEligible) {
-          keepIds.add(m.client_id)
-        } else if (seedIds.has(m.client_id) && serverEligible) {
-          keepIds.add(m.server_id)
+        const nodeHit = chain.some((id) => seedIds.has(id))
+        if (nameHit || nodeHit) {
+          for (const id of chain) {
+            if (eligibleIds.has(id)) keepIds.add(id)
+          }
         }
       }
     }
 
     const finalNodes = activeNodes.filter((n) => keepIds.has(n.id))
-    const finalMappings = mappings.filter((m) => keepIds.has(m.server_id) && keepIds.has(m.client_id))
+    const finalMappings = mappings.filter((m) => {
+      const chain = mappingNodeChain(m)
+      for (let i = 0; i < chain.length - 1; i++) {
+        if (keepIds.has(chain[i]) && keepIds.has(chain[i + 1])) return true
+      }
+      return false
+    })
     return { nodes: finalNodes, mappings: finalMappings }
   }, [nodes, mappings, query, statusFilter, protocolFilter, isNodeAbnormal])
 
@@ -207,17 +223,17 @@ export function TopologyView() {
     const raw = inspectId.trim()
     if (!raw) return null
     if (raw.startsWith('edge:')) {
-      const [serverId, clientId] = raw.slice(5).split('->')
-      if (!serverId || !clientId) return null
-      const srv = nodes.find((n) => !n.revoked && n.id === serverId)
-      const cli = nodes.find((n) => !n.revoked && n.id === clientId)
-      const hasEdge = mappings.some((m) => m.server_id === serverId && m.client_id === clientId)
-      if (!srv || !cli || !hasEdge) return null
+      const [fromId, toId] = raw.slice(5).split('->')
+      if (!fromId || !toId) return null
+      const fromNode = nodes.find((n) => !n.revoked && n.id === fromId)
+      const toNode = nodes.find((n) => !n.revoked && n.id === toId)
+      const hasEdge = mappings.some((m) => mappingHasHopEdge(m, fromId, toId))
+      if (!fromNode || !toNode || !hasEdge) return null
       return {
         kind: 'edge',
-        serverId,
-        clientId,
-        label: `${srv.name} → ${cli.name}`,
+        serverId: fromId,
+        clientId: toId,
+        label: `${fromNode.name} → ${toNode.name}`,
       }
     }
     const found = nodes.find((n) => !n.revoked && n.id === raw)
@@ -241,15 +257,15 @@ export function TopologyView() {
     }
   }, [loaded, inspectId, inspectedSelection, setInspectId])
 
-  // Clear stale selection bar when active filters exclude the selected node or edge
+  // Clear stale selection when active filters exclude the selected node or edge
   useEffect(() => {
     if (!loaded || !selection) return
     if (selection.kind === 'node') {
       if (!filteredData.nodes.some((n) => n.id === selection.nodeId)) {
         setSelection(null)
       }
-    } else if (selection.kind === 'edge') {
-      if (!filteredData.mappings.some((m) => m.server_id === selection.serverId && m.client_id === selection.clientId)) {
+    } else if (selection.kind === 'edge' && selection.serverId && selection.clientId) {
+      if (!filteredData.mappings.some((m) => mappingHasHopEdge(m, selection.serverId!, selection.clientId!))) {
         setSelection(null)
       }
     }
@@ -354,10 +370,10 @@ export function TopologyView() {
     (target: TopologySelection | null): Mapping[] => {
       if (!target) return []
       if (target.kind === 'edge' && target.serverId && target.clientId) {
-        return mappings.filter((m) => m.server_id === target.serverId && m.client_id === target.clientId)
+        return mappings.filter((m) => mappingHasHopEdge(m, target.serverId!, target.clientId!))
       }
       if (target.kind === 'node' && target.nodeId) {
-        return mappings.filter((m) => m.server_id === target.nodeId || m.client_id === target.nodeId)
+        return mappings.filter((m) => mappingNodeChain(m).includes(target.nodeId!))
       }
       return []
     },
@@ -366,6 +382,28 @@ export function TopologyView() {
 
   const contextMappings = useMemo(() => mappingsForSelection(contextTarget), [mappingsForSelection, contextTarget])
   const detailMappings = useMemo(() => mappingsForSelection(activeDetailSelection), [mappingsForSelection, activeDetailSelection])
+
+  const hopStatusBadge = useCallback(
+    (h: MappingHopStatus): { text: string; tone: Tone } => {
+      if (h.reason === 'upgrade_required') return { text: dict.proxies.upgradeRequired, tone: 'bad' }
+      if (h.reason === 'apply_failed') return { text: dict.dashboard.mapApplyFailed, tone: 'bad' }
+      if (h.linked) return { text: dict.topology.statusLinked, tone: 'good' }
+      if (h.reason === 'offline_exported') return { text: dict.common.standalone, tone: 'info' }
+      if (h.reason === 'disabled') return { text: dict.common.disabled, tone: 'neutral' }
+      return { text: dict.topology.statusPending, tone: 'warn' }
+    },
+    [dict],
+  )
+
+  const routeModeBadge = useCallback(
+    (m: Mapping): { text: string; tone: Tone } => {
+      const mode = mappingRouteMode(m, nodes)
+      if (mode === 'multihop') return { text: dict.proxies.modeMultihop, tone: 'info' }
+      if (mode === 'forward') return { text: dict.proxies.modeForward, tone: 'accent' }
+      return { text: dict.proxies.modeReverse, tone: 'neutral' }
+    },
+    [nodes, dict],
+  )
 
   const counts = useMemo(() => {
     const active = nodes.filter((n) => !n.revoked)
@@ -391,22 +429,24 @@ export function TopologyView() {
   const detailKicker =
     activeDetailSelection?.kind === 'edge'
       ? dict.topology.edgeDetailKicker
-      : detailNode?.role === 'server'
-        ? dict.topology.serverDetailKicker
-        : detailNode?.role === 'client'
-          ? dict.topology.clientDetailKicker
-          : ''
+      : detailNode
+        ? nodeHasInbound(detailNode)
+          ? dict.topology.serverDetailKicker
+          : dict.topology.clientDetailKicker
+        : ''
+
+  const anyDetailUpgradeRequired = detailMappings.some((m) => m.enabled && mappingUpgradeRequired(mappingStatuses[m.id]))
 
   return (
     <div className="topology-page">
       <PageHeaderActions>
-        <button type="button" className="btn btn-sm btn-soft" onClick={() => navigate('proxies')}>
+        <button type="button" className="btn btn-sm domain-switcher-fallback" onClick={() => navigate('proxies')}>
           <ArrowLeftRight size={14} />
           <span>{dict.pages.proxies.title}</span>
         </button>
-        <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('servers')}>
+        <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('nodes', { create: true })}>
           <Plus size={14} />
-          <span>{dict.nodes.newServer}</span>
+          <span>{dict.nodes.newNode}</span>
         </button>
       </PageHeaderActions>
 
@@ -476,7 +516,7 @@ export function TopologyView() {
           </button>
           <button
             type="button"
-            className="btn btn-sm btn-soft"
+            className="btn btn-sm btn-ghost"
             onClick={() => dispatchZoom('fit')}
           >
             <Maximize2 size={13} />
@@ -502,8 +542,12 @@ export function TopologyView() {
             zoomCommand={zoomCmd}
             onScaleChange={setScale}
             labels={{
-              serversHeader: dict.pages.servers.title,
-              clientsHeader: dict.pages.clients.title,
+              serversHeader: dict.dashboard.inboundPeersTitle,
+              clientsHeader: dict.dashboard.outboundPeersTitle,
+              ingressLayerHeader: dict.topology.ingressLayerHeader,
+              relayLayerHeader: dict.topology.relayLayerHeader,
+              egressLayerHeader: dict.topology.egressLayerHeader,
+              pureOutboundBadge: dict.nodes.pureOutboundBadge,
               isolatedSection: dict.topology.isolatedSection,
               healthyGroup: dict.topology.healthyGroup,
               standalone: dict.common.standalone,
@@ -520,8 +564,8 @@ export function TopologyView() {
             description={counts.total === 0 ? dict.topology.emptyDesc : dict.topology.noMatchDesc}
             action={
               counts.total === 0 ? (
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('servers')}>
-                  {dict.nodes.newServer}
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('nodes', { create: true })}>
+                  {dict.nodes.newNode}
                 </button>
               ) : (
                 <button
@@ -590,7 +634,7 @@ export function TopologyView() {
                     onClick={() => {
                       const target = contextNode
                       closeContextMenu()
-                      navigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
+                      navigate('nodes', { inspect: target.id })
                     }}
                   >
                     <ArrowRight size={14} className="rtl-flip" />
@@ -675,7 +719,7 @@ export function TopologyView() {
           document.body,
         )}
 
-      {/* Centered DetailModal for selected node or edge */}
+      {/* Centered DetailModal for selected peer node or directed hop edge */}
       <DetailModal
         open={detailOpen}
         onClose={closeDetail}
@@ -694,7 +738,7 @@ export function TopologyView() {
                   className="btn btn-sm btn-primary"
                   onClick={() => {
                     const target = detailNode
-                    navigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
+                    navigate('nodes', { inspect: target.id })
                   }}
                 >
                   <span>{dict.topology.manageNode}</span>
@@ -716,40 +760,58 @@ export function TopologyView() {
           ) : undefined
         }
       >
-        {detailNode && (
-          <div className="inspector-card" style={{ padding: 14 }}>
-            <div className="kv-list">
-              <div className="kv-row">
-                <span className="cell-sub">{dict.topology.labelStatus}</span>
-                <Badge text={presence(detailNode, renderNow).text} tone={presence(detailNode, renderNow).tone} dot />
-              </div>
-              <div className="kv-row">
-                <span className="cell-sub">{dict.topology.labelRevision}</span>
-                <Badge text={revisionState(detailNode).text} tone={revisionState(detailNode).tone} />
-              </div>
-              {detailNode.address && (
+        {anyDetailUpgradeRequired && (
+          <Alert tone="bad">{dict.proxies.upgradeRequired}</Alert>
+        )}
+
+        {detailNode && (() => {
+          const bd = nodeRouteBreakdown(detailNode.id, mappings)
+          return (
+            <div className="inspector-card" style={{ padding: 14 }}>
+              <div className="kv-list">
                 <div className="kv-row">
-                  <span className="cell-sub">{dict.topology.labelEndpoint}</span>
-                  <code className="mono ltr-force">{endpoint(detailNode.address, detailNode.port)}</code>
+                  <span className="cell-sub">{dict.topology.labelStatus}</span>
+                  <Badge text={presence(detailNode, renderNow).text} tone={presence(detailNode, renderNow).tone} dot />
                 </div>
-              )}
-              {detailNode.role === 'server' && (
+                <div className="kv-row">
+                  <span className="cell-sub">{dict.topology.labelRevision}</span>
+                  <Badge text={revisionState(detailNode).text} tone={revisionState(detailNode).tone} />
+                </div>
+                <div className="kv-row">
+                  <span className="cell-sub">{dict.nodes.colRoutes}</span>
+                  <span className="tabular">
+                    {dict.nodes.routeParticipation
+                      .replace('{in}', String(bd.ingress))
+                      .replace('{relay}', String(bd.relay))
+                      .replace('{out}', String(bd.egress))}
+                  </span>
+                </div>
+                {detailNode.address && (
+                  <div className="kv-row">
+                    <span className="cell-sub">{dict.topology.labelEndpoint}</span>
+                    <code className="mono ltr-force">{endpoint(detailNode.address, detailNode.port)}</code>
+                  </div>
+                )}
                 <div className="kv-row">
                   <span className="cell-sub">{dict.topology.labelStack}</span>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                    {effectiveServerTunnels(detailNode)
-                      .filter((e) => e.enabled)
-                      .flatMap((e) =>
-                        tunnelCompactBadges(e.tunnel).map((b, i) => (
-                          <Badge key={`${e.id}-${b.text}-${i}`} text={b.text} tone={b.tone} className="badge-sm" />
-                        )),
-                      )}
+                    {nodeHasInbound(detailNode) ? (
+                      effectiveServerTunnels(detailNode)
+                        .filter((e) => e.enabled)
+                        .flatMap((e) =>
+                          tunnelCompactBadges(e.tunnel).map((b, i) => (
+                            <Badge key={`${e.id}-${b.text}-${i}`} text={b.text} tone={b.tone} className="badge-sm" />
+                          )),
+                        )
+                    ) : (
+                      <Badge text={dict.nodes.pureOutboundBadge} tone="neutral" className="badge-sm" />
+                    )}
                   </div>
                 </div>
-              )}
+              </div>
             </div>
-          </div>
-        )}
+          )
+        })()}
 
         <div className="inspector-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -760,52 +822,132 @@ export function TopologyView() {
           {detailMappings.length === 0 ? (
             <p className="cell-sub">{dict.topology.noLinkedMappings}</p>
           ) : (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>{dict.topology.colMapping}</th>
-                    <th>{dict.topology.colIngress}</th>
-                    <th>{dict.topology.colTarget}</th>
-                    <th>{dict.topology.colStatus}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detailMappings.map((m) => {
-                    const srv = nodes.find((n) => n.id === m.server_id)
-                    const cli = nodes.find((n) => n.id === m.client_id)
-                    const offlinePair = Boolean((srv && isOfflineNode(srv)) || (cli && isOfflineNode(cli)))
-                    const linked = m.enabled && (mappingLinked(mappingStatuses[m.id]) || offlinePair)
-                    const tr = trafficByMapping.get(m.id)
-                    const total = (tr?.up_bytes || 0) + (tr?.down_bytes || 0)
-                    return (
-                      <tr
-                        key={m.id}
-                        className="is-clickable"
-                        onClick={() => {
-                          if (hasActiveTextSelection()) return
-                          navigate('proxies', { inspect: m.id })
-                        }}
-                      >
-                        <td className="cell-nowrap" style={{ fontWeight: 'var(--fw-medium)' }}>{m.name}</td>
-                        <td className="mono tabular ltr-force cell-nowrap">{`${m.listen_host || '0.0.0.0'}:${m.listen_port}`}</td>
-                        <td className="mono tabular ltr-force cell-nowrap">{`${m.target_host}:${m.target_port}`}</td>
-                        <td className="cell-nowrap">
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            {total > 0 && <span className="cell-sub tabular ltr-force">{formatBytes(total)}</span>}
-                            <Badge
-                              text={!m.enabled ? dict.common.disabled : linked ? dict.topology.statusLinked : dict.topology.statusPending}
-                              tone={!m.enabled ? 'neutral' : linked ? 'good' : 'warn'}
-                              dot
-                              className="badge-sm"
-                            />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>{dict.topology.colMapping}</th>
+                      <th>{dict.topology.colIngress}</th>
+                      <th>{dict.topology.colTarget}</th>
+                      <th>{dict.topology.colStatus}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detailMappings.map((m) => {
+                      const st = mappingStatuses[m.id]
+                      const chain = mappingNodeChain(m)
+                      const modeBadge = routeModeBadge(m)
+                      const upgradeReq = m.enabled && mappingUpgradeRequired(st)
+                      const applyFail = m.enabled && mappingApplyFailed(st)
+                      const anyOffline = chain.some((nid) => {
+                        const n = nodes.find((x) => x.id === nid)
+                        return Boolean(n && isOfflineNode(n))
+                      })
+                      const linked =
+                        m.enabled &&
+                        !upgradeReq &&
+                        !applyFail &&
+                        (st?.hops?.length
+                          ? st.hops.every((h) => h.linked || h.reason === 'offline_exported')
+                          : mappingLinked(st) || anyOffline)
+                      const tr = trafficByMapping.get(m.id)
+                      const total = (tr?.up_bytes || 0) + (tr?.down_bytes || 0)
+                      const statusBadge: { text: string; tone: Tone } = !m.enabled
+                        ? { text: dict.common.disabled, tone: 'neutral' }
+                        : upgradeReq
+                          ? { text: dict.proxies.upgradeRequired, tone: 'bad' }
+                          : applyFail
+                            ? { text: dict.dashboard.mapApplyFailed, tone: 'bad' }
+                            : linked
+                              ? { text: dict.topology.statusLinked, tone: 'good' }
+                              : { text: dict.topology.statusPending, tone: 'warn' }
+                      return (
+                        <tr
+                          key={m.id}
+                          className="is-clickable"
+                          onClick={() => {
+                            if (hasActiveTextSelection()) return
+                            navigate('proxies', { inspect: m.id })
+                          }}
+                        >
+                          <td className="cell-nowrap">
+                            <div className="cell-inline-nowrap">
+                              <span style={{ fontWeight: 'var(--fw-medium)' }}>{m.name}</span>
+                              <Badge text={modeBadge.text} tone={modeBadge.tone} className="badge-sm" />
+                            </div>
+                            <div className="cell-sub">
+                              {chain.map((nid) => nodeName(nodes, nid)).join(' → ')}
+                            </div>
+                          </td>
+                          <td className="mono tabular ltr-force cell-nowrap">{`${m.listen_host || '0.0.0.0'}:${m.listen_port}`}</td>
+                          <td className="mono tabular ltr-force cell-nowrap">{`${m.target_host}:${m.target_port}`}</td>
+                          <td className="cell-nowrap">
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {total > 0 && <span className="cell-sub tabular ltr-force">{formatBytes(total)}</span>}
+                              <Badge
+                                text={statusBadge.text}
+                                tone={statusBadge.tone}
+                                dot
+                                className="badge-sm"
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Hop-by-hop status breakdown for routes with hop telemetry */}
+              {detailMappings.some((m) => (mappingStatuses[m.id]?.hops?.length || effectiveMappingHops(m).length) > 0) && (
+                <div className="hop-status-list">
+                  {detailMappings.flatMap((m) => {
+                    const st = mappingStatuses[m.id]
+                    const hops: MappingHopStatus[] =
+                      st?.hops && st.hops.length > 0
+                        ? st.hops
+                        : effectiveMappingHops(m).map((spec, idx, arr) => {
+                            const fromId = idx === 0 ? effectiveIngressId(m) : arr[idx - 1].next_node_id
+                            return {
+                              from_node_id: fromId,
+                              to_node_id: spec.next_node_id,
+                              binding_id: spec.binding_id || '',
+                              direction: spec.resolved_direction || (spec.dial_mode === 'forward' ? 'forward' : 'reverse'),
+                              linked: Boolean(m.enabled && mappingLinked(st)),
+                              reason: !m.enabled
+                                ? 'disabled'
+                                : mappingUpgradeRequired(st)
+                                  ? 'upgrade_required'
+                                  : mappingApplyFailed(st)
+                                    ? 'apply_failed'
+                                    : mappingLinked(st)
+                                      ? 'linked'
+                                      : 'unlinked',
+                            }
+                          })
+                    return hops.map((hop, hIdx) => {
+                      const hb = hopStatusBadge(hop)
+                      const isBad = hop.reason === 'upgrade_required' || hop.reason === 'apply_failed'
+                      const dirLabel = hop.direction === 'forward' ? dict.proxies.dialForward : dict.proxies.dialReverse
+                      return (
+                        <div key={`${m.id}-hop-${hIdx}`} className={`hop-status-item ${isBad ? 'is-bad' : ''}`.trim()}>
+                          <div className="route-chain-inline">
+                            <strong>{m.name}</strong>
+                            <span className="cell-sub">·</span>
+                            <span>{nodeName(nodes, hop.from_node_id)}</span>
+                            <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
+                            <span>{nodeName(nodes, hop.to_node_id)}</span>
+                            <Badge text={dirLabel} tone="neutral" className="badge-sm" />
                           </div>
-                        </td>
-                      </tr>
-                    )
+                          <Badge text={hb.text} tone={hb.tone} dot className="badge-sm" />
+                        </div>
+                      )
+                    })
                   })}
-                </tbody>
-              </table>
+                </div>
+              )}
             </div>
           )}
         </div>

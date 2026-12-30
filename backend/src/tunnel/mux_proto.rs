@@ -1671,25 +1671,46 @@ pub(crate) fn spawn_h2_ping_keepalive(
     mut ping_pong: h2::PingPong,
     dead: Arc<AtomicBool>,
     period_secs: Option<u64>,
+    last_rx_ms: Option<Arc<AtomicU64>>,
 ) {
     tokio::spawn(async move {
         loop {
-            let wait = match period_secs {
+            let idle_target = match period_secs {
                 Some(s) if s > 0 => Duration::from_secs(s.clamp(5, 3600)),
                 _ => {
                     let mut b = [0u8; 2];
                     rand::rng().fill_bytes(&mut b);
-                    Duration::from_millis(14_000 + (u16::from_le_bytes(b) as u64 % 10_000))
+                    Duration::from_millis(45_000 + (u16::from_le_bytes(b) as u64 % 30_001))
                 }
             };
-            tokio::time::sleep(wait).await;
+            let target_ms = idle_target.as_millis() as u64;
+            if let Some(ref rx_ts) = last_rx_ms {
+                let elapsed = super::mono_now_ms().saturating_sub(rx_ts.load(Ordering::Relaxed));
+                if elapsed < target_ms {
+                    tokio::time::sleep(Duration::from_millis(target_ms - elapsed)).await;
+                    if dead.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let recheck =
+                        super::mono_now_ms().saturating_sub(rx_ts.load(Ordering::Relaxed));
+                    if recheck < target_ms {
+                        continue;
+                    }
+                }
+            } else {
+                tokio::time::sleep(idle_target).await;
+            }
             if dead.load(Ordering::Relaxed) {
                 break;
             }
             match tokio::time::timeout(Duration::from_secs(15), ping_pong.ping(h2::Ping::opaque()))
                 .await
             {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => {
+                    if let Some(ref rx_ts) = last_rx_ms {
+                        rx_ts.store(super::mono_now_ms(), Ordering::Relaxed);
+                    }
+                }
                 _ => {
                     dead.store(true, Ordering::Relaxed);
                     break;
@@ -2035,7 +2056,7 @@ impl SingMuxOpener {
                         .map_err(|e| format!("h2mux handshake: {}", e))?;
                 let closed = Arc::new(AtomicBool::new(false));
                 if let Some(ping_pong) = h2_conn.ping_pong() {
-                    spawn_h2_ping_keepalive(ping_pong, closed.clone(), None);
+                    spawn_h2_ping_keepalive(ping_pong, closed.clone(), None, None);
                 }
                 let closed_c = closed.clone();
                 tokio::spawn(async move {
@@ -2219,7 +2240,7 @@ pub async fn serve_sing_mux_responder<F>(
             };
             let dead = Arc::new(AtomicBool::new(false));
             if let Some(ping_pong) = h2_conn.ping_pong() {
-                spawn_h2_ping_keepalive(ping_pong, dead.clone(), None);
+                spawn_h2_ping_keepalive(ping_pong, dead.clone(), None, None);
             }
             while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
                 let cb = on_substream.clone();

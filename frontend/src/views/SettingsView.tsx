@@ -151,7 +151,7 @@ export function SettingsView() {
             {serviceNotice && (
               <Alert tone={serviceNotice.bad ? 'bad' : 'info'}>{serviceNotice.text}</Alert>
             )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div className="form-actions">
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
@@ -168,7 +168,7 @@ export function SettingsView() {
         <section className="panel">
           <header className="panel-head">
             <h2>{dict.settings.appearanceTitle}</h2>
-            <button type="button" className="btn btn-sm btn-soft" onClick={() => setTourOpen(true)}>
+            <button type="button" className="btn btn-sm" onClick={() => setTourOpen(true)}>
               <Compass size={14} />
               <span>{dict.settings.restartTour}</span>
             </button>

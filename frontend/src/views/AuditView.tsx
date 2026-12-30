@@ -62,12 +62,12 @@ export function AuditView() {
       const n = nodes.find((x) => x.id === item.object)
       if (n) {
         return {
-          kind: n.role === 'server' ? '公网网关' : '内网节点',
+          kind: dict.pages.nodes.title,
           name: n.name,
-          page: n.role === 'client' ? 'clients' : 'servers',
+          page: 'nodes',
         }
       }
-      return { kind: '节点', name: '', page: null }
+      return { kind: dict.pages.nodes.title, name: '', page: null }
     }
     if (item.action.startsWith('mapping.')) {
       const m = mappings.find((x) => x.id === item.object)

@@ -10,6 +10,7 @@ pub mod master;
 pub mod model;
 pub mod node;
 pub mod store;
+pub mod sysmetrics;
 pub mod tunnel;
 
 #[cfg(test)]

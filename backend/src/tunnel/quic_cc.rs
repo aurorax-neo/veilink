@@ -1,13 +1,14 @@
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
-const INIT_CWND_PKTS: u64 = 64;
-const MIN_CWND_PKTS: u64 = 32;
+const INIT_CWND_PKTS: u64 = 32;
+const MIN_CWND_PKTS: u64 = 16;
 
 const STARTUP_GAIN: f64 = 2.885;
 const DRAIN_GAIN: f64 = 1.0 / STARTUP_GAIN;
@@ -23,7 +24,7 @@ const EXCESSIVE_LOSS_MIN_SENT: u64 = 24 * BASE_DATAGRAM_SIZE;
 
 const BW_WINDOW_ROUNDS: u64 = 12;
 const ACK_AGG_WINDOW_ROUNDS: u64 = 10;
-const MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const GENTLE_PROBE_RTT_HOLD: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,9 @@ pub struct TunnelBbr {
 
     min_rtt: Duration,
     min_rtt_stamp: Instant,
+    batch_min_rtt: Option<Duration>,
+    round_min_rtt: Option<Duration>,
+    probe_rtt_min_rtt: Option<Duration>,
     probe_rtt_done_at: Option<Instant>,
     was_quiescent: bool,
 
@@ -185,6 +189,9 @@ impl TunnelBbr {
             agg_epoch_bytes: 0,
             min_rtt: Duration::ZERO,
             min_rtt_stamp: now,
+            batch_min_rtt: None,
+            round_min_rtt: None,
+            probe_rtt_min_rtt: None,
             probe_rtt_done_at: None,
             was_quiescent: true,
             round_count: 0,
@@ -246,11 +253,44 @@ impl TunnelBbr {
         // in `quinn-proto` latches `initial_rtt = 120ms` before the first ACK updates `rtt`.
         let sample_rtt = now.saturating_duration_since(sent);
         if !sample_rtt.is_zero() {
-            let expired = now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_WINDOW;
-            if self.min_rtt.is_zero() || sample_rtt <= self.min_rtt || expired {
+            self.batch_min_rtt =
+                Some(self.batch_min_rtt.map_or(sample_rtt, |m| m.min(sample_rtt)));
+            self.round_min_rtt =
+                Some(self.round_min_rtt.map_or(sample_rtt, |m| m.min(sample_rtt)));
+            if self.mode == BbrMode::ProbeRtt {
+                self.probe_rtt_min_rtt = Some(
+                    self.probe_rtt_min_rtt
+                        .map_or(sample_rtt, |m| m.min(sample_rtt)),
+                );
+            }
+            if self.min_rtt.is_zero() || sample_rtt <= self.min_rtt {
                 self.min_rtt = sample_rtt;
                 self.min_rtt_stamp = now;
             }
+        }
+    }
+
+    fn apply_new_min_rtt(&mut self, new_min: Duration, now: Instant) {
+        if new_min.is_zero() {
+            return;
+        }
+        let old_min = self.min_rtt;
+        self.min_rtt = new_min;
+        self.min_rtt_stamp = now;
+        if !old_min.is_zero()
+            && new_min >= old_min.saturating_mul(2)
+            && new_min.saturating_sub(old_min) >= Duration::from_millis(5)
+        {
+            // Path propagation RTT jumped significantly (e.g. route failover or netem change):
+            // re-enter Startup so BDP scales rapidly to the new path's delay-bandwidth product.
+            self.is_at_full_bw = false;
+            self.rounds_without_gain = 0;
+            self.bw_at_last_round = 0;
+            self.max_bw.reset();
+            self.max_ack_height.reset();
+            self.drain_started_at = None;
+            self.probe_rtt_done_at = None;
+            self.mode = BbrMode::Startup;
         }
     }
 
@@ -326,33 +366,64 @@ impl TunnelBbr {
         }
     }
 
-    fn maybe_handle_probe_rtt(&mut self, now: Instant, in_flight: u64, app_limited: bool) {
-        // Any low-inflight moment (idle wakeups, interactive pauses, sparse requests) already
-        // yields queue-free RTT samples — refresh the stamp with ZERO ProbeRtt pause!
-        if in_flight <= self.init_cwnd.saturating_mul(2) || self.was_quiescent || app_limited {
-            if !self.min_rtt.is_zero() {
-                self.min_rtt_stamp = now;
-            }
+    fn maybe_handle_probe_rtt(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        batch_min_rtt: Option<Duration>,
+    ) {
+        // Waking from a completely quiescent pipe (`in_flight == 0`) yields a genuinely
+        // queue-free RTT sample: update `min_rtt` immediately (even upward on route changes!)
+        // without any `ProbeRtt` stall.
+        if self.was_quiescent {
             self.was_quiescent = false;
+            if let Some(sample_rtt) = batch_min_rtt {
+                self.apply_new_min_rtt(sample_rtt, now);
+            }
             if self.mode == BbrMode::ProbeRtt {
+                self.probe_rtt_done_at = None;
+                self.probe_rtt_min_rtt = None;
                 if self.is_at_full_bw {
                     self.enter_probe_bw(now);
                 } else {
                     self.mode = BbrMode::Startup;
                 }
-                self.probe_rtt_done_at = None;
             }
             return;
         }
 
         let expired = !self.min_rtt.is_zero()
             && now.saturating_duration_since(self.min_rtt_stamp) > MIN_RTT_WINDOW;
+
+        // Low-inflight or app-limited periods never need a ProbeRtt cwnd pause, but MUST NOT
+        // blindly refresh `min_rtt_stamp` unless `min_rtt` was actually confirmed or replaced!
+        if in_flight <= self.init_cwnd.saturating_mul(2) || app_limited {
+            if expired {
+                if let Some(sample_rtt) = batch_min_rtt.or(self.round_min_rtt) {
+                    self.apply_new_min_rtt(sample_rtt, now);
+                }
+            }
+            if self.mode == BbrMode::ProbeRtt {
+                self.probe_rtt_done_at = None;
+                self.probe_rtt_min_rtt = None;
+                if self.is_at_full_bw {
+                    self.enter_probe_bw(now);
+                } else {
+                    self.mode = BbrMode::Startup;
+                }
+            }
+            return;
+        }
+
         if expired && self.mode != BbrMode::ProbeRtt {
             self.mode = BbrMode::ProbeRtt;
-            let hold = if self.min_rtt.is_zero() {
+            self.probe_rtt_min_rtt = batch_min_rtt;
+            let ref_rtt = batch_min_rtt.unwrap_or(self.min_rtt).max(self.min_rtt);
+            let hold = if ref_rtt.is_zero() {
                 GENTLE_PROBE_RTT_HOLD
             } else {
-                (self.min_rtt / 2).clamp(Duration::from_millis(40), GENTLE_PROBE_RTT_HOLD)
+                ref_rtt.clamp(Duration::from_millis(40), Duration::from_millis(100))
             };
             self.probe_rtt_done_at = Some(now + hold);
         }
@@ -360,12 +431,19 @@ impl TunnelBbr {
         if self.mode == BbrMode::ProbeRtt {
             if let Some(done_at) = self.probe_rtt_done_at {
                 if now >= done_at {
-                    self.min_rtt_stamp = now;
+                    let measured = self.probe_rtt_min_rtt.take().or(batch_min_rtt);
                     self.probe_rtt_done_at = None;
-                    if self.is_at_full_bw {
-                        self.enter_probe_bw(now);
+                    if let Some(sample_rtt) = measured {
+                        self.apply_new_min_rtt(sample_rtt, now);
                     } else {
-                        self.mode = BbrMode::Startup;
+                        self.min_rtt_stamp = now;
+                    }
+                    if self.mode == BbrMode::ProbeRtt {
+                        if self.is_at_full_bw {
+                            self.enter_probe_bw(now);
+                        } else {
+                            self.mode = BbrMode::Startup;
+                        }
                     }
                 }
             }
@@ -432,7 +510,7 @@ impl TunnelBbr {
 
 impl Controller for TunnelBbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        if self.delivered_time.is_none() || self.was_quiescent {
+        if self.first_sent_time.is_none() || self.delivered_time.is_none() {
             self.first_sent_time = Some(now);
             self.delivered_time = Some(now);
         }
@@ -472,6 +550,7 @@ impl Controller for TunnelBbr {
         largest_packet_num_acked: Option<u64>,
     ) {
         let bytes_acked = std::mem::take(&mut self.batch_acked_bytes);
+        let batch_min_rtt = self.batch_min_rtt.take();
         let via_on_ack = std::mem::take(&mut self.on_ack_bytes_this_batch);
         if bytes_acked > via_on_ack {
             // Support synthetic unit-test batches that populate `batch_acked_bytes` directly.
@@ -500,6 +579,7 @@ impl Controller for TunnelBbr {
         }
 
         if let Some(snap) = matched_snap {
+            self.first_sent_time = Some(snap.sent_at);
             let delivered_delta = self.delivered_bytes.saturating_sub(snap.delivered_at_send);
             if delivered_delta > 0 {
                 let ack_elapsed = now.saturating_duration_since(snap.delivered_time_at_send);
@@ -555,6 +635,7 @@ impl Controller for TunnelBbr {
         if is_round_start {
             self.round_sent_bytes = 0;
             self.round_lost_bytes = 0;
+            self.round_min_rtt = batch_min_rtt;
         }
 
         if self.mode == BbrMode::Startup && self.is_at_full_bw {
@@ -579,7 +660,7 @@ impl Controller for TunnelBbr {
             self.advance_probe_bw(now, in_flight);
         }
 
-        self.maybe_handle_probe_rtt(now, in_flight, app_limited);
+        self.maybe_handle_probe_rtt(now, in_flight, app_limited, batch_min_rtt);
         self.recompute_cwnd_and_pacing(bytes_acked, extra_acked);
 
         if in_flight == 0 {
@@ -639,6 +720,367 @@ impl Controller for TunnelBbr {
     }
 }
 
+const BRUTAL_SLOT_COUNT: usize = 5;
+const BRUTAL_MIN_SAMPLE_PKTS: u64 = 50;
+const BRUTAL_MIN_ACK_RATE: f64 = 0.5;
+const BRUTAL_CWND_MULTIPLIER: f64 = 1.25;
+const BRUTAL_MAX_CWND: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BrutalSlot {
+    sec: u64,
+    acked_bytes: u64,
+    lost_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TunnelBrutal {
+    epoch: Instant,
+    last_now: Instant,
+    mtu: u64,
+    target_bps: u64,
+    rtt: Duration,
+    slots: [BrutalSlot; BRUTAL_SLOT_COUNT],
+}
+
+impl TunnelBrutal {
+    pub fn new(now: Instant, current_mtu: u16, target_bps: u64) -> Self {
+        let mtu = (current_mtu as u64).max(BASE_DATAGRAM_SIZE);
+        Self {
+            epoch: now,
+            last_now: now,
+            mtu,
+            target_bps,
+            rtt: Duration::ZERO,
+            slots: [BrutalSlot::default(); BRUTAL_SLOT_COUNT],
+        }
+    }
+
+    #[inline]
+    fn slot_sec(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.epoch)
+            .as_secs()
+            .saturating_add(1)
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, now: Instant) -> &mut BrutalSlot {
+        let sec = self.slot_sec(now);
+        let idx = (sec as usize) % BRUTAL_SLOT_COUNT;
+        if self.slots[idx].sec != sec {
+            self.slots[idx] = BrutalSlot {
+                sec,
+                acked_bytes: 0,
+                lost_bytes: 0,
+            };
+        }
+        &mut self.slots[idx]
+    }
+
+    pub fn set_target_bps(&mut self, bps: u64) {
+        self.target_bps = bps;
+    }
+
+    pub fn observe_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        est_rtt: Option<Duration>,
+    ) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        let sample = est_rtt
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| now.saturating_duration_since(sent));
+        if !sample.is_zero() {
+            if est_rtt.is_some() || self.rtt.is_zero() {
+                self.rtt = sample;
+            } else {
+                let smoothed_ns = (self.rtt.as_nanos() * 7 + sample.as_nanos()) / 8;
+                self.rtt = Duration::from_nanos(smoothed_ns as u64);
+            }
+        }
+        let slot = self.slot_mut(self.last_now);
+        slot.acked_bytes = slot.acked_bytes.saturating_add(bytes);
+    }
+
+    pub fn observe_loss(&mut self, now: Instant, lost_bytes: u64) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        let slot = self.slot_mut(self.last_now);
+        slot.lost_bytes = slot.lost_bytes.saturating_add(lost_bytes);
+    }
+
+    pub fn ack_rate(&self, now: Instant) -> f64 {
+        let cur_sec = self.slot_sec(now);
+        let mut acked = 0u64;
+        let mut lost = 0u64;
+        for s in &self.slots {
+            if s.sec > 0 && cur_sec.saturating_sub(s.sec) < BRUTAL_SLOT_COUNT as u64 {
+                acked = acked.saturating_add(s.acked_bytes);
+                lost = lost.saturating_add(s.lost_bytes);
+            }
+        }
+        let total = acked.saturating_add(lost);
+        if total < BRUTAL_MIN_SAMPLE_PKTS.saturating_mul(self.mtu) || total == 0 {
+            return 1.0;
+        }
+        ((acked as f64) / (total as f64)).clamp(BRUTAL_MIN_ACK_RATE, 1.0)
+    }
+
+    pub fn window_for_bps(&self, bps: u64, now: Instant) -> u64 {
+        if bps == 0 {
+            return INIT_CWND_PKTS * self.mtu;
+        }
+        let eff_rtt = if self.rtt.is_zero() {
+            Duration::from_millis(100)
+        } else {
+            self.rtt.max(Duration::from_millis(1))
+        };
+        let ack_rate = self.ack_rate(now);
+        let raw = ((bps as f64) * eff_rtt.as_secs_f64() * BRUTAL_CWND_MULTIPLIER / ack_rate) as u64;
+        raw.clamp(MIN_CWND_PKTS * self.mtu, BRUTAL_MAX_CWND)
+    }
+}
+
+impl Controller for TunnelBrutal {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, _last_packet_number: u64) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        _app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.observe_ack(now, sent, bytes, Some(rtt.get()));
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        _in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.observe_loss(now, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = (new_mtu as u64).max(BASE_DATAGRAM_SIZE);
+    }
+
+    fn window(&self) -> u64 {
+        self.window_for_bps(self.target_bps, self.last_now)
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = ControllerMetrics::default();
+        m.congestion_window = self.window();
+        if self.target_bps > 0 {
+            let comp = ((self.target_bps as f64) / self.ack_rate(self.last_now)) as u64;
+            m.pacing_rate = Some(comp.saturating_mul(8));
+        }
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Hy2CongestionConfig {
+    initial_brutal_bps: u64,
+}
+
+impl Hy2CongestionConfig {
+    pub fn new(initial_brutal_bps: u64) -> Self {
+        Self { initial_brutal_bps }
+    }
+}
+
+impl ControllerFactory for Hy2CongestionConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Hy2CongestionController::new(
+            now,
+            current_mtu,
+            self.initial_brutal_bps,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Hy2CongestionController {
+    bbr: TunnelBbr,
+    brutal: TunnelBrutal,
+    brutal_bps: Arc<AtomicU64>,
+}
+
+impl Hy2CongestionController {
+    pub fn new(now: Instant, current_mtu: u16, initial_brutal_bps: u64) -> Self {
+        Self {
+            bbr: TunnelBbr::new(Arc::new(TunnelBbrConfig::default()), now, current_mtu),
+            brutal: TunnelBrutal::new(now, current_mtu, initial_brutal_bps),
+            brutal_bps: Arc::new(AtomicU64::new(initial_brutal_bps)),
+        }
+    }
+
+    pub fn brutal_rate_handle(&self) -> Arc<AtomicU64> {
+        self.brutal_bps.clone()
+    }
+
+    pub fn record_ack_sample(&mut self, now: Instant, sent: Instant, bytes: u64) {
+        self.brutal.observe_ack(now, sent, bytes, None);
+        if self.brutal_bps.load(Ordering::Relaxed) == 0 {
+            self.bbr.record_ack_sample(now, sent, bytes);
+        }
+    }
+}
+
+pub fn set_connection_brutal_bps(conn: &quinn::Connection, bps: u64) -> bool {
+    if let Ok(ctrl) = conn
+        .congestion_state()
+        .into_any()
+        .downcast::<Hy2CongestionController>()
+    {
+        ctrl.brutal_bps.store(bps, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+impl Controller for Hy2CongestionController {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        let bps = self.brutal_bps.load(Ordering::Relaxed);
+        if bps > 0 {
+            self.brutal.set_target_bps(bps);
+            self.brutal.on_sent(now, bytes, last_packet_number);
+        } else {
+            self.bbr.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.brutal.observe_ack(now, sent, bytes, Some(rtt.get()));
+        if self.brutal_bps.load(Ordering::Relaxed) == 0 {
+            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        let bps = self.brutal_bps.load(Ordering::Relaxed);
+        if bps > 0 {
+            self.brutal.set_target_bps(bps);
+            self.brutal
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        } else {
+            self.bbr
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.brutal.observe_loss(now, lost_bytes);
+        if self.brutal_bps.load(Ordering::Relaxed) == 0 {
+            self.bbr
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.brutal.on_mtu_update(new_mtu);
+        self.bbr.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        let bps = self.brutal_bps.load(Ordering::Relaxed);
+        if bps > 0 {
+            self.brutal.window_for_bps(bps, self.brutal.last_now)
+        } else {
+            self.bbr.window()
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let bps = self.brutal_bps.load(Ordering::Relaxed);
+        if bps > 0 {
+            let mut m = ControllerMetrics::default();
+            m.congestion_window = self.brutal.window_for_bps(bps, self.brutal.last_now);
+            let comp = ((bps as f64) / self.brutal.ack_rate(self.brutal.last_now)) as u64;
+            m.pacing_rate = Some(comp.saturating_mul(8));
+            m
+        } else {
+            self.bbr.metrics()
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        let bps = self.brutal_bps.load(Ordering::Relaxed);
+        if bps > 0 {
+            self.brutal.window_for_bps(bps, self.brutal.last_now)
+        } else {
+            self.bbr.initial_window()
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,7 +1122,7 @@ mod tests {
         let mut bbr = TunnelBbr::new(cfg, now, 1200);
         bbr.min_rtt = Duration::from_millis(170);
         let init_w = bbr.window();
-        assert!(init_w >= 64 * 1200);
+        assert!(init_w >= INIT_CWND_PKTS * 1200);
 
         let mut pkt = 1u64;
         // Simulate 4 Startup rounds with 20% random packet loss and doubling delivery rate
@@ -789,6 +1231,196 @@ mod tests {
             bbr.window() >= 2 * 1024 * 1024,
             "ProbeBw cwnd at 12.5 MB/s * 170ms must be >= 2 MiB, got {}",
             bbr.window()
+        );
+    }
+
+    #[test]
+    fn tunnel_bbr_adapts_min_rtt_upward_when_link_rtt_jumps_from_loopback_to_30ms_under_loss() {
+        let cfg = Arc::new(TunnelBbrConfig::default());
+        let mut now = Instant::now();
+        let mut bbr = TunnelBbr::new(cfg, now, 1200);
+        let mut pkt = 1u64;
+
+        // 1) Initial handshake & control traffic on 0.15ms loopback
+        for _ in 0..5 {
+            let send_at = now;
+            pkt += 4;
+            bbr.on_sent(send_at, 4 * 1200, pkt);
+            now += Duration::from_micros(150);
+            bbr.record_ack_sample(now, send_at, 4 * 1200);
+            bbr.on_end_acks(now, 0, false, Some(pkt));
+        }
+        assert_eq!(bbr.min_rtt, Duration::from_micros(150));
+
+        // 2) Brief 1.5s quiescent pause while route switches to 30ms RTT + 5% random loss
+        //    on an ~800 Mbps (100 MB/s -> 3 MB BDP) link
+        now += Duration::from_millis(1500);
+        let new_rtt = Duration::from_millis(30);
+        let link_rate_bps: u64 = 100_000_000; // 100 MB/s = 800 Mbps
+
+        for round in 0..8u64 {
+            let target_send = bbr
+                .window()
+                .min(((link_rate_bps as u128 * new_rtt.as_micros()) / 1_000_000) as u64 * 2);
+            let steps = 10u64;
+            let chunk = (target_send / steps).max(1200);
+            let step_dt = new_rtt / (steps as u32);
+            let mut sent_records = Vec::with_capacity(steps as usize);
+            let mut in_flight = 0u64;
+            for _ in 0..steps {
+                pkt += 1;
+                bbr.on_sent(now, chunk, pkt);
+                in_flight += chunk;
+                sent_records.push((now, pkt, chunk));
+                now += step_dt;
+            }
+            for (idx, (s_at, p_no, sz)) in sent_records.into_iter().enumerate() {
+                let ack_at = s_at + new_rtt;
+                if ack_at > now {
+                    now = ack_at;
+                }
+                in_flight = in_flight.saturating_sub(sz);
+                // 5% packet loss (1 in 20 chunks lost)
+                if (round as usize * 10 + idx) % 20 == 7 {
+                    bbr.on_congestion_event(now, s_at, false, sz);
+                } else {
+                    bbr.record_ack_sample(now, s_at, sz);
+                    bbr.on_end_acks(now, in_flight.max(1200), false, Some(p_no));
+                }
+            }
+        }
+
+        assert!(
+            bbr.min_rtt >= Duration::from_millis(28) && bbr.min_rtt <= Duration::from_millis(35),
+            "min_rtt must adapt upward from 0.15ms to ~30ms after route change, got {:?}",
+            bbr.min_rtt
+        );
+        assert!(
+            bbr.window() >= 2 * 1024 * 1024,
+            "window() must scale up to full 30ms BDP (>= 2 MiB) under 5% loss instead of freezing near init_cwnd, got {}",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn tunnel_bbr_probe_rtt_replaces_stale_loopback_min_rtt_without_quiescence() {
+        let cfg = Arc::new(TunnelBbrConfig::default());
+        let mut now = Instant::now();
+        let mut bbr = TunnelBbr::new(cfg, now, 1200);
+        let mut pkt = 1u64;
+
+        // Latch 0.15ms min_rtt without leaving connection quiescent (`in_flight > 0`)
+        let s0 = now;
+        bbr.on_sent(s0, 10 * 1200, pkt);
+        now += Duration::from_micros(150);
+        bbr.record_ack_sample(now, s0, 5 * 1200);
+        bbr.on_end_acks(now, 5 * 1200, false, Some(pkt));
+        assert_eq!(bbr.min_rtt, Duration::from_micros(150));
+
+        // Now wire RTT jumps to 30ms + 5% loss while traffic NEVER goes quiescent (`in_flight > 0`)
+        // Across 12 seconds (past 10s MIN_RTT_WINDOW), stale 0.15ms MUST expire and scale cwnd!
+        let new_rtt = Duration::from_millis(30);
+        for step in 0..420u64 {
+            let send_bytes = (bbr.window() / 2).clamp(4 * 1200, 1500 * 1024);
+            let s_at = now;
+            pkt += 1;
+            bbr.on_sent(s_at, send_bytes, pkt);
+            now += new_rtt;
+            if step % 20 == 3 {
+                let lost = send_bytes / 10;
+                bbr.on_congestion_event(now, s_at, false, lost);
+                bbr.record_ack_sample(now, s_at, send_bytes - lost);
+            } else {
+                bbr.record_ack_sample(now, s_at, send_bytes);
+            }
+            bbr.on_end_acks(now, send_bytes / 2, false, Some(pkt));
+        }
+
+        assert!(
+            bbr.min_rtt >= Duration::from_millis(28) && bbr.min_rtt <= Duration::from_millis(35),
+            "stale 0.15ms min_rtt must expire without quiescence and update to ~30ms, got {:?}",
+            bbr.min_rtt
+        );
+        assert!(
+            bbr.window() >= 2 * 1024 * 1024,
+            "window() must expand after ProbeRtt updates min_rtt to 30ms, got {}",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn tunnel_brutal_compensates_loss_up_to_cap_and_adaptive_cc_switches_live() {
+        let mut now = Instant::now();
+        let mut ctrl = Hy2CongestionController::new(now, 1200, 0);
+        assert_eq!(ctrl.initial_window(), 32 * 1200);
+
+        // Handshake ACK at 30ms while still in BBR mode (brutal_bps == 0)
+        let s0 = now;
+        ctrl.on_sent(s0, 1200, 1);
+        now += Duration::from_millis(30);
+        ctrl.record_ack_sample(now, s0, 1200);
+        ctrl.on_end_acks(now, 0, false, Some(1));
+
+        // Dynamically activate Brutal at 500 Mbps (62.5 MB/s) via cloned state handle,
+        // mirroring `set_connection_brutal_bps(&conn, 62_500_000)` after HTTP/3 `/auth`.
+        let handle = ctrl
+            .clone_box()
+            .into_any()
+            .downcast::<Hy2CongestionController>()
+            .expect("downcast Hy2CongestionController")
+            .brutal_rate_handle();
+        let target_bps: u64 = 62_500_000; // 500 Mbps
+        handle.store(target_bps, Ordering::Release);
+
+        // Clean 30ms RTT window: cwnd == 62_500_000 * 0.030 * 1.25 == 2_343_750 bytes
+        let base_cwnd = ctrl.window();
+        assert!(
+            (2_200_000..=2_500_000).contains(&base_cwnd),
+            "clean 500 Mbps @ 30ms Brutal cwnd should be ~2.34 MB, got {}",
+            base_cwnd
+        );
+        assert_eq!(ctrl.metrics().pacing_rate, Some(target_bps * 8));
+
+        // Feed 100 packets with 20% random packet loss (80 ACKed, 20 lost -> ack_rate = 0.80)
+        for i in 0..100u64 {
+            let s_at = now;
+            ctrl.on_sent(s_at, 1200, 10 + i);
+            if i % 5 == 0 {
+                ctrl.on_congestion_event(now + Duration::from_millis(30), s_at, true, 1200);
+            } else {
+                ctrl.record_ack_sample(now + Duration::from_millis(30), s_at, 1200);
+            }
+        }
+        now += Duration::from_millis(30);
+        ctrl.on_end_acks(now, 100_000, false, Some(109));
+
+        let loss20_cwnd = ctrl.window();
+        // 1 / 0.80 = 1.25x base_cwnd (~2,929,687 bytes), NEVER halved even on persistent_congestion!
+        assert!(
+            (2_800_000..=3_100_000).contains(&loss20_cwnd),
+            "20% loss must scale Brutal cwnd by 1/0.8 (~2.93 MB), got {}",
+            loss20_cwnd
+        );
+
+        // Advance >5s to roll slots, then feed 75% packet loss -> compensation MUST cap at 2.0x!
+        now += Duration::from_secs(6);
+        for i in 0..100u64 {
+            let s_at = now;
+            ctrl.on_sent(s_at, 1200, 200 + i);
+            if i % 4 != 0 {
+                ctrl.on_congestion_event(now + Duration::from_millis(30), s_at, false, 1200);
+            } else {
+                ctrl.record_ack_sample(now + Duration::from_millis(30), s_at, 1200);
+            }
+        }
+        now += Duration::from_millis(30);
+        ctrl.on_end_acks(now, 100_000, false, Some(299));
+
+        let capped_cwnd = ctrl.window();
+        assert!(
+            (4_500_000..=4_900_000).contains(&capped_cwnd),
+            "75% loss must cap Brutal cwnd compensation at 2.0x (~4.69 MB), got {}",
+            capped_cwnd
         );
     }
 }

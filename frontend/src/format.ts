@@ -1,4 +1,4 @@
-import type { ConnectEndpoint, Mapping, MappingStatus, Node, TunnelConfig, TunnelEntry } from './types'
+import type { ConnectEndpoint, Mapping, MappingStatus, Node, NodeTelemetry, RouteHopSpec, TunnelConfig, TunnelEntry } from './types'
 
 export type Tone = 'neutral' | 'info' | 'good' | 'warn' | 'bad' | 'accent'
 
@@ -97,11 +97,55 @@ export function formatTime(value: number | string | Date): string {
   })
 }
 
-export function formatBytes(n: number): string {
-  if (!Number.isSafeInteger(n) || n < 0) return '—'
-  if (n < 1024) return `${n} B`
-  const unit = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4)
-  return `${(n / 1024 ** unit).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`
+export function formatBytes(n?: number | null): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '—'
+  const bytes = Math.floor(n)
+  if (bytes < 1024) return `${bytes} B`
+  const unit = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 5)
+  return `${(bytes / 1024 ** unit).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit]}`
+}
+
+export function formatRateBps(bytesPerSec?: number | null): string {
+  if (typeof bytesPerSec !== 'number' || !Number.isFinite(bytesPerSec) || bytesPerSec < 0) return '—'
+  if (bytesPerSec < 1024) return `${Math.floor(bytesPerSec)} B/s`
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`
+  if (bytesPerSec < 1024 ** 3) return `${(bytesPerSec / 1024 ** 2).toFixed(2)} MB/s`
+  if (bytesPerSec < 1024 ** 4) return `${(bytesPerSec / 1024 ** 3).toFixed(2)} GB/s`
+  return `${(bytesPerSec / 1024 ** 4).toFixed(2)} TB/s`
+}
+
+export function formatUsagePct(used?: number | null, total?: number | null): number | null {
+  if (
+    typeof used !== 'number' ||
+    typeof total !== 'number' ||
+    !Number.isFinite(used) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    used < 0
+  ) {
+    return null
+  }
+  const clamped = Math.min(100, Math.max(0, (used / total) * 100))
+  return Math.round(clamped * 10) / 10
+}
+
+export function usageTone(pct?: number | null): 'accent' | 'warn' | 'bad' {
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 80) return 'accent'
+  if (pct >= 92) return 'bad'
+  return 'warn'
+}
+
+export function formatUptimeHuman(seconds?: number | null, _locale?: string): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '—'
+  const totalSec = Math.floor(seconds)
+  const days = Math.floor(totalSec / 86400)
+  const hours = Math.floor((totalSec % 86400) / 3600)
+  const mins = Math.floor((totalSec % 3600) / 60)
+  const secs = totalSec % 60
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  if (mins > 0) return `${mins}m ${secs}s`
+  return `${secs}s`
 }
 
 export function stripIpBrackets(host: string): string {
@@ -153,14 +197,30 @@ export function isOfflineNode(node?: Pick<Node, 'mode' | 'embedded'> | null): bo
   return Boolean(node && !node.embedded && node.mode === 'offline')
 }
 
+export const MAX_ROUTE_HOPS = 4
+
+export function mappingUpgradeRequired(st?: MappingStatus | null): boolean {
+  return (
+    st?.server?.reason === 'upgrade_required' ||
+    st?.client?.reason === 'upgrade_required' ||
+    Boolean(st?.hops?.some((h) => h.reason === 'upgrade_required'))
+  )
+}
+
 /** A mapping whose own listener failed to start (e.g. port taken) must never count as linked,
  * even though the shared tunnel session of its binding is up. */
 export function mappingApplyFailed(st?: MappingStatus | null): boolean {
-  return st?.server?.reason === 'apply_failed' || st?.client?.reason === 'apply_failed'
+  return (
+    st?.server?.reason === 'apply_failed' ||
+    st?.client?.reason === 'apply_failed' ||
+    Boolean(st?.hops?.some((h) => h.reason === 'apply_failed'))
+  )
 }
 
 export function mappingLinked(st?: MappingStatus | null): boolean {
-  return Boolean(st?.server?.linked && st?.client?.linked) && !mappingApplyFailed(st)
+  if (!st || mappingApplyFailed(st) || mappingUpgradeRequired(st)) return false
+  if (st.hops && st.hops.length > 0 && !st.hops.every((h) => h.linked)) return false
+  return Boolean(st.server?.linked && st.client?.linked)
 }
 
 export function heartbeatOnline(node: Node, now = serverNowMs()): boolean {
@@ -205,7 +265,7 @@ export function revisionState(node: Node): { text: string; tone: Tone } {
   return { text: '待同步', tone: 'warn' }
 }
 
-function resolveTunnelProtocol(t?: TunnelConfig): 'vless' | 'hysteria2' | 'tsubasa' {
+export function resolveTunnelProtocol(t?: TunnelConfig): 'vless' | 'hysteria2' | 'tsubasa' {
   if (!t) return 'vless'
   const proto = (t.protocol || '').trim()
   if (proto === 'tsubasa') return 'tsubasa'
@@ -244,17 +304,194 @@ export function tunnelConfigNet(t?: TunnelConfig): 'tcp' | 'udp' {
   return 'tcp'
 }
 
+export function isTunnelConfigNonEmpty(t?: TunnelConfig | null): boolean {
+  if (!t) return false
+  return Boolean(
+    t.protocol?.trim() ||
+      t.transport_security?.trim() ||
+      t.cert_pem?.trim() ||
+      t.key_pem?.trim() ||
+      t.ca_pem?.trim() ||
+      t.listen_host?.trim() ||
+      (typeof t.listen_port === 'number' && t.listen_port > 0) ||
+      t.flow?.trim() ||
+      t.decryption?.trim() ||
+      t.encryption?.trim() ||
+      (t.reality && Object.values(t.reality).some(Boolean)) ||
+      t.hysteria2?.password?.trim() ||
+      (t.xhttp && (t.xhttp.path?.trim() || t.xhttp.host?.trim())) ||
+      (t.tsubasa && (t.tsubasa.password?.trim() || t.tsubasa.look?.trim() || t.tsubasa.look_domain?.trim())),
+  )
+}
+
 export function effectiveServerTunnels(node?: Node | null): TunnelEntry[] {
-  if (!node || node.role !== 'server') return []
+  if (!node) return []
   if (node.tunnels?.length) return node.tunnels
+  if (node.role === 'client') return []
+  if (
+    isTunnelConfigNonEmpty(node.tunnel) ||
+    (typeof node.port === 'number' && node.port > 0) ||
+    Boolean(node.connect_endpoints?.length) ||
+    node.role === 'server'
+  ) {
+    return [
+      {
+        id: 'primary',
+        name: '',
+        enabled: true,
+        tunnel: node.tunnel || {},
+        ...(node.client_tunnel ? { client_tunnel: node.client_tunnel } : {}),
+      },
+    ]
+  }
+  return []
+}
+
+export function nodeHasInbound(node?: Node | null): boolean {
+  if (!node) return false
+  return effectiveServerTunnels(node).some(
+    (entry) =>
+      entry.enabled &&
+      (isTunnelConfigNonEmpty(entry.tunnel) ||
+        (typeof entry.tunnel?.listen_port === 'number' && entry.tunnel.listen_port > 0) ||
+        (typeof node.port === 'number' && node.port > 0) ||
+        node.role === 'server'),
+  )
+}
+
+export function effectiveIngressId(
+  m: Pick<Mapping, 'server_id' | 'ingress_node_id'>,
+): string {
+  return (m.ingress_node_id || m.server_id || '').trim()
+}
+
+export function effectiveEgressId(
+  m: Pick<Mapping, 'client_id' | 'egress_node_id' | 'hops'>,
+): string {
+  return (
+    m.egress_node_id ||
+    (m.hops && m.hops.length > 0 ? m.hops[m.hops.length - 1].next_node_id : '') ||
+    m.client_id ||
+    ''
+  ).trim()
+}
+
+export function effectiveMappingHops(
+  m: Pick<
+    Mapping,
+    'server_id' | 'client_id' | 'ingress_node_id' | 'egress_node_id' | 'hops' | 'tunnel_id' | 'connect_endpoint_id' | 'binding_id'
+  >,
+): RouteHopSpec[] {
+  if (m.hops && m.hops.length > 0) {
+    return m.hops.map((h) => ({
+      next_node_id: (h.next_node_id || '').trim(),
+      dial_mode: (h.dial_mode || 'auto') as RouteHopSpec['dial_mode'],
+      tunnel_id: (h.tunnel_id || '').trim(),
+      connect_endpoint_id: (h.connect_endpoint_id || '').trim(),
+      binding_id: h.binding_id || '',
+      resolved_direction: h.resolved_direction || '',
+    }))
+  }
   return [
     {
-      id: 'primary',
-      name: '',
-      enabled: true,
-      tunnel: node.tunnel || {},
+      next_node_id: effectiveEgressId(m),
+      dial_mode: 'reverse',
+      tunnel_id: (m.tunnel_id || '').trim(),
+      connect_endpoint_id: (m.connect_endpoint_id || '').trim(),
+      binding_id: m.binding_id || '',
+      resolved_direction: 'reverse',
     },
   ]
+}
+
+export function mappingNodeChain(
+  m: Pick<
+    Mapping,
+    'server_id' | 'client_id' | 'ingress_node_id' | 'egress_node_id' | 'hops' | 'tunnel_id' | 'connect_endpoint_id' | 'binding_id'
+  >,
+): string[] {
+  const inId = effectiveIngressId(m)
+  const hops = effectiveMappingHops(m)
+  const out: string[] = []
+  if (inId) out.push(inId)
+  for (const h of hops) {
+    const nid = (h.next_node_id || '').trim()
+    if (nid) out.push(nid)
+  }
+  return out
+}
+
+export function mappingHasHopEdge(
+  m: Pick<
+    Mapping,
+    'server_id' | 'client_id' | 'ingress_node_id' | 'egress_node_id' | 'hops' | 'tunnel_id' | 'connect_endpoint_id' | 'binding_id'
+  >,
+  fromId: string,
+  toId: string,
+): boolean {
+  const chain = mappingNodeChain(m)
+  for (let i = 0; i < chain.length - 1; i++) {
+    if (chain[i] === fromId && chain[i + 1] === toId) return true
+  }
+  return false
+}
+
+export function mappingRouteMode(
+  m: Pick<
+    Mapping,
+    'server_id' | 'client_id' | 'ingress_node_id' | 'egress_node_id' | 'hops' | 'tunnel_id' | 'connect_endpoint_id' | 'binding_id'
+  >,
+  nodes: Node[],
+): 'forward' | 'multihop' | 'reverse' {
+  const hops = effectiveMappingHops(m)
+  if (hops.length > 1) return 'multihop'
+  const first = hops[0]
+  if (!first) return 'reverse'
+  if (first.resolved_direction === 'forward') return 'forward'
+  if (first.resolved_direction === 'reverse') return 'reverse'
+  if (first.dial_mode === 'forward') return 'forward'
+  if (first.dial_mode === 'reverse') return 'reverse'
+  const toNode = nodes.find((n) => n.id === first.next_node_id)
+  const fromNode = nodes.find((n) => n.id === effectiveIngressId(m))
+  if (nodeHasInbound(toNode)) return 'forward'
+  if (nodeHasInbound(fromNode)) return 'reverse'
+  return 'reverse'
+}
+
+export function nodeRouteBreakdown(
+  nodeId: string,
+  mappings: Mapping[],
+): { total: number; ingress: number; relay: number; egress: number } {
+  let total = 0
+  let ingress = 0
+  let relay = 0
+  let egress = 0
+  if (!nodeId) return { total, ingress, relay, egress }
+  for (const m of mappings) {
+    const inId = (m.ingress_node_id || m.server_id || '').trim()
+    const hops = m.hops
+    const outId = (
+      m.egress_node_id ||
+      (hops && hops.length > 0 ? hops[hops.length - 1].next_node_id : '') ||
+      m.client_id ||
+      ''
+    ).trim()
+    const relayIds =
+      hops && hops.length > 1
+        ? hops
+            .slice(0, -1)
+            .map((h) => (h.next_node_id || '').trim())
+            .filter(Boolean)
+        : []
+    const isIn = inId === nodeId
+    const isRelay = relayIds.includes(nodeId)
+    const isOut = outId === nodeId
+    if (isIn) ingress += 1
+    if (isRelay) relay += 1
+    if (isOut) egress += 1
+    if (isIn || isRelay || isOut) total += 1
+  }
+  return { total, ingress, relay, egress }
 }
 
 export function tunnelEntryEndpoints(node: Node, entry: TunnelEntry): ConnectEndpoint[] {
@@ -389,6 +626,7 @@ export function tunnelCompactBadges(t?: TunnelConfig): Array<{ text: string; ton
 }
 
 export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
+  if (!nodeHasInbound(node)) return [{ text: '纯出站', tone: 'neutral' }]
   const active = effectiveServerTunnels(node).filter((e) => e.enabled)
   const primary = active[0]?.tunnel ?? node.tunnel
   return tunnelConfigBadges(primary)
@@ -397,7 +635,7 @@ export function tunnelBadges(node: Node): Array<{ text: string; tone: Tone }> {
 export function nodeMatchesProtocol(node: Node, proto: string): boolean {
   const target = proto.trim().toLowerCase()
   if (!target) return true
-  if (node.role !== 'server') return true
+  if (!nodeHasInbound(node)) return false
   const entries = effectiveServerTunnels(node).filter((e) => e.enabled)
   return entries.some((entry) => {
     const t = entry.tunnel
@@ -471,6 +709,7 @@ export function tunnelConfigSummaryText(t?: TunnelConfig): string {
 }
 
 export function tunnelSummaryText(node: Node): string {
+  if (!nodeHasInbound(node)) return '纯出站'
   const active = effectiveServerTunnels(node).filter((e) => e.enabled)
   if (active.length > 1) {
     return active
@@ -584,6 +823,89 @@ export function listenOverlap(a: string, b: string): boolean {
   return false
 }
 
+function isPublicIpv4(raw: string): boolean {
+  const clean = normalizedIP(raw)
+  if (!clean || !clean.includes('.')) return false
+  const [a, b] = clean.split('.').map(Number)
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false
+  if (a === 100 && b >= 64 && b <= 127) return false
+  if (a === 169 && b === 254) return false
+  if (a === 172 && b >= 16 && b <= 31) return false
+  if (a === 192 && b === 168) return false
+  return true
+}
+
+function isPublicIpv6(raw: string): boolean {
+  const clean = normalizedIP(raw)
+  if (!clean || !clean.includes(':')) return false
+  if (
+    clean === '0000:0000:0000:0000:0000:0000:0000:0000' ||
+    clean === '0000:0000:0000:0000:0000:0000:0000:0001'
+  ) {
+    return false
+  }
+  const firstWord = parseInt(clean.slice(0, 4), 16)
+  // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+  if ((firstWord & 0xfe00) === 0xfc00) return false
+  if ((firstWord & 0xffc0) === 0xfe80) return false
+  if ((firstWord & 0xff00) === 0xff00) return false
+  return true
+}
+
+export function effectiveNodeIps(node: Node): { ipv4?: string; ipv6?: string } {
+  const telem = node.telemetry
+  const factV4Raw = stripIpBrackets(telem?.facts?.ipv4 || '')
+  const exitV4Raw = stripIpBrackets(telem?.exit_ipv4 || '')
+  const factV4 = factV4Raw && looksLikeIP(factV4Raw) && !factV4Raw.includes(':') ? factV4Raw : ''
+  const exitV4 = exitV4Raw && looksLikeIP(exitV4Raw) && !exitV4Raw.includes(':') ? exitV4Raw : ''
+
+  const factV6Raw = stripIpBrackets(telem?.facts?.ipv6 || '')
+  const exitV6Raw = stripIpBrackets(telem?.exit_ipv6 || '')
+  const factV6 = factV6Raw && looksLikeIP(factV6Raw) && factV6Raw.includes(':') ? factV6Raw : ''
+  const exitV6 = exitV6Raw && looksLikeIP(exitV6Raw) && exitV6Raw.includes(':') ? exitV6Raw : ''
+
+  const out: { ipv4?: string; ipv6?: string } = {}
+  if (factV4 && isPublicIpv4(factV4)) out.ipv4 = factV4
+  else if (exitV4 && isPublicIpv4(exitV4)) out.ipv4 = exitV4
+  else if (factV4) out.ipv4 = factV4
+  else if (exitV4) out.ipv4 = exitV4
+
+  if (factV6 && isPublicIpv6(factV6)) out.ipv6 = factV6
+  else if (exitV6 && isPublicIpv6(exitV6)) out.ipv6 = exitV6
+  else if (factV6) out.ipv6 = factV6
+  else if (exitV6) out.ipv6 = exitV6
+
+  return out
+}
+
+export function applyNodeTelemetryPatch(prev: Node[], payload: unknown): Node[] {
+  if (!payload || typeof payload !== 'object') return prev
+  const { node_id, telemetry } = payload as { node_id?: unknown; telemetry?: NodeTelemetry | null }
+  if (typeof node_id !== 'string' || !node_id || !telemetry || typeof telemetry !== 'object') return prev
+  const idx = prev.findIndex((n) => n.id === node_id)
+  if (idx === -1) return prev
+  const cur = prev[idx]
+  if (cur.revoked || isOfflineNode(cur)) return prev
+  const mergedTelemetry: NodeTelemetry = {
+    ...cur.telemetry,
+    ...telemetry,
+    facts: telemetry.facts ?? cur.telemetry?.facts,
+    metrics: telemetry.metrics ?? cur.telemetry?.metrics,
+    exit_ipv4: telemetry.exit_ipv4 || cur.telemetry?.exit_ipv4,
+    exit_ipv6: telemetry.exit_ipv6 || cur.telemetry?.exit_ipv6,
+  }
+  const updatedAt =
+    typeof telemetry.updated_at === 'number' && Number.isFinite(telemetry.updated_at) ? telemetry.updated_at : 0
+  const nextLastSeen = updatedAt > cur.last_seen ? updatedAt : cur.last_seen
+  const next = [...prev]
+  next[idx] = {
+    ...cur,
+    telemetry: mergedTelemetry,
+    last_seen: nextLastSeen,
+  }
+  return next
+}
+
 function validHost(value: string, allowName: boolean): boolean {
   const host = stripIpBrackets(value)
   if (!host || host.length > 253 || /[\s/\\@]/.test(host) || host.includes('://')) return false
@@ -630,12 +952,12 @@ export function validateNode(input: {
 }): string | null {
   const name = input.name.trim()
   if (!name || name.length > 128) return '节点名称需要 1 到 128 个字符。'
-  if (input.role !== 'server' && input.role !== 'client') return '角色只能是公网网关或内网节点。'
-  if (input.role === 'server') {
-    if (!validHost(input.address, true)) return '网关地址须为域名或 IP，不要带协议和端口。'
-    if (portNumber(input.port) === null) return '客户端接入端口须在 1 到 65535 之间。'
+  if (input.role !== 'server' && input.role !== 'client' && input.role !== 'peer') {
+    return '角色只能是对等节点、公网网关或内网节点。'
   }
   if (input.role === 'client') return null
+  if (!validHost(input.address, true)) return '连接地址须为域名或 IP，不要带协议和端口。'
+  if (portNumber(input.port) === null) return '客户端接入端口须在 1 到 65535 之间。'
   if (input.listen.trim() && !looksLikeIP(input.listen.trim())) {
     return '隧道监听地址必须是 IP，例如 0.0.0.0、127.0.0.1 或 ::。'
   }
@@ -695,8 +1017,10 @@ export function validateMapping(
   }
   const net = (input.network || 'tcp').toLowerCase()
   if (net !== 'tcp' && net !== 'udp') return '网络协议只能是 TCP 或 UDP。'
-  const server = nodes.find((node) => node.id === input.serverId && node.role === 'server' && !node.revoked)
-  const client = nodes.find((node) => node.id === input.clientId && node.role === 'client' && !node.revoked)
+  const server = nodes.find((node) => node.id === input.serverId && nodeHasInbound(node) && !node.revoked)
+  const client = nodes.find(
+    (node) => node.id === input.clientId && (node.role === 'client' || node.role === 'peer') && !node.revoked,
+  )
   if (!server || !client) return '请选择可用的服务端和客户端。'
   const allEntries = effectiveServerTunnels(server)
   const selectedEntry = input.tunnelId
@@ -738,6 +1062,272 @@ export function validateMapping(
     return listenOverlap(mapping.listen_host, mappingHost)
   })
   if (clash) return `与已启用的「${clash.name}」在同一网关和端口上重叠。`
+  return null
+}
+
+export interface PeerHopDraftInput {
+  nextNodeId?: string
+  next_node_id?: string
+  dialMode?: 'auto' | 'forward' | 'reverse' | ''
+  dial_mode?: 'auto' | 'forward' | 'reverse' | ''
+  tunnelId?: string
+  tunnel_id?: string
+  connectEndpointId?: string
+  connect_endpoint_id?: string
+}
+
+export interface PeerMappingDraftInput {
+  name: string
+  ingressNodeId?: string
+  ingress_node_id?: string
+  serverId?: string
+  egressNodeId?: string
+  egress_node_id?: string
+  clientId?: string
+  hops?: PeerHopDraftInput[]
+  tunnelId?: string
+  connectEndpointId?: string
+  bandwidthLimit?: string
+  pool?: number
+  listenHost: string
+  listenPort: string | number
+  targetHost: string
+  targetPort: string | number
+  network?: string
+  enabled?: boolean
+}
+
+export interface ResolvedHopInfo {
+  ok: true
+  direction: 'forward' | 'reverse'
+  listenerNode: Node
+  dialerNode: Node
+  tunnelEntry: TunnelEntry
+  endpoints: ConnectEndpoint[]
+}
+
+export interface FailedHopInfo {
+  ok: false
+  error: string
+}
+
+function pickActiveTunnelEntry(
+  node: Node,
+  tunnelId: string,
+): { entry: TunnelEntry | null; hasAnyInbound: boolean } {
+  if (!nodeHasInbound(node)) return { entry: null, hasAnyInbound: false }
+  const enabledEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+  if (enabledEntries.length === 0) return { entry: null, hasAnyInbound: false }
+  if (!tunnelId || (!node.tunnels?.length && tunnelId === 'primary')) {
+    return { entry: enabledEntries[0], hasAnyInbound: true }
+  }
+  const matched = enabledEntries.find((e) => e.id === tunnelId) || null
+  return { entry: matched, hasAnyInbound: true }
+}
+
+export function resolveHopDirection(
+  fromNode: Node | undefined | null,
+  toNode: Node | undefined | null,
+  hop?: PeerHopDraftInput,
+): ResolvedHopInfo | FailedHopInfo {
+  if (!fromNode || fromNode.revoked || !toNode || toNode.revoked) {
+    return { ok: false, error: '请选择路由链路上所有可用的对等节点。' }
+  }
+  const rawMode = (hop?.dialMode ?? hop?.dial_mode ?? 'auto').trim().toLowerCase() || 'auto'
+  if (rawMode !== 'auto' && rawMode !== 'forward' && rawMode !== 'reverse') {
+    return { ok: false, error: `不支持的拨号模式：${rawMode}` }
+  }
+  const tunnelId = (hop?.tunnelId ?? hop?.tunnel_id ?? '').trim()
+  const endpointId = (hop?.connectEndpointId ?? hop?.connect_endpoint_id ?? '').trim()
+
+  const checkListener = (
+    direction: 'forward' | 'reverse',
+    listener: Node,
+    dialer: Node,
+  ): ResolvedHopInfo | FailedHopInfo => {
+    const { entry, hasAnyInbound } = pickActiveTunnelEntry(listener, tunnelId)
+    if (!hasAnyInbound) {
+      return {
+        ok: false,
+        error:
+          direction === 'forward'
+            ? `跳段「${fromNode.name} → ${toNode.name}」配置为正向拨号，但目标节点「${toNode.name}」未开启入站隧道监听。`
+            : `跳段「${fromNode.name} → ${toNode.name}」配置为反向回连，但源节点「${fromNode.name}」未开启入站隧道监听。`,
+      }
+    }
+    if (!entry) {
+      return {
+        ok: false,
+        error: `跳段「${fromNode.name} → ${toNode.name}」所选转发协议入口已停用或不存在，请重新选择。`,
+      }
+    }
+    const allEps = tunnelEntryEndpoints(listener, entry)
+    const enabledEps = allEps.filter((ep) => ep.enabled)
+    if (enabledEps.length === 0) {
+      return {
+        ok: false,
+        error: `节点「${listener.name}」所选协议入口没有启用的连接地址，请先编辑该节点。`,
+      }
+    }
+    if (endpointId && !enabledEps.some((ep) => ep.id === endpointId)) {
+      return {
+        ok: false,
+        error: `跳段「${fromNode.name} → ${toNode.name}」所选连接地址已停用或不存在，请重新选择。`,
+      }
+    }
+    return {
+      ok: true,
+      direction,
+      listenerNode: listener,
+      dialerNode: dialer,
+      tunnelEntry: entry,
+      endpoints: enabledEps,
+    }
+  }
+
+  if (rawMode === 'forward') {
+    return checkListener('forward', toNode, fromNode)
+  }
+  if (rawMode === 'reverse') {
+    return checkListener('reverse', fromNode, toNode)
+  }
+
+  const toHas = nodeHasInbound(toNode)
+  const fromHas = nodeHasInbound(fromNode)
+  if (!toHas && !fromHas) {
+    return {
+      ok: false,
+      error: `纯出站节点「${fromNode.name}」与「${toNode.name}」两端均未开启入站隧道监听，无法直接建连；请在中间添加含入站监听的中转节点，或为其中一端开启入站监听。`,
+    }
+  }
+  if (toHas && !fromHas) {
+    return checkListener('forward', toNode, fromNode)
+  }
+  if (!toHas && fromHas) {
+    return checkListener('reverse', fromNode, toNode)
+  }
+  const forwardTry = checkListener('forward', toNode, fromNode)
+  if (forwardTry.ok) return forwardTry
+  const reverseTry = checkListener('reverse', fromNode, toNode)
+  if (reverseTry.ok) return reverseTry
+  return forwardTry
+}
+
+export function validatePeerMapping(
+  draft: PeerMappingDraftInput,
+  nodes: Node[],
+  mappings: Mapping[],
+  editingId = '',
+): string | null {
+  const name = (draft.name || '').trim()
+  if (!name || name.length > 128) return '映射名称需要 1 到 128 个字符。'
+  const limit = String(draft.bandwidthLimit ?? '').trim()
+  if (limit) {
+    if (
+      !/^[0-9]+(?:\.[0-9]{1,6})?$/.test(limit) ||
+      !Number.isFinite(Number(limit)) ||
+      Number(limit) > 100000 ||
+      (Number(limit) > 0 && Number(limit) < 0.001)
+    ) {
+      return '带宽上限需为 0 或 0.001 到 100000 的数字，最多六位小数。'
+    }
+  }
+  const net = (draft.network || 'tcp').toLowerCase()
+  if (net !== 'tcp' && net !== 'udp') return '网络协议只能是 TCP 或 UDP。'
+
+  const ingressId = (draft.ingressNodeId ?? draft.ingress_node_id ?? draft.serverId ?? '').trim()
+  const explicitEgressId = (draft.egressNodeId ?? draft.egress_node_id ?? draft.clientId ?? '').trim()
+  if (!ingressId) return '请选择入口节点。'
+
+  const ingressNode = nodes.find((n) => n.id === ingressId && !n.revoked)
+  if (!ingressNode) return '请选择可用的入口节点。'
+
+  const rawHops: PeerHopDraftInput[] =
+    draft.hops && draft.hops.length > 0
+      ? draft.hops
+      : explicitEgressId
+        ? [
+            {
+              nextNodeId: explicitEgressId,
+              dialMode: 'auto',
+              tunnelId: draft.tunnelId,
+              connectEndpointId: draft.connectEndpointId,
+            },
+          ]
+        : []
+
+  if (rawHops.length === 0) return '请至少选择一个出口节点。'
+  if (rawHops.length > MAX_ROUTE_HOPS) {
+    return `路由跳数不能超过 ${MAX_ROUTE_HOPS} 跳（最多 3 个中转节点）。`
+  }
+
+  const visited = new Set<string>([ingressId])
+  let prevNode = ingressNode
+  for (let idx = 0; idx < rawHops.length; idx++) {
+    const h = rawHops[idx]
+    const nextId = (h.nextNodeId ?? h.next_node_id ?? '').trim()
+    if (!nextId) return `请选择第 ${idx + 1} 跳的目标节点。`
+    if (visited.has(nextId)) {
+      const dupName = nodeName(nodes, nextId)
+      return `路由链路存在环路或重复节点「${dupName}」，请确保入口、中转与出口节点互不相同。`
+    }
+    visited.add(nextId)
+    const nextNode = nodes.find((n) => n.id === nextId && !n.revoked)
+    if (!nextNode) return `第 ${idx + 1} 跳节点不存在或已吊销。`
+
+    const resolved = resolveHopDirection(prevNode, nextNode, h)
+    if (!resolved.ok) return resolved.error
+    prevNode = nextNode
+  }
+
+  const lastHopId = (rawHops[rawHops.length - 1].nextNodeId ?? rawHops[rawHops.length - 1].next_node_id ?? '').trim()
+  if (explicitEgressId && lastHopId !== explicitEgressId) {
+    return '最后一跳节点必须与出口节点一致。'
+  }
+
+  const pool = draft.pool ?? 1
+  if (!Number.isInteger(pool) || pool < 1 || pool > 32) return 'Pool 范围为 1–32。'
+  if (!looksLikeIP(String(draft.listenHost || '').trim())) {
+    return '监听地址必须是 IP。0.0.0.0 表示全部 IPv4，:: 表示双栈全部 IPv4/IPv6 接口。'
+  }
+  const listenPort = portNumber(String(draft.listenPort ?? ''))
+  const targetPort = portNumber(String(draft.targetPort ?? ''))
+  if (listenPort === null || targetPort === null) return '端口须在 1 到 65535 之间。'
+  if (!validHost(String(draft.targetHost || ''), true)) {
+    return '转发目标须为出口节点可访问的域名或 IP，不要带协议和端口。'
+  }
+
+  const mappingHost = String(draft.listenHost || '').trim()
+  if (nodeHasInbound(ingressNode)) {
+    for (const entry of effectiveServerTunnels(ingressNode)) {
+      if (!entry.enabled || !entry.tunnel?.listen_port) continue
+      const tunnelNet = tunnelConfigNet(entry.tunnel)
+      const tunnelHost = entry.tunnel.listen_host?.trim() || '127.0.0.1'
+      const tunnelPort = entry.tunnel.listen_port
+      const tunnelEnd =
+        resolveTunnelProtocol(entry.tunnel) === 'tsubasa'
+          ? tunnelPort + tsubasaPortCount(entry.tunnel) - 1
+          : tunnelPort
+      if (
+        net === tunnelNet &&
+        listenPort >= tunnelPort &&
+        listenPort <= tunnelEnd &&
+        listenOverlap(mappingHost, tunnelHost)
+      ) {
+        return '入口监听地址与该节点本地隧道监听冲突。'
+      }
+    }
+  }
+
+  if (draft.enabled === false) return null
+  const clash = mappings.find((mapping) => {
+    if (!mapping.enabled || mapping.id === editingId || mapping.listen_port !== listenPort) return false
+    const mappingNet = (mapping.network || 'tcp').toLowerCase()
+    if (mappingNet !== net) return false
+    if (effectiveIngressId(mapping) !== ingressId) return false
+    return listenOverlap(mapping.listen_host, mappingHost)
+  })
+  if (clash) return `与已启用的「${clash.name}」在同一入口节点和端口上重叠。`
   return null
 }
 

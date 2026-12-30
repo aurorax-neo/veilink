@@ -4,6 +4,7 @@ export interface RouteState {
   page: PageId
   tab: string
   inspect: string
+  create?: boolean
 }
 
 export interface ParsedRoute {
@@ -14,18 +15,27 @@ export interface ParsedRoute {
 
 const VALID_PAGES = new Set<string>(PAGE_IDS)
 
-function normalizePageCandidate(raw: string): PageId | null {
+interface CandidateMatch {
+  page: PageId
+  defaultTab?: string
+  fromLegacyAlias?: boolean
+}
+
+function normalizePageCandidate(raw: string): CandidateMatch | null {
   const cleaned = raw.replace(/^\/+|\/+$/g, '').split('/')[0] || ''
-  if (VALID_PAGES.has(cleaned)) return cleaned as PageId
+  if (cleaned === 'servers') return { page: 'nodes', defaultTab: 'inbound', fromLegacyAlias: true }
+  if (cleaned === 'clients') return { page: 'nodes', defaultTab: 'outbound', fromLegacyAlias: true }
+  if (VALID_PAGES.has(cleaned)) return { page: cleaned as PageId }
   return null
 }
 
-export function buildRouteUrl(page: PageId, opts?: { tab?: string; inspect?: string }): string {
+export function buildRouteUrl(page: PageId, opts?: { tab?: string; inspect?: string; create?: boolean }): string {
   const params = new URLSearchParams()
   const tab = opts?.tab?.trim() || ''
   const inspect = opts?.inspect?.trim() || ''
   if (tab) params.set('tab', tab)
   if (inspect) params.set('inspect', inspect)
+  if (opts?.create) params.set('create', '1')
   const qs = params.toString()
   return qs ? `/${page}?${qs}` : `/${page}`
 }
@@ -35,7 +45,7 @@ export function parseRoute(pathname: string, search: string, hash: string): Pars
   const rawSearch = search || ''
   const rawHash = hash || ''
 
-  let page: PageId | null = null
+  let matched: CandidateMatch | null = null
   let querySource = rawSearch
   let fromLegacyHash = false
 
@@ -45,31 +55,29 @@ export function parseRoute(pathname: string, search: string, hash: string): Pars
     const qIdx = hashBody.indexOf('?')
     const hashPath = qIdx >= 0 ? hashBody.slice(0, qIdx) : hashBody
     const hashQuery = qIdx >= 0 ? hashBody.slice(qIdx) : ''
-    const hashPage = normalizePageCandidate(hashPath)
-    if (hashPage) {
-      page = hashPage
+    const hashMatch = normalizePageCandidate(hashPath)
+    if (hashMatch) {
+      matched = hashMatch
       if (!querySource && hashQuery) querySource = hashQuery
       fromLegacyHash = true
     }
   }
 
-  if (!page) {
-    page = normalizePageCandidate(rawPath)
+  if (!matched) {
+    matched = normalizePageCandidate(rawPath)
   }
 
   let fallbackApplied = false
-  if (!page) {
-    page = 'dashboard'
-    fallbackApplied = true
-  }
+  const page: PageId = matched ? matched.page : ((fallbackApplied = true), 'dashboard')
 
   const params = new URLSearchParams(querySource)
-  const tab = (params.get('tab') || '').trim()
+  const tab = (params.get('tab') || '').trim() || matched?.defaultTab || ''
   const inspect = (params.get('inspect') || '').trim()
-  const state: RouteState = { page, tab, inspect }
-  const normalizedUrl = buildRouteUrl(page, { tab, inspect })
+  const create = params.get('create') === '1'
+  const state: RouteState = create ? { page, tab, inspect, create: true } : { page, tab, inspect }
+  const normalizedUrl = buildRouteUrl(page, { tab, inspect, create })
   const currentUrl = `${rawPath}${rawSearch}${rawHash}`
-  const needsReplace = fromLegacyHash || fallbackApplied || currentUrl !== normalizedUrl
+  const needsReplace = fromLegacyHash || Boolean(matched?.fromLegacyAlias) || fallbackApplied || currentUrl !== normalizedUrl
 
   return { state, normalizedUrl, needsReplace }
 }

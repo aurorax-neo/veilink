@@ -14,6 +14,56 @@ pub const MUX_TYPE_YAMUX: &str = "yamux";
 pub const MUX_TYPE_H2MUX: &str = "h2mux";
 pub const MAX_SERVER_TUNNELS: usize = 8;
 pub const DEFAULT_TUNNEL_ID: &str = "primary";
+pub const MAX_ROUTE_HOPS: usize = 4;
+pub const ROLE_PEER: &str = "peer";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PeerNetConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub virtual_ipv4: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertise_subnets: Vec<String>,
+}
+
+impl PeerNetConfig {
+    pub fn is_empty(&self) -> bool {
+        self.virtual_ipv4.is_empty() && self.advertise_subnets.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteHopSpec {
+    #[serde(default)]
+    pub next_node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dial_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tunnel_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connect_endpoint_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub binding_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_direction: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MappingHopStatus {
+    #[serde(default)]
+    pub from_node_id: String,
+    #[serde(default)]
+    pub to_node_id: String,
+    #[serde(default)]
+    pub binding_id: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub linked: bool,
+    #[serde(default)]
+    pub reason: String,
+}
 
 fn default_true() -> bool {
     true
@@ -103,9 +153,17 @@ pub struct Node {
     pub tunnels: Vec<TunnelEntry>,
     #[serde(default)]
     pub embedded: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub legacy_role: String,
+    #[serde(default, skip_serializing_if = "PeerNetConfig::is_empty")]
+    pub peer_net: PeerNetConfig,
 }
 
 impl Node {
+    pub fn is_valid_role(r: &str) -> bool {
+        matches!(r, ROLE_PEER | "server" | "client")
+    }
+
     pub fn is_offline(&self) -> bool {
         !self.embedded && self.mode == "offline"
     }
@@ -122,9 +180,7 @@ impl Node {
         if !self.tunnels.is_empty() {
             return self.tunnels.clone();
         }
-        if self.role == "server"
-            && (!self.tunnel.is_zero() || self.port > 0 || !self.connect_endpoints.is_empty())
-        {
+        if !self.tunnel.is_zero() || self.port > 0 || !self.connect_endpoints.is_empty() {
             return vec![TunnelEntry {
                 id: DEFAULT_TUNNEL_ID.to_string(),
                 name: String::new(),
@@ -135,6 +191,12 @@ impl Node {
             }];
         }
         Vec::new()
+    }
+
+    pub fn has_inbound_listeners(&self) -> bool {
+        self.effective_tunnels().iter().any(|t| {
+            t.enabled && (!t.tunnel.is_zero() || t.tunnel.listen_port > 0 || self.port > 0)
+        })
     }
 
     pub fn primary_tunnel_id(&self) -> String {
@@ -204,9 +266,98 @@ pub struct Mapping {
     pub mux_type: String,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ingress_node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub egress_node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hops: Vec<RouteHopSpec>,
 }
 
 impl Mapping {
+    pub fn effective_ingress_id(&self) -> &str {
+        if !self.ingress_node_id.is_empty() {
+            &self.ingress_node_id
+        } else {
+            &self.server_id
+        }
+    }
+
+    pub fn effective_egress_id(&self) -> &str {
+        if !self.egress_node_id.is_empty() {
+            &self.egress_node_id
+        } else if let Some(last) = self.hops.last() {
+            &last.next_node_id
+        } else {
+            &self.client_id
+        }
+    }
+
+    pub fn effective_hops(&self) -> Vec<RouteHopSpec> {
+        if !self.hops.is_empty() {
+            return self.hops.clone();
+        }
+        if !self.client_id.is_empty() {
+            return vec![RouteHopSpec {
+                next_node_id: self.client_id.clone(),
+                dial_mode: "reverse".to_string(),
+                tunnel_id: self.tunnel_id.clone(),
+                connect_endpoint_id: self.connect_endpoint_id.clone(),
+                binding_id: self.binding_id.clone(),
+                resolved_direction: "reverse".to_string(),
+            }];
+        }
+        Vec::new()
+    }
+
+    pub fn is_legacy_single_reverse(&self) -> bool {
+        if self.server_id.is_empty()
+            || self.client_id.is_empty()
+            || self.effective_ingress_id() != self.server_id
+            || self.effective_egress_id() != self.client_id
+        {
+            return false;
+        }
+        self.hops.is_empty()
+            || (self.hops.len() == 1
+                && self.hops[0].next_node_id == self.client_id
+                && (self.hops[0].resolved_direction == "reverse"
+                    || (self.hops[0].resolved_direction.is_empty()
+                        && self.hops[0].dial_mode == "reverse")))
+    }
+
+    pub fn all_binding_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.binding_id.is_empty() {
+            out.push(self.binding_id.clone());
+        }
+        for hop in &self.hops {
+            if !hop.binding_id.is_empty() && !out.contains(&hop.binding_id) {
+                out.push(hop.binding_id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn involved_node_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |id: &str| {
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+        };
+        push_unique(self.effective_ingress_id());
+        if self.hops.is_empty() {
+            push_unique(self.effective_egress_id());
+        } else {
+            for hop in &self.hops {
+                push_unique(&hop.next_node_id);
+            }
+            push_unique(self.effective_egress_id());
+        }
+        out
+    }
+
     pub fn effective_mux_type(&self) -> Result<String, String> {
         match self.mux_type.as_str() {
             "" | MUX_TYPE_SMUX | MUX_TYPE_YAMUX | MUX_TYPE_H2MUX => {}
@@ -646,11 +797,37 @@ impl Reality {
 pub struct Hysteria2 {
     #[serde(default)]
     pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub obfs: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub up_mbps: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub down_mbps: i64,
 }
 
 impl Hysteria2 {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub fn enabled(&self) -> bool {
         !self.password.trim().is_empty()
+    }
+
+    pub fn up_bps(&self) -> u64 {
+        if self.up_mbps > 0 {
+            (self.up_mbps as u64).saturating_mul(125_000)
+        } else {
+            0
+        }
+    }
+
+    pub fn down_bps(&self) -> u64 {
+        if self.down_mbps > 0 {
+            (self.down_mbps as u64).saturating_mul(125_000)
+        } else {
+            0
+        }
     }
 }
 
@@ -809,6 +986,15 @@ impl LocalTLS {
         }
         if !override_cfg.hysteria2.password.is_empty() {
             res.hysteria2.password = override_cfg.hysteria2.password.clone();
+        }
+        if !override_cfg.hysteria2.obfs.is_empty() {
+            res.hysteria2.obfs = override_cfg.hysteria2.obfs.clone();
+        }
+        if override_cfg.hysteria2.up_mbps != 0 {
+            res.hysteria2.up_mbps = override_cfg.hysteria2.up_mbps;
+        }
+        if override_cfg.hysteria2.down_mbps != 0 {
+            res.hysteria2.down_mbps = override_cfg.hysteria2.down_mbps;
         }
         if override_cfg.xhttp.enabled() {
             res.xhttp = override_cfg.xhttp.clone();
@@ -977,7 +1163,7 @@ pub fn derive_vless_encryption(raw: &str) -> String {
         return String::new();
     }
     match parts[1].as_str() {
-        "xorpub" | "random" => {}
+        "native" | "xorpub" | "random" => {}
         _ => return String::new(),
     }
     let span: Vec<&str> = parts[2].trim_end_matches('s').splitn(2, '-').collect();
@@ -1143,4 +1329,419 @@ fn is_zero_i64(v: &i64) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyV08Node {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        role: String,
+        #[serde(default)]
+        address: String,
+        #[serde(default)]
+        port: i64,
+        #[serde(default)]
+        connect_endpoints: Vec<ConnectEndpoint>,
+        #[serde(default)]
+        revoked: bool,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        desired_revision: i64,
+        #[serde(default)]
+        applied_revision: i64,
+        #[serde(default)]
+        exported_revision: i64,
+        #[serde(default)]
+        last_seen: i64,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        tunnel: LocalTLS,
+        #[serde(default)]
+        client_tunnel: Option<LocalTLS>,
+        #[serde(default)]
+        tunnels: Vec<TunnelEntry>,
+        #[serde(default)]
+        embedded: bool,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyV08Mapping {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        binding_id: String,
+        #[serde(default)]
+        server_id: String,
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        tunnel_id: String,
+        #[serde(default)]
+        connect_endpoint_id: String,
+        #[serde(default)]
+        listen_host: String,
+        #[serde(default)]
+        listen_port: i64,
+        #[serde(default)]
+        target_host: String,
+        #[serde(default)]
+        target_port: i64,
+        #[serde(default)]
+        network: String,
+        #[serde(default)]
+        pool: i64,
+        #[serde(default)]
+        bandwidth_limit: String,
+        #[serde(default)]
+        mux: bool,
+        #[serde(default)]
+        mux_type: String,
+        #[serde(default)]
+        enabled: bool,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyV08Snapshot {
+        #[serde(default)]
+        revision: i64,
+        #[serde(default)]
+        node: LegacyV08Node,
+        #[serde(default)]
+        nodes: Vec<LegacyV08Node>,
+        #[serde(default)]
+        bindings: Vec<Binding>,
+        #[serde(default)]
+        mappings: Vec<LegacyV08Mapping>,
+    }
+
+    #[test]
+    fn legacy_serialization_omits_peer_fields_for_strict_old_nodes() {
+        assert_eq!(MAX_ROUTE_HOPS, 4);
+        assert_eq!(ROLE_PEER, "peer");
+
+        let node = Node {
+            id: "srv-1".to_string(),
+            name: "Gateway 1".to_string(),
+            role: "server".to_string(),
+            address: "203.0.113.10".to_string(),
+            port: 8443,
+            ..Default::default()
+        };
+        assert!(node.peer_net.is_empty());
+        let node_json = serde_json::to_string(&node).expect("serialize legacy node");
+        assert!(!node_json.contains("legacy_role"));
+        assert!(!node_json.contains("peer_net"));
+        let parsed_node: LegacyV08Node =
+            serde_json::from_str(&node_json).expect("v0.8 strict node deserialize");
+        assert_eq!(parsed_node.id, "srv-1");
+        assert_eq!(parsed_node.role, "server");
+
+        let mapping = Mapping {
+            id: "map-1".to_string(),
+            name: "SSH".to_string(),
+            binding_id: "bind-1".to_string(),
+            server_id: "srv-1".to_string(),
+            client_id: "cli-1".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            listen_port: 2222,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 22,
+            network: "tcp".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let map_json = serde_json::to_string(&mapping).expect("serialize legacy mapping");
+        assert!(!map_json.contains("ingress_node_id"));
+        assert!(!map_json.contains("egress_node_id"));
+        assert!(!map_json.contains("hops"));
+        let parsed_map: LegacyV08Mapping =
+            serde_json::from_str(&map_json).expect("v0.8 strict mapping deserialize");
+        assert_eq!(parsed_map.id, "map-1");
+
+        let snap = Snapshot {
+            revision: 7,
+            node: node.clone(),
+            nodes: vec![node],
+            bindings: vec![Binding {
+                id: "bind-1".to_string(),
+                server_id: "srv-1".to_string(),
+                client_id: "cli-1".to_string(),
+                ..Default::default()
+            }],
+            mappings: vec![mapping],
+        };
+        let snap_json = serde_json::to_string(&snap).expect("serialize legacy snapshot");
+        let parsed_snap: LegacyV08Snapshot =
+            serde_json::from_str(&snap_json).expect("v0.8 strict snapshot deserialize");
+        assert_eq!(parsed_snap.revision, 7);
+        assert_eq!(parsed_snap.mappings.len(), 1);
+
+        // Also verify populated PeerNetConfig and MappingHopStatus round-trip cleanly
+        let peer_with_net = Node {
+            id: "peer-1".to_string(),
+            role: ROLE_PEER.to_string(),
+            legacy_role: "client".to_string(),
+            peer_net: PeerNetConfig {
+                virtual_ipv4: "10.144.144.1/24".to_string(),
+                advertise_subnets: vec!["192.168.50.0/24".to_string()],
+            },
+            ..Default::default()
+        };
+        assert!(!peer_with_net.peer_net.is_empty());
+        let peer_json = serde_json::to_string(&peer_with_net).unwrap();
+        let peer_roundtrip: Node = serde_json::from_str(&peer_json).unwrap();
+        assert_eq!(peer_roundtrip, peer_with_net);
+
+        let hop_status = MappingHopStatus {
+            from_node_id: "peer-a".to_string(),
+            to_node_id: "peer-b".to_string(),
+            binding_id: "bind-ab".to_string(),
+            direction: "forward".to_string(),
+            linked: true,
+            reason: String::new(),
+        };
+        let hs_json = serde_json::to_string(&hop_status).unwrap();
+        let hs_roundtrip: MappingHopStatus = serde_json::from_str(&hs_json).unwrap();
+        assert_eq!(hs_roundtrip, hop_status);
+    }
+
+    #[test]
+    fn peer_node_effective_tunnels_works_regardless_of_role_label() {
+        assert!(Node::is_valid_role("peer"));
+        assert!(Node::is_valid_role("server"));
+        assert!(Node::is_valid_role("client"));
+        assert!(!Node::is_valid_role(""));
+        assert!(!Node::is_valid_role("master"));
+
+        let enabled_entry = TunnelEntry {
+            id: "t-reality".to_string(),
+            enabled: true,
+            tunnel: LocalTLS {
+                protocol: "vless".to_string(),
+                listen_port: 8443,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let disabled_entry = TunnelEntry {
+            enabled: false,
+            ..enabled_entry.clone()
+        };
+
+        let inbound_peer = Node {
+            id: "peer-in".to_string(),
+            role: ROLE_PEER.to_string(),
+            tunnels: vec![enabled_entry.clone()],
+            ..Default::default()
+        };
+        assert_eq!(inbound_peer.effective_tunnels().len(), 1);
+        assert!(inbound_peer.has_inbound_listeners());
+
+        let outbound_only_peer = Node {
+            id: "peer-out".to_string(),
+            role: ROLE_PEER.to_string(),
+            tunnels: Vec::new(),
+            ..Default::default()
+        };
+        assert!(outbound_only_peer.effective_tunnels().is_empty());
+        assert!(!outbound_only_peer.has_inbound_listeners());
+
+        let disabled_inbound_peer = Node {
+            id: "peer-disabled-t".to_string(),
+            role: ROLE_PEER.to_string(),
+            tunnels: vec![disabled_entry],
+            ..Default::default()
+        };
+        assert_eq!(disabled_inbound_peer.effective_tunnels().len(), 1);
+        assert!(!disabled_inbound_peer.has_inbound_listeners());
+
+        let upgraded_client_role = Node {
+            id: "cli-with-inbound".to_string(),
+            role: "client".to_string(),
+            tunnels: vec![enabled_entry],
+            ..Default::default()
+        };
+        assert_eq!(upgraded_client_role.effective_tunnels().len(), 1);
+        assert!(upgraded_client_role.has_inbound_listeners());
+
+        let single_tunnel_peer = Node {
+            id: "peer-legacy-field".to_string(),
+            role: ROLE_PEER.to_string(),
+            tunnel: LocalTLS {
+                listen_port: 9443,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(single_tunnel_peer.effective_tunnels().len(), 1);
+        assert!(single_tunnel_peer.has_inbound_listeners());
+
+        let port_only_peer = Node {
+            id: "peer-port-only".to_string(),
+            role: ROLE_PEER.to_string(),
+            port: 8443,
+            ..Default::default()
+        };
+        assert_eq!(port_only_peer.effective_tunnels().len(), 1);
+        assert!(port_only_peer.has_inbound_listeners());
+
+        let endpoint_only_peer = Node {
+            id: "peer-endpoint-only".to_string(),
+            role: ROLE_PEER.to_string(),
+            connect_endpoints: vec![ConnectEndpoint {
+                id: "ep-1".to_string(),
+                host: "203.0.113.10".to_string(),
+                port: 8443,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(endpoint_only_peer.effective_tunnels().len(), 1);
+    }
+
+    #[test]
+    fn mapping_route_helpers_cover_legacy_forward_and_multihop() {
+        assert!(!Mapping::default().is_legacy_single_reverse());
+        assert!(!Mapping {
+            server_id: "srv-1".to_string(),
+            client_id: "cli-1".to_string(),
+            ingress_node_id: "other-in".to_string(),
+            ..Default::default()
+        }
+        .is_legacy_single_reverse());
+        assert!(!Mapping {
+            server_id: "srv-1".to_string(),
+            client_id: "cli-1".to_string(),
+            egress_node_id: "other-out".to_string(),
+            ..Default::default()
+        }
+        .is_legacy_single_reverse());
+        assert!(!Mapping {
+            server_id: "srv-1".to_string(),
+            client_id: "cli-1".to_string(),
+            egress_node_id: "cli-1".to_string(),
+            hops: vec![RouteHopSpec {
+                next_node_id: "relay-b".to_string(),
+                resolved_direction: "reverse".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .is_legacy_single_reverse());
+
+        let legacy = Mapping {
+            id: "m-legacy".to_string(),
+            binding_id: "b-1".to_string(),
+            server_id: "srv-1".to_string(),
+            client_id: "cli-1".to_string(),
+            tunnel_id: "t-1".to_string(),
+            connect_endpoint_id: "ep-1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(legacy.effective_ingress_id(), "srv-1");
+        assert_eq!(legacy.effective_egress_id(), "cli-1");
+        assert!(legacy.is_legacy_single_reverse());
+        assert_eq!(legacy.all_binding_ids(), vec!["b-1".to_string()]);
+        assert_eq!(
+            legacy.involved_node_ids(),
+            vec!["srv-1".to_string(), "cli-1".to_string()]
+        );
+        let eff_hops = legacy.effective_hops();
+        assert_eq!(eff_hops.len(), 1);
+        assert_eq!(eff_hops[0].next_node_id, "cli-1");
+        assert_eq!(eff_hops[0].dial_mode, "reverse");
+        assert_eq!(eff_hops[0].resolved_direction, "reverse");
+        assert_eq!(eff_hops[0].binding_id, "b-1");
+        assert_eq!(eff_hops[0].tunnel_id, "t-1");
+        assert_eq!(eff_hops[0].connect_endpoint_id, "ep-1");
+
+        let normalized_reverse = Mapping {
+            ingress_node_id: "srv-1".to_string(),
+            egress_node_id: "cli-1".to_string(),
+            hops: eff_hops,
+            ..legacy.clone()
+        };
+        assert!(normalized_reverse.is_legacy_single_reverse());
+
+        let forward_1hop = Mapping {
+            id: "m-fwd".to_string(),
+            binding_id: "b-ab".to_string(),
+            server_id: "peer-a".to_string(),
+            client_id: "peer-b".to_string(),
+            ingress_node_id: "peer-a".to_string(),
+            egress_node_id: "peer-b".to_string(),
+            hops: vec![RouteHopSpec {
+                next_node_id: "peer-b".to_string(),
+                dial_mode: "forward".to_string(),
+                binding_id: "b-ab".to_string(),
+                resolved_direction: "forward".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!forward_1hop.is_legacy_single_reverse());
+        assert_eq!(forward_1hop.effective_ingress_id(), "peer-a");
+        assert_eq!(forward_1hop.effective_egress_id(), "peer-b");
+
+        let multihop = Mapping {
+            id: "m-multi".to_string(),
+            binding_id: "b-ab".to_string(),
+            server_id: "peer-a".to_string(),
+            client_id: "peer-c".to_string(),
+            ingress_node_id: "peer-a".to_string(),
+            egress_node_id: String::new(),
+            hops: vec![
+                RouteHopSpec {
+                    next_node_id: "peer-b".to_string(),
+                    dial_mode: "auto".to_string(),
+                    binding_id: "b-ab".to_string(),
+                    resolved_direction: "forward".to_string(),
+                    ..Default::default()
+                },
+                RouteHopSpec {
+                    next_node_id: "peer-c".to_string(),
+                    dial_mode: "auto".to_string(),
+                    binding_id: "b-bc".to_string(),
+                    resolved_direction: "reverse".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!multihop.is_legacy_single_reverse());
+        assert_eq!(multihop.effective_ingress_id(), "peer-a");
+        assert_eq!(multihop.effective_egress_id(), "peer-c");
+        assert_eq!(
+            multihop.all_binding_ids(),
+            vec!["b-ab".to_string(), "b-bc".to_string()]
+        );
+        assert_eq!(
+            multihop.involved_node_ids(),
+            vec![
+                "peer-a".to_string(),
+                "peer-b".to_string(),
+                "peer-c".to_string()
+            ]
+        );
+    }
 }

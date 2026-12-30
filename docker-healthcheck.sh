@@ -5,7 +5,7 @@ set -eu
 args=$(tr '\000' '\n' < /proc/1/cmdline)
 role=$(printf '%s\n' "$args" | sed -n '2p')
 case "$role" in
-  server|client) kill -0 1; exit $? ;;
+  node|server|client) kill -0 1; exit $? ;;
   master) ;;
   *) exit 1 ;;
 esac

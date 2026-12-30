@@ -15,6 +15,7 @@ use fips204::traits::{KeyGen, SerDes};
 use ml_kem::{DecapsulationKey, EncapsulationKey, KeyExport, MlKem768};
 use rand::RngCore;
 use regex::Regex;
+#[cfg(test)]
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,7 +25,9 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 pub mod hysteria2;
 pub mod mux_proto;
+pub mod peer_route;
 pub mod quic_cc;
+pub mod quic_parrot;
 pub mod reality;
 pub mod reality_hello;
 pub mod tsubasa;
@@ -49,9 +52,151 @@ pub type BoxStream = Box<dyn AsyncStream>;
 pub type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 pub type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
+pub(crate) struct OutboundStreamCountGuard(Arc<AtomicUsize>);
+
+impl OutboundStreamCountGuard {
+    pub(crate) fn new(counter: &Arc<AtomicUsize>) -> Arc<Self> {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self(counter.clone()))
+    }
+}
+
+impl Drop for OutboundStreamCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct CountedBoxStream {
+    inner: BoxStream,
+    guard: Arc<OutboundStreamCountGuard>,
+}
+
+impl CountedBoxStream {
+    pub(crate) fn wrap(inner: BoxStream, guard: Arc<OutboundStreamCountGuard>) -> BoxStream {
+        Box::new(Self { inner, guard })
+    }
+}
+
+impl AsyncRead for CountedBoxStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountedBoxStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+struct CountedBoxRead {
+    inner: BoxRead,
+    _guard: Arc<OutboundStreamCountGuard>,
+}
+
+impl AsyncRead for CountedBoxRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+struct CountedBoxWrite {
+    inner: BoxWrite,
+    _guard: Arc<OutboundStreamCountGuard>,
+}
+
+impl AsyncWrite for CountedBoxWrite {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
     use std::any::TypeId;
     let tid = (*stream).stream_type_id();
+    if tid == TypeId::of::<CountedBoxStream>() {
+        let s = *stream.into_any().downcast::<CountedBoxStream>().unwrap();
+        let (r, w) = split_box_stream(s.inner);
+        return (
+            Box::new(CountedBoxRead {
+                inner: r,
+                _guard: s.guard.clone(),
+            }),
+            Box::new(CountedBoxWrite {
+                inner: w,
+                _guard: s.guard,
+            }),
+        );
+    }
     if tid == TypeId::of::<TcpStream>() {
         let s = *stream.into_any().downcast::<TcpStream>().unwrap();
         let (r, w) = s.into_split();
@@ -105,6 +250,22 @@ pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
         let (r, w) = s.into_split_tcp();
         return (Box::new(r), Box::new(w));
     }
+    if tid == TypeId::of::<vision::RustlsSpliceStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<vision::RustlsSpliceStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<vision::VisionStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<vision::VisionStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
     if tid == TypeId::of::<vless_enc::VlessEncStream>() {
         let s = *stream
             .into_any()
@@ -133,6 +294,14 @@ pub(crate) fn split_box_stream(stream: BoxStream) -> (BoxRead, BoxWrite) {
         let s = *stream
             .into_any()
             .downcast::<tsubasa::stream::TsubasaBidiStream>()
+            .unwrap();
+        let (r, w) = s.into_split();
+        return (Box::new(r), Box::new(w));
+    }
+    if tid == TypeId::of::<peer_route::ControlMuxStream>() {
+        let s = *stream
+            .into_any()
+            .downcast::<peer_route::ControlMuxStream>()
             .unwrap();
         let (r, w) = s.into_split();
         return (Box::new(r), Box::new(w));
@@ -200,7 +369,7 @@ const VLESS_SCHEME: &str = "mlkem768x25519plus";
 const VLESS_PLAIN: &str = "none";
 const XHTTP_MAX_DATA_CHUNKS: usize = 32;
 const WARM_DATA_WINDOW_MS: u64 = 8_000;
-const HY2_SOFT_STREAMS_PER_CONN: usize = 8;
+const HY2_SOFT_STREAMS_PER_CONN: usize = 128;
 const STANDBY_POOL_TARGET: usize = 6;
 const STANDBY_SERVER_MAX_AGE_MS: u64 = 60_000;
 const STANDBY_HOT_WINDOW_MS: u64 = 300_000;
@@ -464,6 +633,43 @@ impl Traffic {
         });
         g.active = Some(active);
     }
+
+    pub fn prepare_active_for_node(&self, mappings: &[Mapping], self_node_id: &str, disabled: bool) {
+        let mut g = self.inner.lock().unwrap();
+        let TrafficInner {
+            ref mut counters,
+            ref mut active,
+        } = *g;
+        let active_set = active.get_or_insert_with(HashSet::new);
+        if !disabled {
+            for m in mappings {
+                if m.enabled && m.effective_ingress_id() == self_node_id {
+                    active_set.insert(m.id.clone());
+                    if let Some(c) = counters.get(&m.id) {
+                        c.active.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_active_for_node(&self, mappings: &[Mapping], self_node_id: &str, disabled: bool) {
+        let mut g = self.inner.lock().unwrap();
+        let mut active = HashSet::new();
+        if !disabled {
+            for m in mappings {
+                if m.enabled && m.effective_ingress_id() == self_node_id {
+                    active.insert(m.id.clone());
+                }
+            }
+        }
+        g.counters.retain(|k, c| {
+            let keep = active.contains(k);
+            c.active.store(keep, Ordering::Relaxed);
+            keep
+        });
+        g.active = Some(active);
+    }
 }
 
 pub fn xhttp_effective_mode(x: &XHTTP, reality_enabled: bool) -> &'static str {
@@ -600,9 +806,12 @@ pub fn check_exclusive(role: &str, local: &LocalTLS) -> Result<(), String> {
     let certs =
         !local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty();
     if ts || local.protocol == "tsubasa" || !local.tsubasa.is_default() {
+        if !local.hysteria2.is_default() {
+            return Err("Hysteria2 and Tsubasa cannot both be set".to_string());
+        }
         tsubasa::validate_tsubasa_config(role, local)?;
     }
-    if reality && hy {
+    if reality && (hy || !local.hysteria2.is_default()) {
         return Err("REALITY and Hysteria2 cannot both be set".to_string());
     }
     if reality && certs {
@@ -616,6 +825,18 @@ pub fn check_exclusive(role: &str, local: &LocalTLS) -> Result<(), String> {
     }
     if hy && local.hysteria2.password.len() > 128 {
         return Err("Hysteria2 password must be at most 128 bytes".to_string());
+    }
+    if !local.hysteria2.obfs.is_empty()
+        && (local.hysteria2.obfs.len() < 4 || local.hysteria2.obfs.len() > 128)
+    {
+        return Err("Hysteria2 Salamander obfs password must be between 4 and 128 bytes".to_string());
+    }
+    if local.hysteria2.up_mbps < 0
+        || local.hysteria2.up_mbps > 100_000
+        || local.hysteria2.down_mbps < 0
+        || local.hysteria2.down_mbps > 100_000
+    {
+        return Err("Hysteria2 bandwidth must be between 0 and 100000 Mbps".to_string());
     }
     if !local.cert_pem.is_empty() {
         parse_cert_key_pair(&local.cert_pem, &local.key_pem)?;
@@ -657,7 +878,7 @@ fn check_protocol(c: &LocalTLS) -> Result<(), String> {
     validate_flow(c)?;
     match c.effective_protocol() {
         "vless" => {
-            if c.hysteria2.enabled() {
+            if c.hysteria2.enabled() || !c.hysteria2.is_default() {
                 return Err("vless cannot contain hysteria2 settings".to_string());
             }
             if !c.tsubasa.is_default() {
@@ -688,6 +909,9 @@ fn check_protocol(c: &LocalTLS) -> Result<(), String> {
             }
         }
         "tsubasa" => {
+            if c.hysteria2.enabled() || !c.hysteria2.is_default() {
+                return Err("Hysteria2 and Tsubasa cannot both be set".to_string());
+            }
             tsubasa::validate_tsubasa_config("", c)?;
         }
         _ => return Err("protocol must be vless, hysteria2 or tsubasa".to_string()),
@@ -999,7 +1223,7 @@ fn xhttp_post_size(x: &XHTTP) -> usize {
     if x.max_each_post_bytes > 0 {
         x.max_each_post_bytes as usize
     } else {
-        32 << 10
+        1_000_000
     }
 }
 
@@ -1298,17 +1522,17 @@ pub fn check_transport_security(local: &LocalTLS) -> Result<(), String> {
         if mode != "packet-up" && x.max_each_post_bytes != 0 {
             return Err("xhttp max_each_post_bytes applies only to packet-up".to_string());
         }
-        if x.max_each_post_bytes != 0 && !(1024..=32768).contains(&x.max_each_post_bytes) {
-            return Err("xhttp max_each_post_bytes must be 1024-32768".to_string());
+        if x.max_each_post_bytes != 0 && !(1024..=16_777_216).contains(&x.max_each_post_bytes) {
+            return Err("xhttp max_each_post_bytes must be 1024-16777216".to_string());
         }
         if x.post_bytes_max != 0
             && (mode != "packet-up"
                 || x.max_each_post_bytes == 0
                 || x.post_bytes_max < x.max_each_post_bytes
-                || x.post_bytes_max > 32768)
+                || x.post_bytes_max > 16_777_216)
         {
             return Err(
-                "xhttp post_bytes_max requires packet-up and max_each_post_bytes <= post_bytes_max <= 32768"
+                "xhttp post_bytes_max requires packet-up and max_each_post_bytes <= post_bytes_max <= 16777216"
                     .to_string(),
             );
         }
@@ -1378,9 +1602,16 @@ pub fn require_transport_security(local: &LocalTLS) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VlessXorMode {
+    Native,
+    XorPub,
+    Random,
+}
+
 #[derive(Clone, Debug)]
 struct CryptSpec {
-    random_xor: bool,
+    xor_mode: VlessXorMode,
     from: i64,
     to: i64,
     seconds: u32,
@@ -1439,13 +1670,14 @@ fn parse_vless_key(raw: &str, client: bool) -> Result<Option<CryptSpec>, String>
     if parts.len() < 4 || parts[0] != VLESS_SCHEME {
         return Err(bad());
     }
-    let random_xor = match parts[1] {
-        "xorpub" => false,
-        "random" => true,
+    let xor_mode = match parts[1] {
+        "native" => VlessXorMode::Native,
+        "xorpub" => VlessXorMode::XorPub,
+        "random" => VlessXorMode::Random,
         _ => return Err(bad()),
     };
     let mut spec = CryptSpec {
-        random_xor,
+        xor_mode,
         from: 0,
         to: 0,
         seconds: 0,
@@ -2057,11 +2289,24 @@ fn resolve_gateway_tunnel_for_binding(
     ))
 }
 
+fn effective_inbound_tunnels(node: &Node, local: &LocalTLS) -> Vec<TunnelEntry> {
+    if !node.tunnels.is_empty() {
+        return effective_server_tunnels(node, local);
+    }
+    if node.role == "server" || !local.is_zero() || !node.tunnel.is_zero() || node.port > 0 {
+        return effective_server_tunnels(node, local);
+    }
+    Vec::new()
+}
+
 fn idle_server(s: &Snapshot, local: &LocalTLS) -> bool {
-    if s.node.role != "server" || !s.bindings.is_empty() || !s.mappings.is_empty() {
+    if !matches!(s.node.role.as_str(), "server" | model::ROLE_PEER)
+        || !s.bindings.is_empty()
+        || !s.mappings.is_empty()
+    {
         return false;
     }
-    effective_server_tunnels(&s.node, local)
+    effective_inbound_tunnels(&s.node, local)
         .iter()
         .filter(|e| e.enabled)
         .all(|e| unconfigured_tunnel(&e.tunnel))
@@ -2203,6 +2448,13 @@ fn mapping_net(network: &str) -> &str {
 
 pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
     let bad = |msg: &str| Err(format!("invalid snapshot: {}", msg));
+    if s.revision < 0
+        || !identifier_ok(&s.node.id)
+        || s.node.revoked
+        || !Node::is_valid_role(&s.node.role)
+    {
+        return bad("node or revision");
+    }
     if s.node.role == "client"
         && (!local.is_zero()
             || !s.node.tunnel.is_zero()
@@ -2211,7 +2463,22 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
     {
         return bad("client-local tunnel settings are not allowed; use gateway templates");
     }
-    if s.node.role == "server" {
+    let inbound_tunnels = if s.node.role == "client" {
+        if let Err(e) = check_exclusive(&s.node.role, local) {
+            return bad(&e);
+        }
+        if s.bindings.is_empty() {
+            if let Err(e) = check_bootstrap(&s.node.role, local) {
+                return bad(&e);
+            }
+        }
+        if local.reality.enabled()
+            && (!local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty())
+        {
+            return bad("REALITY cannot be combined with data-plane certificate PEM");
+        }
+        Vec::new()
+    } else {
         if s.node.tunnels.len() > MAX_SERVER_TUNNELS {
             return bad("too many server tunnels");
         }
@@ -2229,11 +2496,11 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
                     enabled_cnt += 1;
                 }
             }
-            if enabled_cnt == 0 {
+            if s.node.role == "server" && enabled_cnt == 0 {
                 return bad("server must have at least one enabled tunnel");
             }
         }
-        let srv_tunnels = effective_server_tunnels(&s.node, local);
+        let srv_tunnels = effective_inbound_tunnels(&s.node, local);
         for entry in &srv_tunnels {
             if !entry.enabled {
                 continue;
@@ -2254,42 +2521,27 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
                 return bad("REALITY cannot be combined with data-plane certificate PEM");
             }
         }
-    } else {
-        if let Err(e) = check_exclusive(&s.node.role, local) {
-            return bad(&e);
-        }
-        if s.node.role != "client" || s.bindings.is_empty() {
-            if let Err(e) = check_bootstrap(&s.node.role, local) {
-                return bad(&e);
-            }
-        }
-        if local.reality.enabled()
-            && (!local.cert_pem.is_empty() || !local.key_pem.is_empty() || !local.ca_pem.is_empty())
-        {
-            return bad("REALITY cannot be combined with data-plane certificate PEM");
-        }
-    }
-    if s.revision < 0
-        || !identifier_ok(&s.node.id)
-        || s.node.revoked
-        || (s.node.role != "server" && s.node.role != "client")
-    {
-        return bad("node or revision");
-    }
+        srv_tunnels
+    };
+
     let mut gateways = HashMap::new();
     for n in &s.nodes {
-        if !identifier_ok(&n.id) || n.role != "server" || n.revoked {
+        if !identifier_ok(&n.id)
+            || !matches!(n.role.as_str(), "server" | model::ROLE_PEER)
+            || n.revoked
+        {
             return bad("related gateway");
         }
         if gateways.insert(n.id.clone(), n.clone()).is_some() {
             return bad("duplicate gateway");
         }
     }
-    if s.node.role == "server" {
+    if s.node.role != "client" {
         gateways.insert(s.node.id.clone(), s.node.clone());
     }
+
     let mut bindings = HashMap::new();
-    let mut binding_tids: HashSet<String> = HashSet::new();
+    let mut inbound_binding_tids: HashSet<String> = HashSet::new();
     let mut domains = HashSet::new();
     let mut users = HashSet::new();
     let mut pairs = HashSet::new();
@@ -2297,6 +2549,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         if !identifier_ok(&b.id)
             || !identifier_ok(&b.server_id)
             || !identifier_ok(&b.client_id)
+            || b.server_id == b.client_id
             || (!b.tunnel_id.is_empty() && !identifier_ok(&b.tunnel_id))
             || !uuid_ok(&b.uuid)
             || !host_ok(&b.domain)
@@ -2305,11 +2558,13 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         {
             return bad("binding identity or domain");
         }
-        if (s.node.role == "server" && b.server_id != s.node.id)
-            || (s.node.role == "client" && b.client_id != s.node.id)
-        {
+        if s.node.role == "client" && b.client_id != s.node.id {
             return bad("foreign binding");
         }
+        if b.server_id != s.node.id && b.client_id != s.node.id {
+            return bad("foreign binding");
+        }
+        let is_inbound = b.server_id == s.node.id;
         let n = gateways
             .get(&b.server_id)
             .cloned()
@@ -2317,11 +2572,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         let (eff_tid, _) = match resolve_gateway_tunnel_for_binding(
             &n,
             b,
-            if s.node.role == "server" {
-                Some(local)
-            } else {
-                None
-            },
+            if is_inbound { Some(local) } else { None },
         ) {
             Ok(v) => v,
             Err(e) => return bad(&e),
@@ -2343,23 +2594,31 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
             Ok(g) => g,
             Err(e) => return bad(&e),
         };
-        if s.node.role == "client" && enabled_endpoints(&n).is_empty() {
-            return bad("gateway has no enabled connect endpoint");
-        }
-        if s.node.role == "client" {
-            if let Err(e) = gateway_client_config(local, &n) {
+        if !is_inbound {
+            if enabled_endpoints(&n).is_empty() {
+                return bad("gateway has no enabled connect endpoint");
+            }
+            let local_for_cli = if s.node.role == "client" {
+                local
+            } else {
+                &LocalTLS::default()
+            };
+            if let Err(e) = gateway_client_config(local_for_cli, &n) {
                 return bad(&format!("gateway {}: {}", n.id, e));
             }
-        }
-        if s.node.role == "client" && !n.tunnel.xhttp.download_endpoint_id.is_empty() {
-            let found = enabled_endpoints(&n)
-                .iter()
-                .any(|ep| ep.id == n.tunnel.xhttp.download_endpoint_id);
-            if !found {
-                return bad("xhttp download endpoint is not an enabled authorized gateway endpoint");
+            if !n.tunnel.xhttp.download_endpoint_id.is_empty() {
+                let found = enabled_endpoints(&n)
+                    .iter()
+                    .any(|ep| ep.id == n.tunnel.xhttp.download_endpoint_id);
+                if !found {
+                    return bad(
+                        "xhttp download endpoint is not an enabled authorized gateway endpoint",
+                    );
+                }
             }
+        } else {
+            inbound_binding_tids.insert(eff_tid);
         }
-        binding_tids.insert(eff_tid);
         bindings.insert(b.id.clone(), b.clone());
         domains.insert(b.domain.clone());
         users.insert(b.uuid.to_ascii_lowercase());
@@ -2367,14 +2626,13 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
     }
 
     let mut listeners: Vec<(String, i64, i64, String)> = Vec::new();
-    if s.node.role == "server" {
-        let srv_tunnels = effective_server_tunnels(&s.node, local);
-        for entry in &srv_tunnels {
+    if s.node.role != "client" {
+        for entry in &inbound_tunnels {
             if !entry.enabled {
                 continue;
             }
             let t_local = &entry.tunnel;
-            let has_bindings = binding_tids.contains(&entry.id);
+            let has_bindings = inbound_binding_tids.contains(&entry.id);
             if listen_host(&t_local.listen_host).parse::<IpAddr>().is_err() {
                 return bad("transport listen IP");
             }
@@ -2400,7 +2658,8 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
                     }
                 }
                 let (network, port_end) = if t_local.tsubasa.enabled() {
-                    let end = t_local.listen_port + i64::from(t_local.tsubasa.effective_port_count()) - 1;
+                    let end =
+                        t_local.listen_port + i64::from(t_local.tsubasa.effective_port_count()) - 1;
                     ("udp", end)
                 } else if t_local.hysteria2.enabled()
                     || (t_local.xhttp.enabled() && t_local.xhttp.http_version == "3")
@@ -2441,16 +2700,50 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         }
         ids.insert(m.id.clone());
         names.insert(m.name.clone());
-        let b = match bindings.get(&m.binding_id) {
-            Some(b) => b,
-            None => return bad("mapping references missing binding"),
-        };
-        if m.connect_endpoint_id != b.connect_endpoint_id {
-            return bad("mapping connect endpoint differs from binding");
+
+        let eff_hops = m.effective_hops();
+        if eff_hops.is_empty() || eff_hops.len() > model::MAX_ROUTE_HOPS {
+            return bad("mapping route hops");
         }
-        if !m.tunnel_id.is_empty() && !b.tunnel_id.is_empty() && m.tunnel_id != b.tunnel_id {
-            return bad("mapping tunnel differs from binding");
+        let mut prev_id = m.effective_ingress_id().to_string();
+        if !identifier_ok(&prev_id) {
+            return bad("mapping ingress identity");
         }
+        for hop in &eff_hops {
+            if !identifier_ok(&hop.next_node_id) || !identifier_ok(&hop.binding_id) {
+                return bad("mapping hop identity");
+            }
+            if prev_id == s.node.id || hop.next_node_id == s.node.id {
+                let Some(b) = bindings.get(&hop.binding_id) else {
+                    return bad("mapping references missing binding");
+                };
+                match peer_route::effective_hop_direction(hop) {
+                    peer_route::HopDirection::Forward => {
+                        if b.client_id != prev_id || b.server_id != hop.next_node_id {
+                            return bad("mapping forward hop disagrees with binding endpoints");
+                        }
+                    }
+                    peer_route::HopDirection::Reverse => {
+                        if b.server_id != prev_id || b.client_id != hop.next_node_id {
+                            return bad("mapping reverse hop disagrees with binding endpoints");
+                        }
+                    }
+                }
+                if eff_hops.len() == 1 {
+                    if m.connect_endpoint_id != b.connect_endpoint_id
+                        && (!m.connect_endpoint_id.is_empty() || m.hops.is_empty())
+                    {
+                        return bad("mapping connect endpoint differs from binding");
+                    }
+                    if !m.tunnel_id.is_empty() && !b.tunnel_id.is_empty() && m.tunnel_id != b.tunnel_id
+                    {
+                        return bad("mapping tunnel differs from binding");
+                    }
+                }
+            }
+            prev_id = hop.next_node_id.clone();
+        }
+
         if !(1..=32).contains(&m.pool) {
             return bad("mapping pool must be from 1 to 32");
         }
@@ -2467,7 +2760,7 @@ pub fn validate(s: &Snapshot, local: &LocalTLS) -> Result<(), String> {
         if domains.contains(&m.target_host) {
             return bad("target overlaps reverse control domain");
         }
-        if m.enabled && s.node.role == "server" {
+        if m.enabled && m.effective_ingress_id() == s.node.id {
             let h = listen_host(&m.listen_host).to_string();
             let ip: IpAddr = h.parse().unwrap();
             let network = mapping_net(&m.network).to_string();
@@ -2551,9 +2844,12 @@ fn ordered_snapshot(mut s: Snapshot) -> Snapshot {
 }
 
 fn binding_mux(mappings: &[Mapping], binding: &str) -> bool {
-    mappings
-        .iter()
-        .any(|m| m.enabled && m.binding_id == binding && mapping_net(&m.network) == "tcp" && m.mux)
+    mappings.iter().any(|m| {
+        m.enabled
+            && mapping_net(&m.network) == "tcp"
+            && m.mux
+            && m.all_binding_ids().iter().any(|bid| bid == binding)
+    })
 }
 
 pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
@@ -2569,7 +2865,8 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
         }],
         routing: PolicyRouting { rules: Vec::new() },
     };
-    if s.node.role == "server" && !s.bindings.is_empty() {
+    let has_inbound_bindings = s.bindings.iter().any(|b| b.server_id == s.node.id);
+    if s.node.role != "client" && has_inbound_bindings {
         if s.node.tunnels.is_empty() {
             doc.inbounds.push(PolicyInbound {
                 tag: "transport".to_string(),
@@ -2580,13 +2877,14 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
             let active_tids: HashSet<String> = s
                 .bindings
                 .iter()
+                .filter(|b| b.server_id == s.node.id)
                 .filter_map(|b| {
                     resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))
                         .ok()
                         .map(|(tid, _)| tid)
                 })
                 .collect();
-            for entry in effective_server_tunnels(&s.node, local) {
+            for entry in effective_inbound_tunnels(&s.node, local) {
                 if entry.enabled && active_tids.contains(&entry.id) {
                     doc.inbounds.push(PolicyInbound {
                         tag: format!("transport-{}", entry.id),
@@ -2598,7 +2896,7 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
         }
     }
     for b in &s.bindings {
-        if s.node.role == "server" {
+        if b.server_id == s.node.id {
             let in_tag = if s.node.tunnels.is_empty() {
                 "transport".to_string()
             } else {
@@ -2653,29 +2951,58 @@ pub fn build(s: &Snapshot, local: &LocalTLS) -> Result<Vec<u8>, String> {
         } else {
             vec![format!("full:{}", m.target_host)]
         };
-        if s.node.role == "server" {
+        let eff_hops = m.effective_hops();
+        let net_str = mapping_net(&m.network).to_string();
+        if m.effective_ingress_id() == s.node.id {
             let tag = format!("mapping-{}", m.id);
             doc.inbounds.push(PolicyInbound {
                 tag: tag.clone(),
                 listen: listen_host(&m.listen_host).to_string(),
                 port: m.listen_port,
             });
+            let first_bid = eff_hops
+                .first()
+                .map(|h| h.binding_id.as_str())
+                .unwrap_or(m.binding_id.as_str());
+            let out_tag = if m.is_legacy_single_reverse() {
+                format!("portal-{}", first_bid)
+            } else {
+                format!("route-{}-{}", m.id, first_bid)
+            };
             doc.routing.rules.push(PolicyRule {
                 inbound_tag: vec![tag],
                 user: Vec::new(),
                 domain,
-                network: Some("tcp".to_string()),
+                network: Some(net_str),
                 port: Some(m.target_port.to_string()),
-                outbound_tag: format!("portal-{}", m.binding_id),
+                outbound_tag: out_tag,
             });
-        } else {
+        } else if m.effective_egress_id() == s.node.id {
+            let last_bid = eff_hops
+                .last()
+                .map(|h| h.binding_id.as_str())
+                .unwrap_or(m.binding_id.as_str());
             doc.routing.rules.push(PolicyRule {
-                inbound_tag: vec![format!("bridge-{}", m.binding_id)],
+                inbound_tag: vec![format!("bridge-{}", last_bid)],
                 user: Vec::new(),
                 domain,
-                network: Some("tcp".to_string()),
+                network: Some(net_str),
                 port: Some(m.target_port.to_string()),
                 outbound_tag: "authorized".to_string(),
+            });
+        } else if let Some(idx) = eff_hops.iter().position(|h| h.next_node_id == s.node.id) {
+            let in_bid = &eff_hops[idx].binding_id;
+            let out_bid = eff_hops
+                .get(idx + 1)
+                .map(|h| h.binding_id.as_str())
+                .unwrap_or("");
+            doc.routing.rules.push(PolicyRule {
+                inbound_tag: vec![format!("transit-{}", in_bid)],
+                user: Vec::new(),
+                domain,
+                network: Some(net_str),
+                port: Some(m.target_port.to_string()),
+                outbound_tag: format!("transit-out-{}", out_bid),
             });
         }
     }
@@ -2864,62 +3191,6 @@ async fn read_vless_after_version<R: AsyncRead + Unpin>(
         _ => return Err("invalid address type".to_string()),
     };
     Ok((id, host, port, flow))
-}
-
-async fn respond_plain_vless_http_probe<IO: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut IO,
-    first_byte: u8,
-) {
-    let mut buf = Vec::with_capacity(512);
-    buf.push(first_byte);
-    let mut tmp = [0u8; 512];
-    let _ = tokio::time::timeout(Duration::from_millis(180), async {
-        while buf.len() < 512 {
-            match io.read(&mut tmp).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&tmp[..n]);
-                    if buf.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-                        || buf.windows(4).any(|w| w == b"\r\n\r\n")
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-    .await;
-
-    if buf.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
-        const H2_SERVER_PREFACE_GOAWAY: &[u8] = &[
-            0x00, 0x00, 0x12, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-            0x80, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x40, 0x00, 0x00,
-            0x00, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00,
-        ];
-        let _ = io.write_all(H2_SERVER_PREFACE_GOAWAY).await;
-        let _ = io.flush().await;
-        let _ = io.shutdown().await;
-        return;
-    }
-
-    let is_http1 = matches!(
-        buf.get(..4),
-        Some(b"GET " | b"HEAD" | b"POST" | b"PUT " | b"OPTI" | b"DELE" | b"PATC")
-    );
-    if is_http1 {
-        const NGINX_404_BODY: &[u8] = b"<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
-        let resp = format!(
-            "HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            NGINX_404_BODY.len()
-        );
-        let _ = io.write_all(resp.as_bytes()).await;
-        if !buf.starts_with(b"HEAD") {
-            let _ = io.write_all(NGINX_404_BODY).await;
-        }
-        let _ = io.flush().await;
-        let _ = io.shutdown().await;
-    }
 }
 
 pub fn encode_xudp(pkt: &[u8]) -> Vec<u8> {
@@ -3541,6 +3812,8 @@ struct ServerTransportHandle {
     quic_endpoints: Vec<quinn::Endpoint>,
     tsubasa_endpoint: Option<Arc<tsubasa::session::TsubasaServerEndpoint>>,
     tasks: Vec<tokio::task::AbortHandle>,
+    #[cfg(test)]
+    reality_cfg: Option<reality::RealityServerConfig>,
 }
 
 impl ServerTransportHandle {
@@ -3641,6 +3914,1315 @@ impl ServerMappingHandle {
     }
 }
 
+struct OutboundWorkerSession {
+    binding: Binding,
+    dialer: ClientSubchannelDialer,
+    active_streams: Arc<AtomicUsize>,
+    last_data_ms: AtomicU64,
+}
+
+const DEFAULT_PEER_UDP_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+struct PeerRouteContext {
+    self_node_id: parking_lot::RwLock<String>,
+    mappings: parking_lot::RwLock<Vec<Mapping>>,
+    limiters: parking_lot::RwLock<HashMap<String, (String, LiveLimiter)>>,
+    state_notify: Arc<tokio::sync::Notify>,
+    inbound_sessions: SessionMap,
+    inbound_mux_pool: MuxPoolMap,
+    inbound_mux_notify: Arc<tokio::sync::Notify>,
+    inbound_hy2_sessions: Arc<Mutex<HashMap<String, Vec<Arc<hysteria2::Hy2ServerSession>>>>>,
+    inbound_tsubasa_sessions:
+        Arc<Mutex<HashMap<String, Vec<Arc<tsubasa::session::TsubasaServerSession>>>>>,
+    inbound_udp_flows: Arc<peer_route::UdpFlowRegistry>,
+    outbound_sessions: Arc<Mutex<HashMap<String, Vec<Arc<OutboundWorkerSession>>>>>,
+    outbound_mux_pool: MuxPoolMap,
+    outbound_mux_notify: Arc<tokio::sync::Notify>,
+    outbound_udp_flows: Arc<peer_route::UdpFlowRegistry>,
+    udp_idle_timeout_ms: AtomicU64,
+    #[cfg(test)]
+    force_xudp_on_outbound_udp: AtomicBool,
+}
+
+enum UdpHopTx {
+    Hy2Client(Arc<hysteria2::Hy2ClientSession>, u32),
+    Hy2Server(Arc<hysteria2::Hy2ServerSession>, u32),
+    TsubasaClient(Arc<tsubasa::session::TsubasaClientSession>, u32),
+    TsubasaServer(Arc<tsubasa::session::TsubasaServerSession>, u32),
+    XudpStream(Arc<tokio::sync::Mutex<BoxWrite>>),
+}
+
+impl UdpHopTx {
+    async fn send_packet(&self, pkt_id: &mut u16, payload: &[u8]) -> Result<(), ()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Hy2Client(sess, flow_id) => {
+                *pkt_id = pkt_id.wrapping_add(1);
+                let max_dg = sess.max_datagram_size();
+                for dg in hysteria2::encode_hy2_udp_datagrams(*flow_id, *pkt_id, "0:0", payload, max_dg) {
+                    match sess.conn.send_datagram(dg) {
+                        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+                        Err(_) => return Err(()),
+                    }
+                }
+                Ok(())
+            }
+            Self::Hy2Server(sess, flow_id) => {
+                *pkt_id = pkt_id.wrapping_add(1);
+                let max_dg = sess.conn.max_datagram_size().unwrap_or(1200).min(1200);
+                for dg in hysteria2::encode_hy2_udp_datagrams(*flow_id, *pkt_id, "0:0", payload, max_dg) {
+                    match sess.conn.send_datagram(dg) {
+                        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+                        Err(_) => return Err(()),
+                    }
+                }
+                Ok(())
+            }
+            Self::TsubasaClient(sess, flow_id) => {
+                *pkt_id = pkt_id.wrapping_add(1);
+                let max_dg = sess.max_datagram_size();
+                for dg in hysteria2::encode_hy2_udp_datagrams(*flow_id, *pkt_id, "0:0", payload, max_dg) {
+                    sess.send_datagram(dg.to_vec()).await.map_err(|_| ())?;
+                }
+                Ok(())
+            }
+            Self::TsubasaServer(sess, flow_id) => {
+                *pkt_id = pkt_id.wrapping_add(1);
+                let max_dg = sess.max_datagram_size();
+                for dg in hysteria2::encode_hy2_udp_datagrams(*flow_id, *pkt_id, "0:0", payload, max_dg) {
+                    sess.send_datagram(dg.to_vec()).await.map_err(|_| ())?;
+                }
+                Ok(())
+            }
+            Self::XudpStream(wr) => {
+                let xudp = mux_proto::encode_xudp_keep(0, payload);
+                let mut g = wr.lock().await;
+                g.write_all(&xudp).await.map_err(|_| ())?;
+                g.flush().await.map_err(|_| ())
+            }
+        }
+    }
+}
+
+enum UdpHopRxSource {
+    Datagram {
+        rx: mpsc::Receiver<Vec<u8>>,
+        ctrl_rd: BoxRead,
+        _ctrl_wr_keepalive: BoxWrite,
+        _flow_guard: peer_route::UdpFlowGuard,
+    },
+    Xudp {
+        stream_rd: BoxRead,
+    },
+}
+
+fn pick_outbound_worker_inner(
+    outbound_sessions: &Arc<Mutex<HashMap<String, Vec<Arc<OutboundWorkerSession>>>>>,
+    binding_id: &str,
+    reserve_stream: bool,
+) -> Option<(
+    Arc<OutboundWorkerSession>,
+    Option<Arc<OutboundStreamCountGuard>>,
+)> {
+    let now_ms = mono_now_ms();
+    let mut g = outbound_sessions.lock().unwrap();
+    let list = g.get_mut(binding_id)?;
+    list.retain(|w| match &w.dialer {
+        ClientSubchannelDialer::Hy2(s, _) => !s.is_closed(),
+        ClientSubchannelDialer::Tsubasa(s, _) => !s.is_closed(),
+        ClientSubchannelDialer::Vless { .. } => true,
+    });
+    if list.is_empty() {
+        return None;
+    }
+    let mut best: Option<&Arc<OutboundWorkerSession>> = None;
+    let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX, usize::MAX);
+    for (idx, w) in list.iter().enumerate() {
+        let active = w.active_streams.load(Ordering::Relaxed);
+        let tier = match &w.dialer {
+            ClientSubchannelDialer::Vless { .. } => active,
+            ClientSubchannelDialer::Hy2(_, _) | ClientSubchannelDialer::Tsubasa(_, _) => {
+                active / HY2_SOFT_STREAMS_PER_CONN
+            }
+        };
+        let last_data = w.last_data_ms.load(Ordering::Relaxed);
+        let is_warm = last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+        let key = (tier, !is_warm, u64::MAX.saturating_sub(last_data), active, idx);
+        if key < best_key {
+            best_key = key;
+            best = Some(w);
+        }
+    }
+    let chosen = best?.clone();
+    let guard = if reserve_stream {
+        Some(OutboundStreamCountGuard::new(&chosen.active_streams))
+    } else {
+        None
+    };
+    Some((chosen, guard))
+}
+
+fn pick_outbound_worker(
+    outbound_sessions: &Arc<Mutex<HashMap<String, Vec<Arc<OutboundWorkerSession>>>>>,
+    binding_id: &str,
+) -> Option<Arc<OutboundWorkerSession>> {
+    pick_outbound_worker_inner(outbound_sessions, binding_id, false).map(|(w, _)| w)
+}
+
+fn pick_outbound_worker_guarded(
+    outbound_sessions: &Arc<Mutex<HashMap<String, Vec<Arc<OutboundWorkerSession>>>>>,
+    binding_id: &str,
+) -> Option<(Arc<OutboundWorkerSession>, Arc<OutboundStreamCountGuard>)> {
+    pick_outbound_worker_inner(outbound_sessions, binding_id, true)
+        .map(|(w, g)| (w, g.expect("reserved outbound stream guard")))
+}
+
+async fn open_forward_mux_carrier(
+    worker: &OutboundWorkerSession,
+    proto: mux_proto::SingMuxProto,
+) -> Result<Arc<mux_proto::SingMuxOpener>, String> {
+    let mut stream = worker.dialer.dial_port(mux_proto::PORT_SING_MUX).await?;
+    let mut hdr = Vec::with_capacity(21);
+    hdr.extend_from_slice(mux_proto::SING_MUX_PREFACE);
+    hdr.push(0x01);
+    hdr.push(proto as u8);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        stream.write_all(&hdr).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "forward mux preface timeout".to_string())?
+    .map_err(|e| e.to_string())?;
+    mux_proto::SingMuxOpener::new(stream, proto).await
+}
+
+async fn acquire_outbound_mux_opener(
+    mux_pool: &MuxPoolMap,
+    mux_notify: &Arc<tokio::sync::Notify>,
+    worker: &Arc<OutboundWorkerSession>,
+    mux_type: &str,
+    desired_pool: usize,
+) -> Result<(Arc<mux_proto::SingMuxOpener>, mux_proto::MuxStreamGuard), String> {
+    let proto = mux_proto::SingMuxProto::from_mux_type(mux_type)
+        .ok_or_else(|| format!("unsupported mux_type {mux_type:?}"))?;
+    let key = (worker.binding.id.clone(), mux_type.to_string());
+    let need_more;
+    let existing = {
+        let now_ms = mono_now_ms();
+        let mut g = mux_pool.lock().unwrap();
+        let list = g.entry(key.clone()).or_default();
+        list.retain(|o| !o.is_closed());
+        need_more = list.len() < desired_pool;
+        let mut best: Option<(&Arc<mux_proto::SingMuxOpener>, usize)> = None;
+        let mut best_key = (usize::MAX, true, u64::MAX, usize::MAX);
+        for (idx, opener) in list.iter().enumerate() {
+            let active = opener.active_streams.load(Ordering::Relaxed);
+            let last_data = opener.last_data_ms.load(Ordering::Relaxed);
+            let is_warm =
+                last_data > 0 && now_ms.saturating_sub(last_data) <= WARM_DATA_WINDOW_MS;
+            let k = (active, !is_warm, u64::MAX.saturating_sub(last_data), idx);
+            if k < best_key {
+                best_key = k;
+                best = Some((opener, active));
+            }
+        }
+        best.map(|(op, prev_active)| (op.clone(), op.reserve_stream(), prev_active))
+    };
+
+    if let Some((op, guard, prev_active)) = existing {
+        if need_more && prev_active > 0 {
+            let w_bg = worker.clone();
+            let mp_bg = mux_pool.clone();
+            let mn_bg = mux_notify.clone();
+            let k_bg = key;
+            tokio::spawn(async move {
+                if let Ok(new_op) = open_forward_mux_carrier(&w_bg, proto).await {
+                    let mut g = mp_bg.lock().unwrap();
+                    let list = g.entry(k_bg).or_default();
+                    list.retain(|o| !o.is_closed());
+                    if list.len() < 32 {
+                        list.push(new_op);
+                    }
+                    drop(g);
+                    mn_bg.notify_waiters();
+                }
+            });
+        }
+        return Ok((op, guard));
+    }
+
+    let opener = open_forward_mux_carrier(worker, proto).await?;
+    let guard = opener.reserve_stream();
+    {
+        let mut g = mux_pool.lock().unwrap();
+        let list = g.entry(key).or_default();
+        list.retain(|o| !o.is_closed());
+        if list.len() < 32 {
+            list.push(opener.clone());
+        }
+    }
+    mux_notify.notify_waiters();
+    Ok((opener, guard))
+}
+
+impl PeerRouteContext {
+    fn new(state_notify: Arc<tokio::sync::Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            self_node_id: parking_lot::RwLock::new(String::new()),
+            mappings: parking_lot::RwLock::new(Vec::new()),
+            limiters: parking_lot::RwLock::new(HashMap::new()),
+            state_notify,
+            inbound_sessions: Arc::new(Mutex::new(HashMap::new())),
+            inbound_mux_pool: Arc::new(Mutex::new(HashMap::new())),
+            inbound_mux_notify: Arc::new(tokio::sync::Notify::new()),
+            inbound_hy2_sessions: Arc::new(Mutex::new(HashMap::new())),
+            inbound_tsubasa_sessions: Arc::new(Mutex::new(HashMap::new())),
+            inbound_udp_flows: Arc::new(peer_route::UdpFlowRegistry::new()),
+            outbound_sessions: Arc::new(Mutex::new(HashMap::new())),
+            outbound_mux_pool: Arc::new(Mutex::new(HashMap::new())),
+            outbound_mux_notify: Arc::new(tokio::sync::Notify::new()),
+            outbound_udp_flows: Arc::new(peer_route::UdpFlowRegistry::new()),
+            udp_idle_timeout_ms: AtomicU64::new(DEFAULT_PEER_UDP_IDLE_TIMEOUT_MS),
+            #[cfg(test)]
+            force_xudp_on_outbound_udp: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_standalone() -> Arc<Self> {
+        Self::new(Arc::new(tokio::sync::Notify::new()))
+    }
+
+    fn udp_flow_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.udp_idle_timeout_ms.load(Ordering::Relaxed).max(50))
+    }
+
+    fn sync_snapshot(&self, s: &Snapshot) {
+        *self.self_node_id.write() = s.node.id.clone();
+        {
+            let mut lg = self.limiters.write();
+            let enabled_ids: HashSet<&str> = s
+                .mappings
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.id.as_str())
+                .collect();
+            lg.retain(|id, _| enabled_ids.contains(id.as_str()));
+            for m in &s.mappings {
+                if !m.enabled {
+                    continue;
+                }
+                let rate_bps = bandwidth_bytes(&m.bandwidth_limit).unwrap_or(0) as u64;
+                if let Some((raw, existing)) = lg.get_mut(&m.id) {
+                    if raw != &m.bandwidth_limit {
+                        existing.set_rate(rate_bps);
+                        *raw = m.bandwidth_limit.clone();
+                    }
+                } else {
+                    lg.insert(
+                        m.id.clone(),
+                        (m.bandwidth_limit.clone(), BandwidthLimiter::new(rate_bps)),
+                    );
+                }
+            }
+        }
+        *self.mappings.write() = if s.node.disabled {
+            Vec::new()
+        } else {
+            s.mappings.clone()
+        };
+        self.state_notify.notify_waiters();
+    }
+
+    fn is_mapping_enabled(&self, mapping_id: &str) -> bool {
+        self.mappings
+            .read()
+            .iter()
+            .any(|m| m.id == mapping_id && m.enabled)
+    }
+
+    async fn wait_until_mapping_disabled(&self, mapping_id: &str) {
+        loop {
+            let notified = self.state_notify.notified();
+            if !self.is_mapping_enabled(mapping_id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn limiter_for(&self, mapping_id: &str) -> LiveLimiter {
+        if let Some((_, lim)) = self.limiters.read().get(mapping_id) {
+            return lim.clone();
+        }
+        BandwidthLimiter::new(0)
+    }
+
+    fn authorize_hop(
+        &self,
+        incoming_binding_id: &str,
+        header: peer_route::PeerRouteHeader,
+    ) -> Result<peer_route::AuthorizedRouteAction, String> {
+        let self_id = self.self_node_id.read().clone();
+        let maps = self.mappings.read();
+        peer_route::authorize_peer_route_hop(&self_id, &maps, incoming_binding_id, header)
+    }
+
+    fn authorize_direct_vision(
+        &self,
+        incoming_binding_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<Mapping> {
+        let self_id = self.self_node_id.read().clone();
+        let maps = self.mappings.read();
+        peer_route::authorize_direct_vision_forward(&self_id, &maps, incoming_binding_id, host, port)
+    }
+
+    async fn wait_for_outbound_worker_guarded(
+        &self,
+        binding_id: &str,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(Arc<OutboundWorkerSession>, Arc<OutboundStreamCountGuard>), String> {
+        if let Some(pair) = pick_outbound_worker_guarded(&self.outbound_sessions, binding_id) {
+            return Ok(pair);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < deadline {
+            let notified = self.state_notify.notified();
+            tokio::select! {
+                _ = stop_rx.changed() => return Err("stopped".to_string()),
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if let Some(pair) = pick_outbound_worker_guarded(&self.outbound_sessions, binding_id) {
+                return Ok(pair);
+            }
+        }
+        Err(format!("outbound binding {binding_id} not connected"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_tcp_hop(
+        &self,
+        binding_id: &str,
+        direction: peer_route::HopDirection,
+        header: &peer_route::PeerRouteHeader,
+        initial_payload: &[u8],
+        mux_type: &str,
+        desired_pool: usize,
+        one_hop_vision_target: Option<(&str, u16)>,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> Result<BoxStream, String> {
+        match direction {
+            peer_route::HopDirection::Forward => {
+                let (worker, worker_guard) =
+                    self.wait_for_outbound_worker_guarded(binding_id, stop_rx).await?;
+                worker.last_data_ms.store(mono_now_ms(), Ordering::Relaxed);
+                if !mux_type.is_empty() {
+                    let wire_hdr = header.encode_with_payload(initial_payload)?;
+                    let dom = if worker.binding.domain.trim().is_empty() {
+                        "peer.route"
+                    } else {
+                        worker.binding.domain.trim()
+                    };
+                    let (opener, guard) = acquire_outbound_mux_opener(
+                        &self.outbound_mux_pool,
+                        &self.outbound_mux_notify,
+                        &worker,
+                        mux_type,
+                        desired_pool,
+                    )
+                    .await?;
+                    match opener
+                        .open_tcp_substream_with_guard(
+                            dom,
+                            peer_route::PORT_PEER_ROUTE,
+                            &wire_hdr,
+                            guard,
+                        )
+                        .await
+                    {
+                        Ok(s) => return Ok(CountedBoxStream::wrap(s, worker_guard)),
+                        Err(_) => {
+                            {
+                                let mut g = self.outbound_mux_pool.lock().unwrap();
+                                if let Some(list) = g.get_mut(&(
+                                    worker.binding.id.clone(),
+                                    mux_type.to_string(),
+                                )) {
+                                    list.retain(|o| !Arc::ptr_eq(o, &opener) && !o.is_closed());
+                                }
+                            }
+                            let (retry_op, retry_guard) = acquire_outbound_mux_opener(
+                                &self.outbound_mux_pool,
+                                &self.outbound_mux_notify,
+                                &worker,
+                                mux_type,
+                                desired_pool,
+                            )
+                            .await?;
+                            return retry_op
+                                .open_tcp_substream_with_guard(
+                                    dom,
+                                    peer_route::PORT_PEER_ROUTE,
+                                    &wire_hdr,
+                                    retry_guard,
+                                )
+                                .await
+                                .map(|s| CountedBoxStream::wrap(s, worker_guard));
+                        }
+                    }
+                }
+
+                if let Some((t_host, t_port)) = one_hop_vision_target {
+                    if t_port > peer_route::PORT_PEER_ROUTE {
+                        if let ClientSubchannelDialer::Vless {
+                            ref dial_ep,
+                            ref all_eps,
+                            ref client_cfg,
+                            ref binding,
+                            uuid_bytes,
+                            ref gw_addr,
+                            ref vless_enc_cli,
+                        } = worker.dialer
+                        {
+                            if !client_cfg.xhttp.enabled()
+                                && normalize_flow(&client_cfg.flow).ok() == Some(FLOW_VISION)
+                            {
+                                let mut s = dial_vless_session_host_port(
+                                    dial_ep,
+                                    all_eps,
+                                    client_cfg,
+                                    binding,
+                                    uuid_bytes,
+                                    gw_addr,
+                                    vless_enc_cli.clone(),
+                                    Some(t_host),
+                                    t_port,
+                                )
+                                .await?;
+                                if !initial_payload.is_empty() {
+                                    tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, async {
+                                        s.write_all(initial_payload).await?;
+                                        s.flush().await
+                                    })
+                                    .await
+                                    .map_err(|_| "vision write timeout".to_string())?
+                                    .map_err(|e| e.to_string())?;
+                                }
+                                return Ok(CountedBoxStream::wrap(s, worker_guard));
+                            }
+                        }
+                    }
+                }
+
+                let mut stream = worker
+                    .dialer
+                    .dial_port(peer_route::PORT_PEER_ROUTE)
+                    .await?;
+                let wire_hdr = header.encode_with_payload(initial_payload)?;
+                tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, async {
+                    stream.write_all(&wire_hdr).await?;
+                    stream.flush().await
+                })
+                .await
+                .map_err(|_| "peer route header write timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+                Ok(CountedBoxStream::wrap(stream, worker_guard))
+            }
+            peer_route::HopDirection::Reverse => {
+                let has_any = || -> bool {
+                    pick_hy2_session(&self.inbound_hy2_sessions, binding_id, true).is_some()
+                        || pick_tsubasa_session(&self.inbound_tsubasa_sessions, binding_id).is_some()
+                        || pick_session(&self.inbound_sessions, binding_id).is_some()
+                };
+                if !has_any() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                    while tokio::time::Instant::now() < deadline {
+                        let notified = self.state_notify.notified();
+                        tokio::select! {
+                            _ = stop_rx.changed() => return Err("stopped".to_string()),
+                            _ = notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                        if has_any() {
+                            break;
+                        }
+                    }
+                }
+
+                let wire_hdr = header.encode_with_payload(initial_payload)?;
+
+                if mux_type.is_empty() {
+                    if let Some(hy2_sess) =
+                        pick_hy2_session(&self.inbound_hy2_sessions, binding_id, true)
+                    {
+                        return hy2_sess
+                            .open_reverse_tcp_stream(
+                                "peer.route",
+                                peer_route::PORT_PEER_ROUTE,
+                                &wire_hdr,
+                            )
+                            .await;
+                    }
+                    if let Some(ts_sess) =
+                        pick_tsubasa_session(&self.inbound_tsubasa_sessions, binding_id)
+                    {
+                        let target_addr = hysteria2::format_hy2_addr(
+                            "peer.route",
+                            peer_route::PORT_PEER_ROUTE,
+                        );
+                        let s = ts_sess
+                            .open_reverse_tcp_with_init(&target_addr, &wire_hdr)
+                            .await?;
+                        return Ok(Box::new(s));
+                    }
+                }
+
+                let sess = pick_session(&self.inbound_sessions, binding_id)
+                    .ok_or_else(|| format!("inbound binding {binding_id} not connected"))?;
+                sess.maybe_probe_on_open();
+
+                if !mux_type.is_empty() {
+                    let (opener, guard) = acquire_mux_opener(
+                        &self.inbound_mux_pool,
+                        &self.inbound_mux_notify,
+                        &sess,
+                        binding_id,
+                        mux_type,
+                        desired_pool,
+                        stop_rx,
+                    )
+                    .await
+                    .ok_or_else(|| "reverse mux opener unavailable".to_string())?;
+                    return opener
+                        .open_tcp_substream_with_guard(
+                            "peer.route",
+                            peer_route::PORT_PEER_ROUTE,
+                            &wire_hdr,
+                            guard,
+                        )
+                        .await;
+                }
+
+                let (stream_id, in_rx) = sess
+                    .open_stream()
+                    .ok_or_else(|| "inbound control session stream limit".to_string())?;
+                if wire_hdr.len() <= OPTIMAL_DATA_CHUNK {
+                    if sess
+                        .sender
+                        .send_ctrl(peer_route::FRAME_PEER_ROUTE, stream_id, wire_hdr)
+                        .await
+                        .is_err()
+                    {
+                        sess.close_stream(stream_id);
+                        return Err("control session closed".to_string());
+                    }
+                } else {
+                    let hdr_only = header.encode()?;
+                    if sess
+                        .sender
+                        .send_ctrl(peer_route::FRAME_PEER_ROUTE, stream_id, hdr_only)
+                        .await
+                        .is_err()
+                    {
+                        sess.close_stream(stream_id);
+                        return Err("control session closed".to_string());
+                    }
+                    for chunk in initial_payload.chunks(OPTIMAL_DATA_CHUNK) {
+                        if sess
+                            .sender
+                            .send_data(FRAME_DATA, stream_id, chunk.to_vec())
+                            .await
+                            .is_err()
+                        {
+                            sess.close_stream(stream_id);
+                            return Err("control session closed".to_string());
+                        }
+                    }
+                }
+                Ok(Box::new(peer_route::ControlMuxStream::new(
+                    stream_id,
+                    in_rx,
+                    sess.sender.ctrl_tx.clone(),
+                    sess.sender.data_tx.clone(),
+                    sess.streams.clone(),
+                    Some(sess.active_streams.clone()),
+                    bytes::Bytes::new(),
+                )))
+            }
+        }
+    }
+
+    async fn open_downstream_udp_hop(
+        &self,
+        binding_id: &str,
+        direction: peer_route::HopDirection,
+        base_header: &peer_route::PeerRouteHeader,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(UdpHopTx, UdpHopRxSource), String> {
+        let mut header = base_header.clone();
+        header.channel = peer_route::PeerChannelKind::L4Udp;
+        header.udp_flow_id = 0;
+
+        #[cfg(test)]
+        let force_xudp = self.force_xudp_on_outbound_udp.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let force_xudp = false;
+
+        let mut dgram_setup: Option<(
+            UdpHopTx,
+            mpsc::Receiver<Vec<u8>>,
+            peer_route::UdpFlowGuard,
+        )> = None;
+
+        let mut ctrl_stream = match direction {
+            peer_route::HopDirection::Forward => {
+                let (worker, worker_guard) =
+                    self.wait_for_outbound_worker_guarded(binding_id, stop_rx).await?;
+                worker.last_data_ms.store(mono_now_ms(), Ordering::Relaxed);
+                if !force_xudp {
+                    match &worker.dialer {
+                        ClientSubchannelDialer::Hy2(hy2_sess, _) if hy2_sess.udp_supported => {
+                            let flow_id = self.outbound_udp_flows.alloc_flow_id(direction);
+                            let (tx, rx) = mpsc::channel(256);
+                            let guard = self.outbound_udp_flows.register(
+                                binding_id.to_string(),
+                                flow_id,
+                                tx,
+                            );
+                            header.udp_flow_id = flow_id;
+                            dgram_setup = Some((
+                                UdpHopTx::Hy2Client(hy2_sess.clone(), flow_id),
+                                rx,
+                                guard,
+                            ));
+                        }
+                        ClientSubchannelDialer::Tsubasa(ts_sess, _) => {
+                            let flow_id = self.outbound_udp_flows.alloc_flow_id(direction);
+                            let (tx, rx) = mpsc::channel(256);
+                            let guard = self.outbound_udp_flows.register(
+                                binding_id.to_string(),
+                                flow_id,
+                                tx,
+                            );
+                            header.udp_flow_id = flow_id;
+                            dgram_setup = Some((
+                                UdpHopTx::TsubasaClient(ts_sess.clone(), flow_id),
+                                rx,
+                                guard,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut stream = worker
+                    .dialer
+                    .dial_port(peer_route::PORT_PEER_ROUTE)
+                    .await?;
+                let wire_hdr = header.encode_with_payload(&[])?;
+                tokio::time::timeout(STREAM_SOCKET_WRITE_TIMEOUT, async {
+                    stream.write_all(&wire_hdr).await?;
+                    stream.flush().await
+                })
+                .await
+                .map_err(|_| "peer route header write timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+                CountedBoxStream::wrap(stream, worker_guard)
+            }
+            peer_route::HopDirection::Reverse => {
+                let has_any = || -> bool {
+                    pick_hy2_session(&self.inbound_hy2_sessions, binding_id, false).is_some()
+                        || pick_tsubasa_session(&self.inbound_tsubasa_sessions, binding_id).is_some()
+                        || pick_session(&self.inbound_sessions, binding_id).is_some()
+                };
+                if !has_any() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                    while tokio::time::Instant::now() < deadline {
+                        let notified = self.state_notify.notified();
+                        tokio::select! {
+                            _ = stop_rx.changed() => return Err("stopped".to_string()),
+                            _ = notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                        if has_any() {
+                            break;
+                        }
+                    }
+                }
+                if !force_xudp {
+                    if let Some(hy2_sess) =
+                        pick_hy2_session(&self.inbound_hy2_sessions, binding_id, false)
+                    {
+                        let flow_id = self.inbound_udp_flows.alloc_flow_id(direction);
+                        let (tx, rx) = mpsc::channel(256);
+                        let guard = self.inbound_udp_flows.register(
+                            binding_id.to_string(),
+                            flow_id,
+                            tx,
+                        );
+                        header.udp_flow_id = flow_id;
+                        dgram_setup = Some((UdpHopTx::Hy2Server(hy2_sess, flow_id), rx, guard));
+                    } else if let Some(ts_sess) =
+                        pick_tsubasa_session(&self.inbound_tsubasa_sessions, binding_id)
+                    {
+                        let flow_id = self.inbound_udp_flows.alloc_flow_id(direction);
+                        let (tx, rx) = mpsc::channel(256);
+                        let guard = self.inbound_udp_flows.register(
+                            binding_id.to_string(),
+                            flow_id,
+                            tx,
+                        );
+                        header.udp_flow_id = flow_id;
+                        dgram_setup =
+                            Some((UdpHopTx::TsubasaServer(ts_sess, flow_id), rx, guard));
+                    }
+                }
+                self.open_tcp_hop(binding_id, direction, &header, &[], "", 1, None, stop_rx)
+                    .await?
+            }
+        };
+
+        let mut ready = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(8), ctrl_stream.read_exact(&mut ready))
+            .await
+            .map_err(|_| "peer route L4Udp ready timeout".to_string())?
+            .map_err(|e| format!("peer route L4Udp rejected: {e}"))?;
+        if ready != [0x00] {
+            return Err("peer route L4Udp non-zero status".to_string());
+        }
+
+        let (ctrl_rd, ctrl_wr) = split_box_stream(ctrl_stream);
+        if let Some((hop_tx, rx, guard)) = dgram_setup {
+            Ok((
+                hop_tx,
+                UdpHopRxSource::Datagram {
+                    rx,
+                    ctrl_rd,
+                    _ctrl_wr_keepalive: ctrl_wr,
+                    _flow_guard: guard,
+                },
+            ))
+        } else {
+            Ok((
+                UdpHopTx::XudpStream(Arc::new(tokio::sync::Mutex::new(ctrl_wr))),
+                UdpHopRxSource::Xudp { stream_rd: ctrl_rd },
+            ))
+        }
+    }
+
+    async fn arm_upstream_udp_hop_and_ack(
+        &self,
+        incoming_binding_id: &str,
+        from_inbound: bool,
+        incoming_flow_id: u32,
+        up_stream: BoxStream,
+    ) -> Result<(UdpHopTx, UdpHopRxSource), ()> {
+        if incoming_flow_id != 0 {
+            let expected_parity = if from_inbound { 1 } else { 0 };
+            if (incoming_flow_id & peer_route::PEER_UDP_FLOW_HIGH_BIT) == 0
+                || (incoming_flow_id & 1) != expected_parity
+            {
+                return Err(());
+            }
+        }
+
+        let (ctrl_rd, mut ctrl_wr) = split_box_stream(up_stream);
+        let mut dgram_armed: Option<(
+            UdpHopTx,
+            mpsc::Receiver<Vec<u8>>,
+            peer_route::UdpFlowGuard,
+        )> = None;
+
+        if (incoming_flow_id & peer_route::PEER_UDP_FLOW_HIGH_BIT) != 0 {
+            if from_inbound {
+                if let Some(hy2_sess) =
+                    pick_hy2_session(&self.inbound_hy2_sessions, incoming_binding_id, false)
+                {
+                    let (tx, rx) = mpsc::channel(256);
+                    let guard = self
+                        .inbound_udp_flows
+                        .try_register(incoming_binding_id.to_string(), incoming_flow_id, tx)
+                        .ok_or(())?;
+                    dgram_armed =
+                        Some((UdpHopTx::Hy2Server(hy2_sess, incoming_flow_id), rx, guard));
+                } else if let Some(ts_sess) =
+                    pick_tsubasa_session(&self.inbound_tsubasa_sessions, incoming_binding_id)
+                {
+                    let (tx, rx) = mpsc::channel(256);
+                    let guard = self
+                        .inbound_udp_flows
+                        .try_register(incoming_binding_id.to_string(), incoming_flow_id, tx)
+                        .ok_or(())?;
+                    dgram_armed = Some((
+                        UdpHopTx::TsubasaServer(ts_sess, incoming_flow_id),
+                        rx,
+                        guard,
+                    ));
+                }
+            } else if let Some(worker) =
+                pick_outbound_worker(&self.outbound_sessions, incoming_binding_id)
+            {
+                match &worker.dialer {
+                    ClientSubchannelDialer::Hy2(hy2_sess, _) if hy2_sess.udp_supported => {
+                        let (tx, rx) = mpsc::channel(256);
+                        let guard = self
+                            .outbound_udp_flows
+                            .try_register(incoming_binding_id.to_string(), incoming_flow_id, tx)
+                            .ok_or(())?;
+                        dgram_armed = Some((
+                            UdpHopTx::Hy2Client(hy2_sess.clone(), incoming_flow_id),
+                            rx,
+                            guard,
+                        ));
+                    }
+                    ClientSubchannelDialer::Tsubasa(ts_sess, _) => {
+                        let (tx, rx) = mpsc::channel(256);
+                        let guard = self
+                            .outbound_udp_flows
+                            .try_register(incoming_binding_id.to_string(), incoming_flow_id, tx)
+                            .ok_or(())?;
+                        dgram_armed = Some((
+                            UdpHopTx::TsubasaClient(ts_sess.clone(), incoming_flow_id),
+                            rx,
+                            guard,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if dgram_armed.is_none() {
+                return Err(());
+            }
+        }
+
+        // Flush ready-ACK (0x00) strictly AFTER `UdpFlowRegistry::register` has completed.
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            ctrl_wr.write_all(&[0x00]).await?;
+            ctrl_wr.flush().await
+        })
+        .await
+        .map_or(true, |r| r.is_err())
+        {
+            return Err(());
+        }
+
+        if let Some((hop_tx, rx, guard)) = dgram_armed {
+            Ok((
+                hop_tx,
+                UdpHopRxSource::Datagram {
+                    rx,
+                    ctrl_rd,
+                    _ctrl_wr_keepalive: ctrl_wr,
+                    _flow_guard: guard,
+                },
+            ))
+        } else {
+            Ok((
+                UdpHopTx::XudpStream(Arc::new(tokio::sync::Mutex::new(ctrl_wr))),
+                UdpHopRxSource::Xudp { stream_rd: ctrl_rd },
+            ))
+        }
+    }
+}
+
+async fn wait_for_udp_flow_idle(last_active_ms: &AtomicU64, idle_timeout: Duration) {
+    let idle_ms = (idle_timeout.as_millis() as u64).max(50);
+    loop {
+        let last = last_active_ms.load(Ordering::Relaxed);
+        let now = mono_now_ms();
+        let elapsed = now.saturating_sub(last);
+        if elapsed >= idle_ms {
+            return;
+        }
+        let remaining_ms = (idle_ms - elapsed).max(10);
+        tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+    }
+}
+
+async fn recv_udp_hop_packet(src: &mut UdpHopRxSource) -> Option<Vec<u8>> {
+    match src {
+        UdpHopRxSource::Datagram {
+            ref mut rx,
+            ref mut ctrl_rd,
+            ..
+        } => {
+            let mut eof_probe = [0u8; 1];
+            tokio::select! {
+                pkt_opt = rx.recv() => pkt_opt,
+                _ = ctrl_rd.read(&mut eof_probe) => None,
+            }
+        }
+        UdpHopRxSource::Xudp { ref mut stream_rd } => {
+            match peer_route::read_xudp_datagram_from_stream(&mut *stream_rd).await {
+                Ok(Some(pkt)) => Some(pkt),
+                _ => None,
+            }
+        }
+    }
+}
+
+async fn relay_raw_streams_peer_egress(
+    target_stream: TcpStream,
+    tunnel_stream: BoxStream,
+    lim: LiveLimiter,
+) {
+    let (tr, tw) = target_stream.into_split();
+    let (mut rr, mut rw) = split_box_stream(tunnel_stream);
+    let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+    let target_to_tunnel_closed = Arc::new(AtomicBool::new(false));
+    let tunnel_to_target_closed = Arc::new(AtomicBool::new(false));
+
+    let target_to_tunnel = copy_one_way_coalesced(
+        tr,
+        &mut *rw,
+        Some(lim),
+        None,
+        last_active_ms.clone(),
+        target_to_tunnel_closed.clone(),
+        tunnel_to_target_closed.clone(),
+        false,
+    );
+    let tunnel_to_target = copy_one_way_coalesced(
+        &mut *rr,
+        tw,
+        None,
+        None,
+        last_active_ms,
+        tunnel_to_target_closed,
+        target_to_tunnel_closed,
+        true,
+    );
+
+    let _ = tokio::join!(target_to_tunnel, tunnel_to_target);
+}
+
+async fn relay_box_streams_transit(
+    up_stream: BoxStream,
+    dn_stream: BoxStream,
+    lim: LiveLimiter,
+    up_already_eof: bool,
+) {
+    let (mut ur, mut uw) = split_box_stream(up_stream);
+    let (mut dr, mut dw) = split_box_stream(dn_stream);
+    let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+    let up_closed = Arc::new(AtomicBool::new(up_already_eof));
+    let dn_closed = Arc::new(AtomicBool::new(false));
+
+    if up_already_eof {
+        let _ = tokio::time::timeout(Duration::from_secs(5), dw.shutdown()).await;
+        copy_one_way_coalesced(
+            &mut *dr,
+            &mut *uw,
+            Some(lim),
+            None,
+            last_active_ms,
+            dn_closed,
+            up_closed,
+            false,
+        )
+        .await;
+        return;
+    }
+
+    let up_to_dn = copy_one_way_coalesced(
+        &mut *ur,
+        &mut *dw,
+        Some(lim.clone()),
+        None,
+        last_active_ms.clone(),
+        up_closed.clone(),
+        dn_closed.clone(),
+        true,
+    );
+    let dn_to_up = copy_one_way_coalesced(
+        &mut *dr,
+        &mut *uw,
+        Some(lim),
+        None,
+        last_active_ms,
+        dn_closed,
+        up_closed,
+        false,
+    );
+
+    let _ = tokio::join!(up_to_dn, dn_to_up);
+}
+
+async fn handle_peer_route_stream(
+    peer_ctx: Arc<PeerRouteContext>,
+    incoming_binding_id: &str,
+    from_inbound: bool,
+    mut stream: BoxStream,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let Ok(Ok(header)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        peer_route::PeerRouteHeader::read_from_stream(&mut stream),
+    )
+    .await
+    else {
+        return;
+    };
+    handle_peer_route_decoded(
+        peer_ctx,
+        incoming_binding_id,
+        from_inbound,
+        header,
+        stream,
+        stop_rx,
+    )
+    .await;
+}
+
+async fn handle_peer_route_decoded(
+    peer_ctx: Arc<PeerRouteContext>,
+    incoming_binding_id: &str,
+    from_inbound: bool,
+    header: peer_route::PeerRouteHeader,
+    mut up_stream: BoxStream,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let channel = header.channel;
+    let incoming_flow_id = header.udp_flow_id;
+    let Ok(action) = peer_ctx.authorize_hop(incoming_binding_id, header) else {
+        return;
+    };
+
+    match channel {
+        peer_route::PeerChannelKind::L4Tcp => match action {
+            peer_route::AuthorizedRouteAction::Egress {
+                mapping,
+                target_host,
+                target_port,
+            } => {
+                let Ok(addrs) = resolve_socket_addrs(&target_host, target_port as i64).await else {
+                    return;
+                };
+                let Ok(Ok(target_stream)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    TcpStream::connect(addrs.as_slice()),
+                )
+                .await
+                else {
+                    return;
+                };
+                configure_tcp_stream(&target_stream);
+                let lim = peer_ctx.limiter_for(&mapping.id);
+                relay_raw_streams_peer_egress(target_stream, up_stream, lim).await;
+            }
+            peer_route::AuthorizedRouteAction::Relay {
+                mapping,
+                next_hop,
+                forwarded_header,
+            } => {
+                let mux_t = mapping.effective_mux_type().unwrap_or_default();
+                let pool = mapping.pool.clamp(1, 32) as usize;
+                let lim = peer_ctx.limiter_for(&mapping.id);
+                let (init_bytes, up_eof) =
+                    peer_route::try_drain_ready_bytes(&mut up_stream, 16384).await;
+                if !init_bytes.is_empty() {
+                    lim.wait(init_bytes.len()).await;
+                }
+                let Ok(dn_stream) = peer_ctx
+                    .open_tcp_hop(
+                        &next_hop.binding_id,
+                        next_hop.direction,
+                        &forwarded_header,
+                        &init_bytes,
+                        &mux_t,
+                        pool,
+                        None,
+                        &mut stop_rx,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                relay_box_streams_transit(up_stream, dn_stream, lim, up_eof).await;
+            }
+        },
+        peer_route::PeerChannelKind::L4Udp => match action {
+            peer_route::AuthorizedRouteAction::Egress {
+                mapping,
+                target_host,
+                target_port,
+            } => {
+                let Ok(target_sa) = resolve_socket_addr(&target_host, target_port as i64).await
+                else {
+                    return;
+                };
+                let Ok(udp_sock) = bind_client_udp_ephemeral(target_sa) else {
+                    return;
+                };
+                let Ok((up_tx, mut up_rx)) = peer_ctx
+                    .arm_upstream_udp_hop_and_ack(
+                        incoming_binding_id,
+                        from_inbound,
+                        incoming_flow_id,
+                        up_stream,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let lim_up = peer_ctx.limiter_for(&mapping.id);
+                let lim_dn = lim_up.clone();
+                let udp_arc = Arc::new(udp_sock);
+                let udp_recv = udp_arc.clone();
+                let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+                let last_up = last_active_ms.clone();
+                let last_dn = last_active_ms.clone();
+                let idle_timeout = peer_ctx.udp_flow_idle_timeout();
+
+                let uplink_fut = async move {
+                    while let Some(pkt) = recv_udp_hop_packet(&mut up_rx).await {
+                        last_up.store(mono_now_ms(), Ordering::Relaxed);
+                        lim_up.wait(pkt.len()).await;
+                        if udp_arc.send(&pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let downlink_fut = async move {
+                    let mut buf = vec![0u8; 65535];
+                    let mut pkt_id: u16 = 0;
+                    while let Ok(n) = udp_recv.recv(&mut buf).await {
+                        if n == 0 {
+                            continue;
+                        }
+                        last_dn.store(mono_now_ms(), Ordering::Relaxed);
+                        lim_dn.wait(n).await;
+                        if up_tx.send_packet(&mut pkt_id, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = peer_ctx.wait_until_mapping_disabled(&mapping.id) => {}
+                    _ = wait_for_udp_flow_idle(&last_active_ms, idle_timeout) => {}
+                    _ = uplink_fut => {}
+                    _ = downlink_fut => {}
+                }
+            }
+            peer_route::AuthorizedRouteAction::Relay {
+                mapping,
+                next_hop,
+                forwarded_header,
+            } => {
+                let Ok((dn_tx, mut dn_rx)) = peer_ctx
+                    .open_downstream_udp_hop(
+                        &next_hop.binding_id,
+                        next_hop.direction,
+                        &forwarded_header,
+                        &mut stop_rx,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let Ok((up_tx, mut up_rx)) = peer_ctx
+                    .arm_upstream_udp_hop_and_ack(
+                        incoming_binding_id,
+                        from_inbound,
+                        incoming_flow_id,
+                        up_stream,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let lim_up = peer_ctx.limiter_for(&mapping.id);
+                let lim_dn = lim_up.clone();
+                let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+                let last_up = last_active_ms.clone();
+                let last_dn = last_active_ms.clone();
+                let idle_timeout = peer_ctx.udp_flow_idle_timeout();
+
+                let uplink_fut = async move {
+                    let mut up_pkt_id: u16 = 0;
+                    while let Some(pkt) = recv_udp_hop_packet(&mut up_rx).await {
+                        last_up.store(mono_now_ms(), Ordering::Relaxed);
+                        lim_up.wait(pkt.len()).await;
+                        if dn_tx.send_packet(&mut up_pkt_id, &pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let downlink_fut = async move {
+                    let mut dn_pkt_id: u16 = 0;
+                    while let Some(pkt) = recv_udp_hop_packet(&mut dn_rx).await {
+                        last_dn.store(mono_now_ms(), Ordering::Relaxed);
+                        lim_dn.wait(pkt.len()).await;
+                        if up_tx.send_packet(&mut dn_pkt_id, &pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = peer_ctx.wait_until_mapping_disabled(&mapping.id) => {}
+                    _ = wait_for_udp_flow_idle(&last_active_ms, idle_timeout) => {}
+                    _ = uplink_fut => {}
+                    _ = downlink_fut => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control_frame_peer_route(
+    id: u32,
+    payload: Vec<u8>,
+    binding_id: &str,
+    from_inbound: bool,
+    peer_ctx: &Arc<PeerRouteContext>,
+    sender: &SessionSender,
+    streams_map: &Arc<Mutex<HashMap<u32, mpsc::Sender<(u8, Vec<u8>)>>>>,
+    active_streams: Option<Arc<AtomicUsize>>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let Ok((header, consumed)) = peer_route::PeerRouteHeader::decode_slice(&payload) else {
+        sender.send_ctrl_bg(FRAME_RESET, id, Vec::new());
+        return;
+    };
+    let (stx, srx) = mpsc::channel::<(u8, Vec<u8>)>(STREAM_CHAN_CAP);
+    {
+        let mut map = streams_map.lock().unwrap();
+        if map.len() >= MAX_STREAMS || map.contains_key(&id) {
+            sender.send_ctrl_bg(FRAME_RESET, id, Vec::new());
+            return;
+        }
+        map.insert(id, stx);
+        if let Some(ref cnt) = active_streams {
+            cnt.store(map.len(), Ordering::Relaxed);
+        }
+    }
+    let trailing = bytes::Bytes::copy_from_slice(&payload[consumed..]);
+    let mux_stream: BoxStream = Box::new(peer_route::ControlMuxStream::new(
+        id,
+        srx,
+        sender.ctrl_tx.clone(),
+        sender.data_tx.clone(),
+        streams_map.clone(),
+        active_streams,
+        trailing,
+    ));
+    let ctx = peer_ctx.clone();
+    let bid = binding_id.to_string();
+    tokio::spawn(async move {
+        handle_peer_route_decoded(ctx, &bid, from_inbound, header, mux_stream, stop_rx).await;
+    });
+}
+
 struct ServerRuntime {
     transports: HashMap<String, ServerTransportHandle>,
     mappings: HashMap<String, ServerMappingHandle>,
@@ -3655,27 +5237,37 @@ struct ServerRuntime {
     app_req_seq: Arc<AtomicU32>,
     hy2_udp_sid_seq: Arc<AtomicU32>,
     tsubasa_udp_sid_seq: Arc<AtomicU32>,
+    inbound_bids: Mutex<HashSet<String>>,
+    peer_ctx: Arc<PeerRouteContext>,
     /// Mappings whose own listener could not be bound (mapping id -> last error). They are
     /// isolated from the rest of the gateway and retried on every reconcile.
     failed_mappings: HashMap<String, String>,
 }
 
 impl ServerRuntime {
+    #[cfg(test)]
     fn new() -> Self {
+        let peer_ctx = PeerRouteContext::new_standalone();
+        Self::with_peer_ctx(peer_ctx)
+    }
+
+    fn with_peer_ctx(peer_ctx: Arc<PeerRouteContext>) -> Self {
         Self {
             transports: HashMap::new(),
             mappings: HashMap::new(),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: peer_ctx.inbound_sessions.clone(),
             pending_apps: PendingAppHub::new(),
-            mux_pool: Arc::new(Mutex::new(HashMap::new())),
-            mux_notify: Arc::new(tokio::sync::Notify::new()),
-            hy2_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mux_pool: peer_ctx.inbound_mux_pool.clone(),
+            mux_notify: peer_ctx.inbound_mux_notify.clone(),
+            hy2_sessions: peer_ctx.inbound_hy2_sessions.clone(),
             hy2_udp_routes: Arc::new(Mutex::new(HashMap::new())),
-            tsubasa_sessions: Arc::new(Mutex::new(HashMap::new())),
+            tsubasa_sessions: peer_ctx.inbound_tsubasa_sessions.clone(),
             tsubasa_udp_routes: Arc::new(Mutex::new(HashMap::new())),
             app_req_seq: Arc::new(AtomicU32::new(1)),
             hy2_udp_sid_seq: Arc::new(AtomicU32::new(1)),
             tsubasa_udp_sid_seq: Arc::new(AtomicU32::new(1)),
+            inbound_bids: Mutex::new(HashSet::new()),
+            peer_ctx,
             failed_mappings: HashMap::new(),
         }
     }
@@ -3686,6 +5278,21 @@ impl ServerRuntime {
         linked: &Mutex<HashSet<String>>,
         state_notify: &tokio::sync::Notify,
     ) {
+        let mut evicted_bids = HashSet::new();
+        {
+            let mut ib = self.inbound_bids.lock().unwrap();
+            ib.retain(|bid| {
+                if keep_ids.contains(bid) {
+                    true
+                } else {
+                    evicted_bids.insert(bid.clone());
+                    false
+                }
+            });
+            for bid in keep_ids {
+                ib.insert(bid.clone());
+            }
+        }
         let mut evicted_handles = Vec::new();
         {
             let mut sg = self.sessions.lock().unwrap();
@@ -3693,6 +5300,7 @@ impl ServerRuntime {
                 if keep_ids.contains(bid) {
                     true
                 } else {
+                    evicted_bids.insert(bid.clone());
                     evicted_handles.append(list);
                     false
                 }
@@ -3707,6 +5315,7 @@ impl ServerRuntime {
                 if keep_ids.contains(bid) {
                     true
                 } else {
+                    evicted_bids.insert(bid.clone());
                     for s in list.drain(..) {
                         s.conn.close(0u32.into(), b"");
                     }
@@ -3720,6 +5329,7 @@ impl ServerRuntime {
                 if keep_ids.contains(bid) {
                     true
                 } else {
+                    evicted_bids.insert(bid.clone());
                     for s in list.drain(..) {
                         s.close();
                     }
@@ -3733,10 +5343,10 @@ impl ServerRuntime {
             .retain(|(bid, _), _| keep_ids.contains(bid));
         self.pending_apps.retain_bindings(keep_ids);
         let mut unlinked_any = false;
-        {
+        if !evicted_bids.is_empty() {
             let mut lg = linked.lock().unwrap();
             let before = lg.len();
-            lg.retain(|bid| keep_ids.contains(bid));
+            lg.retain(|bid| !evicted_bids.contains(bid));
             if lg.len() != before {
                 unlinked_any = true;
             }
@@ -3832,6 +5442,7 @@ impl ClientSharedTable {
             .iter()
             .find(|m| {
                 m.enabled
+                    && m.is_legacy_single_reverse()
                     && m.binding_id == binding_id
                     && mapping_net(&m.network) == "tcp"
                     && m.effective_mux_type().unwrap_or_default().is_empty()
@@ -3846,15 +5457,21 @@ impl ClientSharedTable {
     fn allow_mux_proto(&self, binding_id: &str, proto_str: &str) -> bool {
         self.mappings.read().iter().any(|m| {
             m.enabled
-                && m.binding_id == binding_id
                 && mapping_net(&m.network) == "tcp"
                 && m.effective_mux_type().unwrap_or_default() == proto_str
+                && ((m.is_legacy_single_reverse() && m.binding_id == binding_id)
+                    || m.effective_hops().iter().any(|h| {
+                        h.binding_id == binding_id
+                            && peer_route::effective_hop_direction(h)
+                                == peer_route::HopDirection::Reverse
+                    }))
         })
     }
 
     fn has_non_mux_tcp(&self, binding_id: &str) -> bool {
         self.mappings.read().iter().any(|m| {
             m.enabled
+                && m.is_legacy_single_reverse()
                 && m.binding_id == binding_id
                 && mapping_net(&m.network) == "tcp"
                 && m.effective_mux_type().unwrap_or_default().is_empty()
@@ -3864,7 +5481,13 @@ impl ClientSharedTable {
     fn enabled_mux_protos(&self, binding_id: &str) -> Vec<(&'static str, usize)> {
         let mut out: Vec<(&'static str, usize)> = Vec::new();
         for m in self.mappings.read().iter() {
-            if m.enabled && m.binding_id == binding_id && mapping_net(&m.network) == "tcp" {
+            let uses_rev = (m.is_legacy_single_reverse() && m.binding_id == binding_id)
+                || m.effective_hops().iter().any(|h| {
+                    h.binding_id == binding_id
+                        && peer_route::effective_hop_direction(h)
+                            == peer_route::HopDirection::Reverse
+                });
+            if m.enabled && uses_rev && mapping_net(&m.network) == "tcp" {
                 if let Some(p) = m
                     .effective_mux_type()
                     .ok()
@@ -3896,6 +5519,7 @@ impl ClientSharedTable {
             .iter()
             .find(|m| {
                 m.enabled
+                    && m.is_legacy_single_reverse()
                     && m.binding_id == binding_id
                     && mapping_net(&m.network) == "tcp"
                     && m.effective_mux_type().unwrap_or_default() == proto_str
@@ -3922,6 +5546,7 @@ impl ClientSharedTable {
             .iter()
             .find(|m| {
                 if !m.enabled
+                    || !m.is_legacy_single_reverse()
                     || m.binding_id != binding_id
                     || m.target_host != host
                     || m.target_port != port
@@ -3953,6 +5578,7 @@ impl ClientSharedTable {
             .iter()
             .find(|m| {
                 m.enabled
+                    && m.is_legacy_single_reverse()
                     && m.binding_id == binding_id
                     && mapping_net(&m.network) == "udp"
                     && m.target_host == host
@@ -4002,38 +5628,48 @@ impl ClientBindingGroup {
 struct ClientRuntime {
     shared: Arc<ClientSharedTable>,
     groups: HashMap<String, ClientBindingGroup>,
+    peer_ctx: Arc<PeerRouteContext>,
 }
 
 impl ClientRuntime {
-    fn new() -> Self {
+    fn with_peer_ctx(peer_ctx: Arc<PeerRouteContext>) -> Self {
         Self {
             shared: ClientSharedTable::new(),
             groups: HashMap::new(),
+            peer_ctx,
         }
     }
 
     fn stop_all(&mut self, linked: &Mutex<HashSet<String>>, state_notify: &tokio::sync::Notify) {
         for (_, mut grp) in self.groups.drain() {
+            let bid = grp.spec.binding.id.clone();
             grp.stop_all(linked, state_notify);
+            self.peer_ctx.outbound_sessions.lock().unwrap().remove(&bid);
+            self.peer_ctx
+                .outbound_mux_pool
+                .lock()
+                .unwrap()
+                .retain(|(b, _), _| b != &bid);
         }
         self.shared.sync(&[]);
     }
 }
 
 struct RunningInstance {
-    role: String,
     linked: Arc<Mutex<HashSet<String>>>,
+    peer_ctx: Arc<PeerRouteContext>,
     server: ServerRuntime,
     client: ClientRuntime,
 }
 
 impl RunningInstance {
-    fn new(role: &str) -> Self {
+    fn new(state_notify: Arc<tokio::sync::Notify>) -> Self {
+        let peer_ctx = PeerRouteContext::new(state_notify);
         Self {
-            role: role.to_string(),
             linked: Arc::new(Mutex::new(HashSet::new())),
-            server: ServerRuntime::new(),
-            client: ClientRuntime::new(),
+            server: ServerRuntime::with_peer_ctx(peer_ctx.clone()),
+            client: ClientRuntime::with_peer_ctx(peer_ctx.clone()),
+            peer_ctx,
         }
     }
 
@@ -4196,17 +5832,83 @@ fn build_tls_server_config(local: &LocalTLS) -> Result<Arc<rustls::ServerConfig>
         .with_single_cert(certs, key)
         .map_err(|e| e.to_string())?;
     cfg.alpn_protocols = if local.xhttp.enabled() {
-        match xhttp::xhttp_effective_http_version(&local.xhttp, false) {
-            "1.1" => vec![b"http/1.1".to_vec()],
-            "2" => vec![b"h2".to_vec()],
-            _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        }
+        xhttp::xhttp_alpn_protocols(&local.xhttp, false)
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect()
     } else {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     };
+    cfg.enable_secret_extraction = true;
     Ok(Arc::new(cfg))
 }
 
+fn build_browser_tls_client_cfg(
+    local: &LocalTLS,
+    server_name: String,
+) -> Result<reality::BrowserTlsClientConfig, String> {
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+        if !local.ca_pem.trim().is_empty() {
+            let mut custom = rustls::RootCertStore::empty();
+            let mut reader = BufReader::new(local.ca_pem.as_bytes());
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert.map_err(|e| e.to_string())?;
+                custom.add(cert).map_err(|e| e.to_string())?;
+            }
+            if custom.is_empty() {
+                return Err("no valid CA certificates found in ca_pem".to_string());
+            }
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(custom),
+                fast_crypto_provider(),
+            )
+            .build()
+            .map_err(|e| e.to_string())?
+        } else {
+            static DEFAULT_VERIFIER: OnceLock<
+                Arc<dyn rustls::client::danger::ServerCertVerifier>,
+            > = OnceLock::new();
+            DEFAULT_VERIFIER
+                .get_or_init(|| {
+                    let mut store = rustls::RootCertStore::empty();
+                    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                    for sys_ca in ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"] {
+                        if let Ok(pem_bytes) = std::fs::read(sys_ca) {
+                            let mut reader = BufReader::new(&pem_bytes[..]);
+                            let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+                                .filter_map(Result::ok)
+                                .collect();
+                            if !certs.is_empty() {
+                                let _ = store.add_parsable_certificates(certs);
+                            }
+                        }
+                    }
+                    rustls::client::WebPkiServerVerifier::builder_with_provider(
+                        Arc::new(store),
+                        fast_crypto_provider(),
+                    )
+                    .build()
+                    .expect("default WebPkiServerVerifier")
+                })
+                .clone()
+        };
+    let alpn = if local.xhttp.enabled() {
+        xhttp::xhttp_alpn_protocols(&local.xhttp, false)
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect()
+    } else {
+        vec!["h2".to_string(), "http/1.1".to_string()]
+    };
+    Ok(reality::BrowserTlsClientConfig {
+        server_name,
+        fingerprint: local.reality.fingerprint.clone(),
+        alpn,
+        verifier,
+    })
+}
+
+#[cfg(test)]
 fn build_tls_client_config_with_sni(
     local: &LocalTLS,
     enable_sni: bool,
@@ -4238,11 +5940,10 @@ fn build_tls_client_config_with_sni(
     };
     let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
     cfg.alpn_protocols = if local.xhttp.enabled() {
-        match xhttp::xhttp_effective_http_version(&local.xhttp, false) {
-            "1.1" => vec![b"http/1.1".to_vec()],
-            "2" => vec![b"h2".to_vec()],
-            _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        }
+        xhttp::xhttp_alpn_protocols(&local.xhttp, false)
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect()
     } else {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     };
@@ -4296,15 +5997,10 @@ fn build_reality_client_cfg(
         .first()
         .cloned()
         .unwrap_or_else(|| domain.trim().to_string());
-    let alpn = if local.xhttp.enabled() {
-        match xhttp::xhttp_effective_http_version(&local.xhttp, true) {
-            "1.1" => vec!["http/1.1".to_string()],
-            "2" => vec!["h2".to_string()],
-            _ => vec!["h2".to_string(), "http/1.1".to_string()],
-        }
-    } else {
-        vec!["h2".to_string(), "http/1.1".to_string()]
-    };
+    let alpn = xhttp::xhttp_alpn_protocols(&local.xhttp, true)
+        .iter()
+        .map(|p| (*p).to_string())
+        .collect();
     let spider_y = parse_spider_y(&local.reality.spider_y).unwrap_or_default();
     Ok(reality::RealityClientConfig {
         server_name,
@@ -4324,16 +6020,10 @@ async fn accept_outer_vision_inner(
     tls_server_cfg: Option<Arc<rustls::ServerConfig>>,
     reality_cfg: Option<reality::RealityServerConfig>,
 ) -> Option<vision::VisionInner> {
-    let is_vision = normalize_flow(&local.flow).unwrap_or_default() == FLOW_VISION;
     if local.reality.enabled() {
         let rcfg = reality_cfg?;
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            reality::reality_accept_stream(tcp_stream, &rcfg),
-        )
-        .await
-        {
-            Ok(Ok(Some(s))) => Some(vision::VisionInner::Reality(Box::new(s))),
+        match reality::reality_accept_stream(tcp_stream, &rcfg).await {
+            Ok(Some(s)) => Some(vision::VisionInner::Reality(Box::new(s))),
             _ => None,
         }
     } else if !local.cert_pem.is_empty()
@@ -4341,22 +6031,14 @@ async fn accept_outer_vision_inner(
         && (local.transport_security == "tls" || (local.xhttp.enabled() && local.xhttp.tls))
     {
         let cfg = tls_server_cfg?;
-        if is_vision && !local.xhttp.enabled() {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                vision::RustlsSpliceStream::accept(tcp_stream, cfg),
-            )
-            .await
-            {
-                Ok(Ok(s)) => Some(vision::VisionInner::Rustls(Box::new(s))),
-                _ => None,
-            }
-        } else {
-            let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)).await {
-                Ok(Ok(s)) => Some(vision::VisionInner::Boxed(Box::new(s))),
-                _ => None,
-            }
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            vision::RustlsSpliceStream::accept(tcp_stream, cfg),
+        )
+        .await
+        {
+            Ok(Ok(s)) => Some(vision::VisionInner::Rustls(Box::new(s))),
+            _ => None,
         }
     } else {
         Some(vision::VisionInner::Boxed(Box::new(tcp_stream)))
@@ -4383,11 +6065,10 @@ async fn connect_outer_vision_inner(
         .map_err(|e| e.to_string())?;
     configure_tcp_stream(&tcp);
 
-    let is_vision = normalize_flow(&local.flow).unwrap_or_default() == FLOW_VISION;
     if local.reality.enabled() {
         let rcfg = build_reality_client_cfg(&local, &gw_addr, &binding.domain)?;
         let s = tokio::time::timeout(
-            Duration::from_secs(8),
+            Duration::from_secs(30),
             reality::reality_connect_stream(tcp, &rcfg),
         )
         .await
@@ -4395,29 +6076,15 @@ async fn connect_outer_vision_inner(
         .map_err(|e| e.to_string())?;
         Ok(vision::VisionInner::Reality(Box::new(s)))
     } else if local.transport_security == "tls" || (local.xhttp.enabled() && local.xhttp.tls) {
-        let cfg_sni = build_tls_client_config_with_sni(&local, true)?;
-        let server_name = ServerName::try_from(cert_verify_name)
-            .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
-        if is_vision && !local.xhttp.enabled() {
-            let s = tokio::time::timeout(
-                Duration::from_secs(8),
-                vision::RustlsSpliceStream::connect(tcp, cfg_sni, server_name),
-            )
-            .await
-            .map_err(|_| "tls handshake timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-            Ok(vision::VisionInner::Rustls(Box::new(s)))
-        } else {
-            let connector = tokio_rustls::TlsConnector::from(cfg_sni);
-            let s = tokio::time::timeout(
-                Duration::from_secs(8),
-                connector.connect(server_name, tcp),
-            )
-            .await
-            .map_err(|_| "tls handshake timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-            Ok(vision::VisionInner::Boxed(Box::new(s)))
-        }
+        let bcfg = build_browser_tls_client_cfg(&local, cert_verify_name)?;
+        let s = tokio::time::timeout(
+            Duration::from_secs(30),
+            reality::browser_tls_connect_stream(tcp, &bcfg),
+        )
+        .await
+        .map_err(|_| "tls handshake timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(vision::VisionInner::Reality(Box::new(s)))
     } else {
         Ok(vision::VisionInner::Boxed(Box::new(tcp)))
     }
@@ -4428,10 +6095,14 @@ async fn connect_outer_stream(
     local: LocalTLS,
     binding: Binding,
     gw_addr: String,
-) -> Result<BoxStream, String> {
-    Ok(connect_outer_vision_inner(remote_addr, local, binding, gw_addr)
-        .await?
-        .into_box_stream())
+) -> Result<(BoxStream, Option<Vec<u8>>), String> {
+    let inner = connect_outer_vision_inner(remote_addr, local, binding, gw_addr).await?;
+    let alpn = match &inner {
+        vision::VisionInner::Reality(s) => s.alpn_protocol().map(|a| a.to_vec()),
+        vision::VisionInner::Rustls(s) => s.alpn_protocol().map(|a| a.to_vec()),
+        vision::VisionInner::Boxed(_) => None,
+    };
+    Ok((inner.into_box_stream(), alpn))
 }
 
 struct PendingAppHub {
@@ -4517,6 +6188,7 @@ impl PendingAppHub {
 type PendingAppMap = Arc<PendingAppHub>;
 type MuxPoolMap = Arc<Mutex<HashMap<(String, String), Vec<Arc<mux_proto::SingMuxOpener>>>>>;
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_reverse_subchannel(
     mut stream: BoxStream,
     port: u16,
@@ -4524,6 +6196,8 @@ async fn accept_reverse_subchannel(
     pending_apps: &PendingAppMap,
     mux_pool: &MuxPoolMap,
     mux_notify: &Arc<tokio::sync::Notify>,
+    peer_ctx: &Arc<PeerRouteContext>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     match port {
         mux_proto::PORT_APPLICATION => {
@@ -4563,12 +6237,51 @@ async fn accept_reverse_subchannel(
             {
                 return;
             }
-            if &hdr[..19] != mux_proto::SING_MUX_PREFACE || hdr[19] != 0x00 {
+            if &hdr[..19] != mux_proto::SING_MUX_PREFACE || (hdr[19] != 0x00 && hdr[19] != 0x01) {
                 return;
             }
             let Some(proto) = mux_proto::SingMuxProto::from_wire_byte(hdr[20]) else {
                 return;
             };
+            if hdr[19] == 0x01 {
+                let bid_sub = binding.id.clone();
+                let ctx_sub = peer_ctx.clone();
+                let stop_sub_root = stop_rx.clone();
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = mux_proto::serve_sing_mux_responder(stream, proto, move |mut sub| {
+                        let bid = bid_sub.clone();
+                        let ctx = ctx_sub.clone();
+                        let stop_s = stop_sub_root.clone();
+                        tokio::spawn(async move {
+                            let Ok(Ok((_host, req_port, is_udp))) = tokio::time::timeout(
+                                Duration::from_secs(8),
+                                mux_proto::read_sing_mux_stream_request(&mut sub),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if is_udp || req_port != peer_route::PORT_PEER_ROUTE {
+                                let _ = mux_proto::write_sing_mux_stream_response(
+                                    &mut sub,
+                                    Some("unsupported forward mux request"),
+                                )
+                                .await;
+                                return;
+                            }
+                            if mux_proto::write_sing_mux_stream_response(&mut sub, None)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            handle_peer_route_stream(ctx, &bid, true, sub, stop_s).await;
+                        });
+                    }) => {}
+                }
+                return;
+            }
             let Ok(opener) = mux_proto::SingMuxOpener::new(stream, proto).await else {
                 return;
             };
@@ -4606,6 +6319,7 @@ async fn serve_vless_session(
     pending_apps: PendingAppMap,
     mux_pool: MuxPoolMap,
     mux_notify: Arc<tokio::sync::Notify>,
+    peer_ctx: Arc<PeerRouteContext>,
     linked: Arc<Mutex<HashSet<String>>>,
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
@@ -4619,7 +6333,7 @@ async fn serve_vless_session(
         let raw_stream = outer.into_box_stream();
         tokio::select! {
             _ = conn_stop.changed() => return,
-            res = tokio::time::timeout(Duration::from_secs(8), dec.handshake(raw_stream)) => {
+            res = tokio::time::timeout(Duration::from_secs(4), dec.handshake(raw_stream)) => {
                 match res {
                     Ok(Ok(s)) => outer = vision::VisionInner::Boxed(s),
                     Ok(Err(e)) => {
@@ -4694,14 +6408,11 @@ async fn serve_vless_session(
 
     let (uuid_bytes, domain, port, client_flow) = tokio::select! {
         _ = conn_stop.changed() => return,
-        res = tokio::time::timeout(Duration::from_secs(8), async {
+        res = tokio::time::timeout(Duration::from_secs(4), async {
             let mut io = VisionInnerIo(&mut outer);
             let mut first = [0u8; 1];
             io.read_exact(&mut first).await.map_err(|e| e.to_string())?;
             if first[0] != 0 {
-                if !has_vless_dec {
-                    respond_plain_vless_http_probe(&mut io, first[0]).await;
-                }
                 return Err("unsupported vless version".to_string());
             }
             read_vless_after_version(&mut io).await
@@ -4739,11 +6450,13 @@ async fn serve_vless_session(
         );
         return;
     }
+    let is_direct_vision_target =
+        port > peer_route::PORT_PEER_ROUTE && expected_flow == FLOW_VISION;
     let Some(binding) = bindings
         .iter()
         .find(|b| {
             parse_uuid(&b.uuid).ok() == Some(uuid_bytes)
-                && b.domain.eq_ignore_ascii_case(&domain)
+                && (is_direct_vision_target || b.domain.eq_ignore_ascii_case(&domain))
         })
         .cloned()
     else {
@@ -4757,17 +6470,37 @@ async fn serve_vless_session(
         );
         return;
     };
+    let direct_vision_mapping = if is_direct_vision_target {
+        let Some(m) = peer_ctx.authorize_direct_vision(&binding.id, &domain, port) else {
+            log_tunnel(
+                &logger,
+                "WARN",
+                format!(
+                    "server vless unauthorized direct target binding_id={} target={}:{}",
+                    binding.id, domain, port
+                ),
+            );
+            return;
+        };
+        Some(m)
+    } else if port > peer_route::PORT_PEER_ROUTE {
+        return;
+    } else {
+        None
+    };
+
     let stream: BoxStream = if expected_flow == FLOW_VISION {
-        let mut resp_flight = Vec::with_capacity(1500);
-        resp_flight.extend_from_slice(&[0, 0]);
-        vision::append_initial_camouflage(&mut resp_flight, &uuid_bytes);
-        {
-            let mut io = VisionInnerIo(&mut outer);
-            if io.write_all(&resp_flight).await.is_err() || io.flush().await.is_err() {
-                return;
+        if has_vless_dec {
+            {
+                let mut io = VisionInnerIo(&mut outer);
+                if io.write_all(&[0, 0]).await.is_err() || io.flush().await.is_err() {
+                    return;
+                }
             }
+            vision::wrap_vision_inner(outer, uuid_bytes, false)
+        } else {
+            vision::wrap_vision_inner_server_deferred_resp(outer, uuid_bytes)
         }
-        vision::wrap_vision_inner_started(outer, uuid_bytes)
     } else {
         let mut s = outer.into_box_stream();
         if s.write_all(&[0, 0]).await.is_err() || s.flush().await.is_err() {
@@ -4775,6 +6508,24 @@ async fn serve_vless_session(
         }
         s
     };
+
+    if let Some(m) = direct_vision_mapping {
+        let Ok(addrs) = resolve_socket_addrs(&domain, port as i64).await else {
+            return;
+        };
+        let Ok(Ok(target_stream)) = tokio::time::timeout(
+            Duration::from_secs(8),
+            TcpStream::connect(addrs.as_slice()),
+        )
+        .await
+        else {
+            return;
+        };
+        configure_tcp_stream(&target_stream);
+        let lim = peer_ctx.limiter_for(&m.id);
+        relay_raw_streams_peer_egress(target_stream, stream, lim).await;
+        return;
+    }
 
     if port == mux_proto::PORT_APPLICATION || port == mux_proto::PORT_SING_MUX {
         accept_reverse_subchannel(
@@ -4784,8 +6535,15 @@ async fn serve_vless_session(
             &pending_apps,
             &mux_pool,
             &mux_notify,
+            &peer_ctx,
+            conn_stop,
         )
         .await;
+        return;
+    }
+
+    if port == peer_route::PORT_PEER_ROUTE {
+        handle_peer_route_stream(peer_ctx, &binding.id, true, stream, conn_stop).await;
         return;
     }
 
@@ -4794,6 +6552,7 @@ async fn serve_vless_session(
         binding,
         sessions,
         Some(pending_apps),
+        peer_ctx,
         linked,
         state_notify,
         logger,
@@ -4808,6 +6567,7 @@ async fn serve_established_session(
     binding: Binding,
     sessions: SessionMap,
     pending_apps: Option<PendingAppMap>,
+    peer_ctx: Arc<PeerRouteContext>,
     linked: Arc<Mutex<HashSet<String>>>,
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
@@ -4923,6 +6683,19 @@ async fn serve_established_session(
                         handle.sender.send_ctrl_bg(FRAME_PONG, 0, random_ping_padding());
                     }
                     FRAME_PONG => {}
+                    peer_route::FRAME_PEER_ROUTE => {
+                        handle_control_frame_peer_route(
+                            id,
+                            payload,
+                            &binding.id,
+                            true,
+                            &peer_ctx,
+                            &handle.sender,
+                            &streams_map,
+                            Some(handle.active_streams.clone()),
+                            conn_stop.clone(),
+                        );
+                    }
                     FRAME_DATA | FRAME_HALF | FRAME_RESET => {
                         if kind == FRAME_RESET {
                             if let Some(ref pa) = pending_apps {
@@ -4984,6 +6757,8 @@ fn start_server_transport(
     let mut transport_ln: Option<std::net::TcpListener> = None;
     let mut transport_udp: Option<std::net::UdpSocket> = None;
     let mut tsubasa_endpoint: Option<Arc<tsubasa::session::TsubasaServerEndpoint>> = None;
+    #[cfg(test)]
+    let mut transport_reality_cfg: Option<reality::RealityServerConfig> = None;
     let addr = crate::config::join_host_port(listen_host(&local.listen_host), local.listen_port);
     if local.tsubasa.enabled() {
         let ep = tsubasa::session::TsubasaServerEndpoint::bind(
@@ -5038,6 +6813,7 @@ fn start_server_transport(
             let mux_notify_c = server.mux_notify.clone();
             let ts_sessions_c = server.tsubasa_sessions.clone();
             let ts_udp_routes_c = server.tsubasa_udp_routes.clone();
+            let peer_ctx_c = server.peer_ctx.clone();
             let linked_clone = linked.clone();
             let notify_clone = state_notify.clone();
             let logger_clone = logger.clone();
@@ -5076,12 +6852,14 @@ fn start_server_transport(
                             let mn = mux_notify_c.clone();
                             let ts_map = ts_sessions_c.clone();
                             let udp_routes = ts_udp_routes_c.clone();
+                            let pctx = peer_ctx_c.clone();
                             let linked = linked_clone.clone();
                             let notify_c = notify_clone.clone();
                             let log_c = logger_clone.clone();
                             let mut conn_stop = rx.clone();
                             tokio::spawn(async move {
                                 let dgram_sess = ts_sess.clone();
+                                let dgram_pctx = pctx.clone();
                                 let mut dgram_stop = conn_stop.clone();
                                 let dgram_task = tokio::spawn(async move {
                                     let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
@@ -5091,6 +6869,12 @@ fn start_server_transport(
                                             dg_res = dgram_sess.recv_datagram() => {
                                                 let Ok(dg) = dg_res else { break };
                                                 if let Some((sid, _addr, payload)) = defrag.push(&dg) {
+                                                    if dgram_pctx
+                                                        .inbound_udp_flows
+                                                        .dispatch(&dgram_sess.binding.id, sid, &payload)
+                                                    {
+                                                        continue;
+                                                    }
                                                     let _ = forward_keyed_udp_datagram(
                                                         &udp_routes,
                                                         &dgram_sess.binding.id,
@@ -5121,6 +6905,7 @@ fn start_server_transport(
                                             let pa_st = pa.clone();
                                             let mp_st = mp.clone();
                                             let mn_st = mn.clone();
+                                            let pctx_st = pctx.clone();
                                             let l_st = linked.clone();
                                             let n_st = notify_c.clone();
                                             let lg_st = log_c.clone();
@@ -5132,6 +6917,16 @@ fn start_server_transport(
                                                 {
                                                     accept_reverse_subchannel(
                                                         boxed, port, &b_st, &pa_st, &mp_st, &mn_st,
+                                                        &pctx_st, cs_st,
+                                                    )
+                                                    .await;
+                                                } else if port == peer_route::PORT_PEER_ROUTE {
+                                                    handle_peer_route_stream(
+                                                        pctx_st,
+                                                        &b_st.id,
+                                                        true,
+                                                        boxed,
+                                                        cs_st,
                                                     )
                                                     .await;
                                                 } else {
@@ -5140,6 +6935,7 @@ fn start_server_transport(
                                                         b_st,
                                                         s_st,
                                                         Some(pa_st),
+                                                        pctx_st,
                                                         l_st,
                                                         n_st,
                                                         lg_st,
@@ -5168,13 +6964,7 @@ fn start_server_transport(
             tasks.push(jh.abort_handle());
         } else if local.hysteria2.enabled() {
             if let Some(std_udp) = transport_udp {
-                let server_cfg = hysteria2::build_quic_server_config(local)?;
-                if let Ok(quic_ep) = quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
-                    Some(server_cfg),
-                    std_udp,
-                    Arc::new(quinn::TokioRuntime),
-                ) {
+                if let Ok(quic_ep) = hysteria2::create_hy2_quic_server_endpoint(local, std_udp) {
                     quic_endpoints.push(quic_ep.clone());
                     let bindings_ref = bindings_live.clone();
                     let local_clone = local.clone();
@@ -5184,6 +6974,7 @@ fn start_server_transport(
                     let mux_notify_c = server.mux_notify.clone();
                     let hy2_sessions_c = server.hy2_sessions.clone();
                     let hy2_udp_routes_c = server.hy2_udp_routes.clone();
+                    let peer_ctx_c = server.peer_ctx.clone();
                     let linked_clone = linked.clone();
                     let notify_clone = state_notify.clone();
                     let logger_clone = logger.clone();
@@ -5205,20 +6996,24 @@ fn start_server_transport(
                                     let mn = mux_notify_c.clone();
                                     let hs_map = hy2_sessions_c.clone();
                                     let udp_routes = hy2_udp_routes_c.clone();
+                                    let pctx = peer_ctx_c.clone();
                                     let linked = linked_clone.clone();
                                     let notify_c = notify_clone.clone();
                                     let log_c = logger_clone.clone();
                                     let mut conn_stop = rx.clone();
                                     tokio::spawn(async move {
-                                        let Ok(Ok(conn)) = tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            incoming,
-                                        ).await else {
+                                        let Ok(conn) = incoming.await else {
                                             return;
                                         };
-                                        let Ok(hy2_sess) =
-                                            hysteria2::hy2_accept_authenticated(conn, &local_c, &bindings_snap).await
-                                        else {
+                                        let conn_stop_ref = conn.clone();
+                                        let auth_res = tokio::select! {
+                                            _ = conn_stop.changed() => {
+                                                conn_stop_ref.close(0x100u32.into(), b"");
+                                                return;
+                                            }
+                                            res = hysteria2::hy2_accept_authenticated(conn, &local_c, &bindings_snap) => res,
+                                        };
+                                        let Ok(hy2_sess) = auth_res else {
                                             return;
                                         };
                                         let binding_id = hy2_sess.binding.id.clone();
@@ -5232,7 +7027,7 @@ fn start_server_transport(
                                                     .position(|x| x.active_streams.load(Ordering::Relaxed) == 0)
                                                 {
                                                     let evicted = list.remove(idle_idx);
-                                                    evicted.conn.close(0u32.into(), b"");
+                                                    evicted.conn.close(0x100u32.into(), b"");
                                                 } else {
                                                     break;
                                                 }
@@ -5242,6 +7037,7 @@ fn start_server_transport(
                                         notify_c.notify_waiters();
                                         let dgram_conn = hy2_sess.conn.clone();
                                         let dgram_bid = binding_id.clone();
+                                        let dgram_pctx = pctx.clone();
                                         let mut dgram_stop = conn_stop.clone();
                                         let dgram_task = tokio::spawn(async move {
                                             let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
@@ -5250,7 +7046,13 @@ fn start_server_transport(
                                                     _ = dgram_stop.changed() => break,
                                                     dg_res = dgram_conn.read_datagram() => {
                                                         let Ok(dg) = dg_res else { break };
-                                                        if let Some((sid, _addr, payload)) = defrag.push(&dg) {
+                                                        if let Some((sid, _addr, payload)) = defrag.push_zero_copy(&dg) {
+                                                            if dgram_pctx
+                                                                .inbound_udp_flows
+                                                                .dispatch(&dgram_bid, sid, &payload)
+                                                            {
+                                                                continue;
+                                                            }
                                                             let _ = forward_keyed_udp_datagram(
                                                                 &udp_routes,
                                                                 &dgram_bid,
@@ -5278,6 +7080,7 @@ fn start_server_transport(
                                                     let pa_st = pa.clone();
                                                     let mp_st = mp.clone();
                                                     let mn_st = mn.clone();
+                                                    let pctx_st = pctx.clone();
                                                     let l_st = linked.clone();
                                                     let n_st = notify_c.clone();
                                                     let lg_st = log_c.clone();
@@ -5288,6 +7091,16 @@ fn start_server_transport(
                                                         {
                                                             accept_reverse_subchannel(
                                                                 stream, port, &b_st, &pa_st, &mp_st, &mn_st,
+                                                                &pctx_st, cs_st,
+                                                            )
+                                                            .await;
+                                                        } else if port == peer_route::PORT_PEER_ROUTE {
+                                                            handle_peer_route_stream(
+                                                                pctx_st,
+                                                                &b_st.id,
+                                                                true,
+                                                                stream,
+                                                                cs_st,
                                                             )
                                                             .await;
                                                         } else {
@@ -5296,6 +7109,7 @@ fn start_server_transport(
                                                                 b_st,
                                                                 s_st,
                                                                 Some(pa_st),
+                                                                pctx_st,
                                                                 l_st,
                                                                 n_st,
                                                                 lg_st,
@@ -5340,6 +7154,7 @@ fn start_server_transport(
                     let pending_apps_c = server.pending_apps.clone();
                     let mux_pool_c = server.mux_pool.clone();
                     let mux_notify_c = server.mux_notify.clone();
+                    let peer_ctx_c = server.peer_ctx.clone();
                     let linked_clone = linked.clone();
                     let notify_clone = state_notify.clone();
                     let logger_clone = logger.clone();
@@ -5359,6 +7174,7 @@ fn start_server_transport(
                                     let pa = pending_apps_c.clone();
                                     let mp = mux_pool_c.clone();
                                     let mn = mux_notify_c.clone();
+                                    let pctx = peer_ctx_c.clone();
                                     let linked = linked_clone.clone();
                                     let notify_c = notify_clone.clone();
                                     let log_c = logger_clone.clone();
@@ -5398,6 +7214,7 @@ fn start_server_transport(
                                                     let pa_st = pa.clone();
                                                     let mp_st = mp.clone();
                                                     let mn_st = mn.clone();
+                                                    let pctx_st = pctx.clone();
                                                     let l_st = linked.clone();
                                                     let n_st = notify_c.clone();
                                                     let lg_st = log_c.clone();
@@ -5419,6 +7236,7 @@ fn start_server_transport(
                                                                     let pa_i = pa_st.clone();
                                                                     let mp_i = mp_st.clone();
                                                                     let mn_i = mn_st.clone();
+                                                                    let pctx_i = pctx_st.clone();
                                                                     let l = l_st.clone();
                                                                     let n = n_st.clone();
                                                                     let cs = cs_st.clone();
@@ -5435,6 +7253,7 @@ fn start_server_transport(
                                                                             pa_i,
                                                                             mp_i,
                                                                             mn_i,
+                                                                            pctx_i,
                                                                             l,
                                                                             n,
                                                                             lg,
@@ -5468,6 +7287,7 @@ fn start_server_transport(
                 let pending_apps_c = server.pending_apps.clone();
                 let mux_pool_c = server.mux_pool.clone();
                 let mux_notify_c = server.mux_notify.clone();
+                let peer_ctx_c = server.peer_ctx.clone();
                 let linked_clone = linked.clone();
                 let notify_clone = state_notify.clone();
                 let local_clone = local.clone();
@@ -5485,6 +7305,29 @@ fn start_server_transport(
                 } else {
                     None
                 };
+                #[cfg(test)]
+                {
+                    transport_reality_cfg = reality_cfg.clone();
+                }
+                if let Some(rcfg_bg) = reality_cfg.clone() {
+                    let mut rx_probe = stop_rx.clone();
+                    let probe_jh = handle.spawn(async move {
+                        loop {
+                            if *rx_probe.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = rx_probe.changed() => break,
+                                _ = reality::detect_dest_post_handshake_lens(&rcfg_bg) => {}
+                            }
+                            tokio::select! {
+                                _ = rx_probe.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                            }
+                        }
+                    });
+                    tasks.push(probe_jh.abort_handle());
+                }
                 let vless_dec = vless_enc::ServerInstance::from_raw(&local.decryption)?;
                 let xhttp_state = shared_xhttp_state;
                 let logger_clone = logger.clone();
@@ -5506,6 +7349,7 @@ fn start_server_transport(
                                 let pa = pending_apps_c.clone();
                                 let mp = mux_pool_c.clone();
                                 let mn = mux_notify_c.clone();
+                                let pctx = peer_ctx_c.clone();
                                 let linked = linked_clone.clone();
                                 let notify_c = notify_clone.clone();
                                 let local_c = local_clone.clone();
@@ -5542,6 +7386,7 @@ fn start_server_transport(
                                                     let pa_i = pa.clone();
                                                     let mp_i = mp.clone();
                                                     let mn_i = mn.clone();
+                                                    let pctx_i = pctx.clone();
                                                     let l = linked.clone();
                                                     let n = notify_inner.clone();
                                                     let cs = conn_stop.clone();
@@ -5558,6 +7403,7 @@ fn start_server_transport(
                                                             pa_i,
                                                             mp_i,
                                                             mn_i,
+                                                            pctx_i,
                                                             l,
                                                             n,
                                                             lg,
@@ -5579,6 +7425,7 @@ fn start_server_transport(
                                             pa,
                                             mp,
                                             mn,
+                                            pctx,
                                             linked,
                                             notify_c,
                                             log_c,
@@ -5608,6 +7455,8 @@ fn start_server_transport(
         quic_endpoints,
         tsubasa_endpoint,
         tasks,
+        #[cfg(test)]
+        reality_cfg: transport_reality_cfg,
     })
 }
 
@@ -5620,6 +7469,7 @@ fn start_server_mapping(
 ) -> Result<ServerMappingHandle, String> {
     let is_hy2_server = transport_kind == 1;
     let is_tsubasa_server = transport_kind == 2;
+    let is_peer_routed = transport_kind == 3;
     let net = mapping_net(&m.network).to_string();
     let host_key = listen_host(&m.listen_host).to_string();
     let addr = crate::config::join_host_port(&host_key, m.listen_port);
@@ -5646,12 +7496,124 @@ fn start_server_mapping(
                 let ts_sessions_u = server.tsubasa_sessions.clone();
                 let ts_routes_u = server.tsubasa_udp_routes.clone();
                 let ts_sid_gen = server.tsubasa_udp_sid_seq.clone();
+                let peer_ctx_u = server.peer_ctx.clone();
                 let t_cnt_udp = traffic_cnt.clone();
                 let route_ref = route.clone();
                 let up_lim_ref = up_limiter.clone();
                 let dn_lim_ref = dn_limiter.clone();
                 let mut rx = stop_rx.clone();
                 let jh = handle.spawn(async move {
+                    if is_peer_routed {
+                        let mut peer_flows: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> =
+                            HashMap::new();
+                        let mut last_sig: Option<(Vec<model::RouteHopSpec>, String, i64)> = None;
+                        let mut buf = vec![0u8; 65535];
+                        loop {
+                            tokio::select! {
+                                _ = rx.changed() => break,
+                                recv_res = udp_sock.recv_from(&mut buf) => {
+                                    let Ok((n, peer_addr)) = recv_res else { break };
+                                    if n == 0 {
+                                        continue;
+                                    }
+                                    let m_cur = route_ref.read().clone();
+                                    let sig = (
+                                        m_cur.effective_hops(),
+                                        m_cur.target_host.clone(),
+                                        m_cur.target_port,
+                                    );
+                                    if last_sig.as_ref() != Some(&sig) {
+                                        peer_flows.clear();
+                                        last_sig = Some(sig);
+                                    }
+                                    let mut pkt_opt = Some(buf[..n].to_vec());
+                                    if let Some(tx) = peer_flows.get(&peer_addr) {
+                                        match tx.try_send(pkt_opt.take().unwrap()) {
+                                            Ok(()) => continue,
+                                            Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                            Err(mpsc::error::TrySendError::Closed(ret)) => {
+                                                pkt_opt = Some(ret);
+                                                peer_flows.remove(&peer_addr);
+                                            }
+                                        }
+                                    }
+                                    if peer_flows.len() >= 128 {
+                                        peer_flows.retain(|_, tx| !tx.is_closed());
+                                        if peer_flows.len() >= 4096 {
+                                            continue;
+                                        }
+                                    }
+                                    let Ok((first_hop, first_dir, hdr)) =
+                                        peer_route::build_ingress_route_header(
+                                            &m_cur,
+                                            peer_route::PeerChannelKind::L4Udp,
+                                            0,
+                                        )
+                                    else {
+                                        continue;
+                                    };
+                                    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(256);
+                                    if let Some(pkt) = pkt_opt {
+                                        let _ = pkt_tx.try_send(pkt);
+                                    }
+                                    peer_flows.insert(peer_addr, pkt_tx);
+                                    let pctx = peer_ctx_u.clone();
+                                    let udp_reply = udp_sock.clone();
+                                    let t_cnt_f = t_cnt_udp.clone();
+                                    let up_lim = up_lim_ref.clone();
+                                    let dn_lim = dn_lim_ref.clone();
+                                    let mut flow_stop = rx.clone();
+                                    tokio::spawn(async move {
+                                        let Ok((hop_tx, mut hop_rx)) = pctx
+                                            .open_downstream_udp_hop(
+                                                &first_hop.binding_id,
+                                                first_dir,
+                                                &hdr,
+                                                &mut flow_stop,
+                                            )
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        let last_active_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+                                        let last_up = last_active_ms.clone();
+                                        let last_dn = last_active_ms.clone();
+                                        let idle_timeout = pctx.udp_flow_idle_timeout();
+                                        let t_cnt_dn = t_cnt_f.clone();
+
+                                        let uplink_fut = async move {
+                                            let mut pkt_id: u16 = 0;
+                                            while let Some(dg) = pkt_rx.recv().await {
+                                                last_up.store(mono_now_ms(), Ordering::Relaxed);
+                                                up_lim.wait(dg.len()).await;
+                                                if hop_tx.send_packet(&mut pkt_id, &dg).await.is_err() {
+                                                    break;
+                                                }
+                                                t_cnt_f.add(dg.len(), 0);
+                                            }
+                                        };
+                                        let downlink_fut = async move {
+                                            while let Some(reply) = recv_udp_hop_packet(&mut hop_rx).await {
+                                                last_dn.store(mono_now_ms(), Ordering::Relaxed);
+                                                dn_lim.wait(reply.len()).await;
+                                                t_cnt_dn.add(0, reply.len());
+                                                let _ = udp_reply.send_to(&reply, peer_addr).await;
+                                            }
+                                        };
+
+                                        tokio::select! {
+                                            _ = flow_stop.changed() => {}
+                                            _ = wait_for_udp_flow_idle(&last_active_ms, idle_timeout) => {}
+                                            _ = uplink_fut => {}
+                                            _ = downlink_fut => {}
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        return;
+                    }
+
                     let mut xudp_base_key = [0u8; 32];
                     rand::rng().fill_bytes(&mut xudp_base_key);
                     let mut peer_streams: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -5776,7 +7738,11 @@ fn start_server_mapping(
                                         up_lim_ref.wait(n).await;
                                         t_cnt_udp.add(n, 0);
                                         hy2_pkt_id = hy2_pkt_id.wrapping_add(1);
-                                        let max_dg = hy2_sess.conn.max_datagram_size().unwrap_or(1200);
+                                        let max_dg = hy2_sess
+                                            .conn
+                                            .max_datagram_size()
+                                            .unwrap_or(1200)
+                                            .min(1200);
                                         for dg in hysteria2::encode_hy2_udp_datagrams(
                                             sid,
                                             hy2_pkt_id,
@@ -6009,6 +7975,7 @@ fn start_server_mapping(
                 let mux_pool_c = server.mux_pool.clone();
                 let mux_notify_c = server.mux_notify.clone();
                 let app_seq_c = server.app_req_seq.clone();
+                let peer_ctx_tcp = server.peer_ctx.clone();
                 let t_cnt_tcp = traffic_cnt;
                 let notify_map = state_notify.clone();
                 let route_ref = route.clone();
@@ -6036,6 +8003,7 @@ fn start_server_mapping(
                                 let mp_req = mux_pool_c.clone();
                                 let mn_req = mux_notify_c.clone();
                                 let seq_req = app_seq_c.clone();
+                                let pctx_req = peer_ctx_tcp.clone();
                                 let notify_req = notify_map.clone();
                                 let mut stop_req = rx.clone();
                                 let traffic_conn = t_cnt_tcp.clone();
@@ -6049,6 +8017,56 @@ fn start_server_mapping(
                                             Ok(Some(v)) => v,
                                             Ok(None) | Err(_) => return,
                                         };
+
+                                    if is_peer_routed {
+                                        let Ok((first_hop, first_dir, hdr)) =
+                                            peer_route::build_ingress_route_header(
+                                                &m_clone,
+                                                peer_route::PeerChannelKind::L4Tcp,
+                                                0,
+                                            )
+                                        else {
+                                            return;
+                                        };
+                                        let desired_pool = m_clone.pool.clamp(1, 32) as usize;
+                                        let one_hop_vision = (m_clone.effective_hops().len() == 1
+                                            && first_dir == peer_route::HopDirection::Forward
+                                            && mux_t.is_empty())
+                                        .then_some((
+                                            m_clone.target_host.as_str(),
+                                            m_clone.target_port as u16,
+                                        ));
+                                        if !init_bytes.is_empty() {
+                                            up_lim.wait(init_bytes.len()).await;
+                                        }
+                                        let Ok(remote_stream) = pctx_req
+                                            .open_tcp_hop(
+                                                &first_hop.binding_id,
+                                                first_dir,
+                                                &hdr,
+                                                &init_bytes,
+                                                &mux_t,
+                                                desired_pool,
+                                                one_hop_vision,
+                                                &mut stop_req,
+                                            )
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        if !init_bytes.is_empty() {
+                                            traffic_conn.add(init_bytes.len(), 0);
+                                        }
+                                        relay_raw_streams_gateway(
+                                            pub_stream,
+                                            remote_stream,
+                                            up_lim,
+                                            dn_lim,
+                                            traffic_conn,
+                                        )
+                                        .await;
+                                        return;
+                                    }
 
                                     // Fast Path 1: Hysteria2 0-RTT server-initiated QUIC bidi stream
                                     // Coalesces [HY2_FRAME_REV_TCP_REQUEST + visitor ClientHello] into
@@ -6416,7 +8434,7 @@ fn start_server_mapping(
     }
 }
 
-fn reconcile_server(
+fn reconcile_inbound_and_ingress(
     inst: &mut RunningInstance,
     s: &Snapshot,
     local: &LocalTLS,
@@ -6424,13 +8442,20 @@ fn reconcile_server(
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
 ) -> Result<(), String> {
-    let srv_tunnels = effective_server_tunnels(&s.node, local);
+    let srv_tunnels = if s.node.role == "client" {
+        Vec::new()
+    } else {
+        effective_inbound_tunnels(&s.node, local)
+    };
     let mut desired_transports: Vec<(String, LocalTLS, Vec<Binding>)> = Vec::new();
     let mut binding_kind: HashMap<String, u8> = HashMap::new();
 
-    if !s.node.disabled && !s.bindings.is_empty() {
+    if !s.node.disabled && s.node.role != "client" {
         let mut by_tid: HashMap<String, Vec<Binding>> = HashMap::new();
         for b in &s.bindings {
+            if b.server_id != s.node.id {
+                continue;
+            }
             let (eff_tid, entry) =
                 resolve_gateway_tunnel_for_binding(&s.node, b, Some(local))?;
             let kind = if entry.tunnel.tsubasa.enabled() {
@@ -6552,7 +8577,8 @@ fn reconcile_server(
         }
     }
 
-    // 2. Reconcile per-mapping listeners in complete isolation (keyed by mapping.id).
+    // 2. Reconcile per-mapping listeners in complete isolation (keyed by mapping.id)
+    // for all enabled mappings where this peer is the ingress (`m.effective_ingress_id() == s.node.id`).
     let default_kind = if local.tsubasa.enabled() {
         2u8
     } else if local.hysteria2.enabled() {
@@ -6561,15 +8587,19 @@ fn reconcile_server(
         0u8
     };
     let mapping_kind = |m: &Mapping| -> u8 {
-        binding_kind
-            .get(&m.binding_id)
-            .copied()
-            .unwrap_or(default_kind)
+        if !m.is_legacy_single_reverse() {
+            3u8
+        } else {
+            binding_kind
+                .get(&m.binding_id)
+                .copied()
+                .unwrap_or(default_kind)
+        }
     };
     let mut desired: HashMap<String, &Mapping> = HashMap::new();
     if !s.node.disabled {
         for m in &s.mappings {
-            if m.enabled {
+            if m.enabled && m.effective_ingress_id() == s.node.id {
                 desired.insert(m.id.clone(), m);
             }
         }
@@ -6625,7 +8655,11 @@ fn reconcile_server(
     // (e.g. held by another process) is isolated: it is recorded and retried later instead of
     // rolling back the whole gateway revision, so every other mapping and setting still applies.
     for m in &s.mappings {
-        if s.node.disabled || !m.enabled || inst.server.mappings.contains_key(&m.id) {
+        if s.node.disabled
+            || !m.enabled
+            || m.effective_ingress_id() != s.node.id
+            || inst.server.mappings.contains_key(&m.id)
+        {
             continue;
         }
         match start_server_mapping(
@@ -6675,6 +8709,7 @@ fn spawn_client_worker(
     spec: &ClientBindingSpec,
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     shared: Arc<ClientSharedTable>,
+    peer_ctx: Arc<PeerRouteContext>,
     active_workers: Arc<AtomicUsize>,
     hard_rx: watch::Receiver<bool>,
     linked: Arc<Mutex<HashSet<String>>>,
@@ -6740,12 +8775,14 @@ fn spawn_client_worker(
                                                 ts_sess.clone(),
                                                 b_clone.clone(),
                                                 shared.clone(),
+                                                peer_ctx.clone(),
                                                 rx.clone(),
                                             ),
                                             spawn_tsubasa_client_rev_acceptor(
                                                 ts_sess.clone(),
                                                 b_clone.clone(),
                                                 shared.clone(),
+                                                peer_ctx.clone(),
                                                 rx.clone(),
                                             ),
                                         ];
@@ -6793,6 +8830,7 @@ fn spawn_client_worker(
                                                     hy2_sess.clone(),
                                                     b_clone.clone(),
                                                     shared.clone(),
+                                                    peer_ctx.clone(),
                                                     rx.clone(),
                                                 ));
                                             }
@@ -6801,6 +8839,7 @@ fn spawn_client_worker(
                                                     hy2_sess.clone(),
                                                     b_clone.clone(),
                                                     shared.clone(),
+                                                    peer_ctx.clone(),
                                                     rx.clone(),
                                                 ));
                                             }
@@ -6873,6 +8912,7 @@ fn spawn_client_worker(
                     if !worker_mux_protos.is_empty() {
                         let b_mux = b_clone.clone();
                         let sh_mux = shared.clone();
+                        let pctx_mux = peer_ctx.clone();
                         let dl_mux = dialer.clone();
                         let mut drain_mux = rx.clone();
                         let hard_mux = hard_rx.clone();
@@ -6893,6 +8933,7 @@ fn spawn_client_worker(
                                         mux_p.as_bytes().to_vec(),
                                         &b_mux,
                                         &sh_mux,
+                                        &pctx_mux,
                                         dl_mux.clone(),
                                         hard_mux.clone(),
                                     );
@@ -6909,6 +8950,17 @@ fn spawn_client_worker(
                 Ok((stream, sub_dialer, aux_aborts)) => {
                     let prev_fails = fail_streak;
                     fail_streak = 0;
+                    let worker_sess = Arc::new(OutboundWorkerSession {
+                        binding: b_clone.clone(),
+                        dialer: sub_dialer.clone(),
+                        active_streams: Arc::new(AtomicUsize::new(0)),
+                        last_data_ms: AtomicU64::new(0),
+                    });
+                    {
+                        let mut og = peer_ctx.outbound_sessions.lock().unwrap();
+                        let list = og.entry(b_clone.id.clone()).or_default();
+                        list.push(worker_sess.clone());
+                    }
                     let (prev_workers, newly_linked) = {
                         let mut lg = linked_clone.lock().unwrap();
                         let prev = workers_ref.fetch_add(1, Ordering::SeqCst);
@@ -6932,9 +8984,8 @@ fn spawn_client_worker(
                             ),
                         );
                     }
-                    if newly_linked {
-                        notify_clone.notify_waiters();
-                    }
+                    notify_clone.notify_waiters();
+                    let _ = newly_linked;
                     let (ctrl_tx, ctrl_rx) =
                         mpsc::channel::<(u8, u32, Vec<u8>)>(SESSION_CTRL_CHAN_CAP);
                     let (data_tx, data_rx) =
@@ -6999,6 +9050,7 @@ fn spawn_client_worker(
                                             payload,
                                             &b_clone,
                                             &shared,
+                                            &peer_ctx,
                                             sub_dialer.clone(),
                                             hard_rx.clone(),
                                         );
@@ -7011,6 +9063,19 @@ fn spawn_client_worker(
                                             &shared,
                                             &sender,
                                             &streams_map,
+                                        );
+                                    }
+                                    peer_route::FRAME_PEER_ROUTE => {
+                                        handle_control_frame_peer_route(
+                                            id,
+                                            payload,
+                                            &b_clone.id,
+                                            false,
+                                            &peer_ctx,
+                                            &sender,
+                                            &streams_map,
+                                            None,
+                                            rx.clone(),
                                         );
                                     }
                                     FRAME_DATA | FRAME_HALF | FRAME_RESET => {
@@ -7035,6 +9100,15 @@ fn spawn_client_worker(
                     ping_task.abort();
                     write_task.abort();
                     sub_dialer.close();
+                    {
+                        let mut og = peer_ctx.outbound_sessions.lock().unwrap();
+                        if let Some(list) = og.get_mut(&b_clone.id) {
+                            list.retain(|w| !Arc::ptr_eq(w, &worker_sess));
+                            if list.is_empty() {
+                                og.remove(&b_clone.id);
+                            }
+                        }
+                    }
                     drop(sender);
                     streams_map.lock().unwrap().clear();
                     let (rem_workers, unlinked) = {
@@ -7101,14 +9175,15 @@ fn spawn_client_worker(
     }
 }
 
-fn reconcile_client(
+fn reconcile_outbound_bindings(
     inst: &mut RunningInstance,
     s: &Snapshot,
     local: &LocalTLS,
     state_notify: Arc<tokio::sync::Notify>,
     logger: TunnelLogger,
 ) -> Result<(), String> {
-    if s.node.disabled || s.bindings.is_empty() {
+    let has_outbound = s.bindings.iter().any(|b| b.client_id == s.node.id);
+    if s.node.disabled || !has_outbound {
         inst.client.stop_all(&inst.linked, &state_notify);
         return Ok(());
     }
@@ -7117,8 +9192,17 @@ fn reconcile_client(
     // so existing tunnel sessions and active streams never drop!
     inst.client.shared.sync(&s.mappings);
 
+    let local_for_cli = if s.node.role == "client" {
+        local
+    } else {
+        &LocalTLS::default()
+    };
+
     let mut desired: HashMap<String, (ClientBindingSpec, usize)> = HashMap::new();
     for b in &s.bindings {
+        if b.client_id != s.node.id {
+            continue;
+        }
         let Some(gw) = s.nodes.iter().find(|n| n.id == b.server_id).cloned() else {
             continue;
         };
@@ -7132,13 +9216,13 @@ fn reconcile_client(
         for ep in &mut eps {
             ep.name.clear();
         }
-        let Ok(client_cfg) = gateway_client_config(local, &bound_gw) else {
+        let Ok(client_cfg) = gateway_client_config(local_for_cli, &bound_gw) else {
             continue;
         };
         let pool_count = s
             .mappings
             .iter()
-            .filter(|m| m.enabled && m.binding_id == b.id)
+            .filter(|m| m.enabled && m.all_binding_ids().iter().any(|bid| bid == &b.id))
             .map(|m| m.pool.clamp(1, 32) as usize)
             .max()
             .unwrap_or(1);
@@ -7168,6 +9252,12 @@ fn reconcile_client(
         if let Some(mut grp) = inst.client.groups.remove(&bid) {
             grp.stop_all(&inst.linked, &state_notify);
         }
+        inst.peer_ctx.outbound_sessions.lock().unwrap().remove(&bid);
+        inst.peer_ctx
+            .outbound_mux_pool
+            .lock()
+            .unwrap()
+            .retain(|(b, _), _| b != &bid);
     }
 
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -7185,6 +9275,7 @@ fn reconcile_client(
                         &grp.spec,
                         grp.vless_enc_cli.clone(),
                         inst.client.shared.clone(),
+                        inst.peer_ctx.clone(),
                         grp.active_workers.clone(),
                         grp.hard_stop_tx.subscribe(),
                         inst.linked.clone(),
@@ -7212,6 +9303,7 @@ fn reconcile_client(
                     &spec,
                     vless_enc_cli.clone(),
                     inst.client.shared.clone(),
+                    inst.peer_ctx.clone(),
                     active_workers.clone(),
                     hard_rx.clone(),
                     inst.linked.clone(),
@@ -7244,13 +9336,17 @@ fn reconcile_instance(
     logger: TunnelLogger,
 ) -> Result<(), String> {
     validate(s, local)?;
-    if s.node.role == "server" {
-        reconcile_server(inst, s, local, traffic, state_notify, logger)
-    } else if s.node.role == "client" {
-        reconcile_client(inst, s, local, state_notify, logger)
-    } else {
-        Ok(())
-    }
+    inst.peer_ctx.sync_snapshot(s);
+    reconcile_inbound_and_ingress(
+        inst,
+        s,
+        local,
+        traffic,
+        state_notify.clone(),
+        logger.clone(),
+    )?;
+    reconcile_outbound_bindings(inst, s, local, state_notify, logger)?;
+    Ok(())
 }
 
 fn dns_cache_map(
@@ -7767,6 +9863,7 @@ fn spawn_tsubasa_client_rev_acceptor(
     ts_sess: Arc<tsubasa::session::TsubasaClientSession>,
     binding: Binding,
     shared: Arc<ClientSharedTable>,
+    peer_ctx: Arc<PeerRouteContext>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
@@ -7780,6 +9877,22 @@ fn spawn_tsubasa_client_rev_acceptor(
                         }
                         continue;
                     };
+                    if port == peer_route::PORT_PEER_ROUTE {
+                        let pctx = peer_ctx.clone();
+                        let bid = binding.id.clone();
+                        let stop_s = stop_rx.clone();
+                        tokio::spawn(async move {
+                            handle_peer_route_stream(
+                                pctx,
+                                &bid,
+                                false,
+                                Box::new(rev_stream),
+                                stop_s,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
                     let Some((m, _)) = shared.find_dial_app(&binding.id, &host, port as i64) else {
                         rev_stream.reset();
                         continue;
@@ -7820,6 +9933,7 @@ fn spawn_tsubasa_client_udp_responder(
     ts_sess: Arc<tsubasa::session::TsubasaClientSession>,
     binding: Binding,
     shared: Arc<ClientSharedTable>,
+    peer_ctx: Arc<PeerRouteContext>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
@@ -7833,6 +9947,12 @@ fn spawn_tsubasa_client_udp_responder(
                     let Some((sid, addr_str, payload)) = defrag.push(&dg) else {
                         continue;
                     };
+                    if peer_ctx
+                        .outbound_udp_flows
+                        .dispatch(&binding.id, sid, &payload)
+                    {
+                        continue;
+                    }
                     let mut payload_opt = Some(payload);
                     if let Some(tx) = sessions.get(&sid) {
                         match tx.try_send(payload_opt.take().unwrap()) {
@@ -7913,6 +10033,7 @@ fn spawn_hy2_client_rev_acceptor(
     hy2_sess: Arc<hysteria2::Hy2ClientSession>,
     binding: Binding,
     shared: Arc<ClientSharedTable>,
+    peer_ctx: Arc<PeerRouteContext>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
@@ -7926,6 +10047,22 @@ fn spawn_hy2_client_rev_acceptor(
                         }
                         continue;
                     };
+                    if port == peer_route::PORT_PEER_ROUTE {
+                        let pctx = peer_ctx.clone();
+                        let bid = binding.id.clone();
+                        let stop_s = stop_rx.clone();
+                        tokio::spawn(async move {
+                            handle_peer_route_stream(
+                                pctx,
+                                &bid,
+                                false,
+                                rev_stream.into_box_stream(),
+                                stop_s,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
                     let Some((m, _)) = shared.find_dial_app(&binding.id, &host, port as i64) else {
                         rev_stream.abort_reset();
                         continue;
@@ -8123,19 +10260,26 @@ fn spawn_hy2_client_udp_responder(
     hy2_sess: Arc<hysteria2::Hy2ClientSession>,
     binding: Binding,
     shared: Arc<ClientSharedTable>,
+    peer_ctx: Arc<PeerRouteContext>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let mut defrag = hysteria2::Hy2UdpDefragmenter::new();
-        let mut sessions: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        let mut sessions: HashMap<u32, mpsc::Sender<bytes::Bytes>> = HashMap::new();
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => break,
                 dg_res = hy2_sess.conn.read_datagram() => {
                     let Ok(dg) = dg_res else { break };
-                    let Some((sid, addr_str, payload)) = defrag.push(&dg) else {
+                    let Some((sid, addr_str, payload)) = defrag.push_zero_copy(&dg) else {
                         continue;
                     };
+                    if peer_ctx
+                        .outbound_udp_flows
+                        .dispatch(&binding.id, sid, &payload)
+                    {
+                        continue;
+                    }
                     let mut payload_opt = Some(payload);
                     if let Some(tx) = sessions.get(&sid) {
                         match tx.try_send(payload_opt.take().unwrap()) {
@@ -8147,7 +10291,7 @@ fn spawn_hy2_client_udp_responder(
                             }
                         }
                     }
-                    let Ok((host, port)) = hysteria2::parse_hy2_addr(&addr_str) else {
+                    let Ok((host, port)) = hysteria2::parse_hy2_addr(addr_str) else {
                         continue;
                     };
                     let Some((_m, dn_lim)) = shared.find_hy2_udp(&binding.id, &host, port as i64) else {
@@ -8159,7 +10303,8 @@ fn spawn_hy2_client_udp_responder(
                             continue;
                         }
                     }
-                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+                    let addr_owned = addr_str.to_string();
+                    let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(256);
                     if let Some(pkt) = payload_opt {
                         let _ = tx.try_send(pkt);
                     }
@@ -8175,7 +10320,7 @@ fn spawn_hy2_client_udp_responder(
                         let udp_arc = Arc::new(udp_sock);
                         let udp_recv = udp_arc.clone();
                         let sess_reply = sess_c.clone();
-                        let addr_reply = addr_str.clone();
+                        let addr_reply = addr_owned;
                         let read_task = tokio::spawn(async move {
                             let mut buf = vec![0u8; 65535];
                             let mut pkt_id: u16 = 0;
@@ -8245,10 +10390,36 @@ async fn dial_vless_session_port(
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     port: u16,
 ) -> Result<BoxStream, String> {
+    dial_vless_session_host_port(
+        dial_ep,
+        all_eps,
+        client_cfg,
+        binding,
+        uuid_bytes,
+        gw_addr,
+        vless_enc_cli,
+        None,
+        port,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_vless_session_host_port(
+    dial_ep: &ConnectEndpoint,
+    all_eps: &[ConnectEndpoint],
+    client_cfg: &LocalTLS,
+    binding: &Binding,
+    uuid_bytes: [u8; 16],
+    gw_addr: &str,
+    vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
+    vless_host_override: Option<&str>,
+    port: u16,
+) -> Result<BoxStream, String> {
     let remote_addrs = resolve_socket_addrs(&dial_ep.host, dial_ep.port).await?;
     let mut last_err = String::from("no candidate remote addresses");
     for remote_addr in remote_addrs {
-        match dial_client_session_addr(
+        match dial_client_session_addr_with_host(
             remote_addr,
             all_eps,
             client_cfg,
@@ -8256,6 +10427,7 @@ async fn dial_vless_session_port(
             uuid_bytes,
             gw_addr,
             vless_enc_cli.clone(),
+            vless_host_override,
             port,
         )
         .await
@@ -8268,6 +10440,7 @@ async fn dial_vless_session_port(
     Err(last_err)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn dial_client_session_addr(
     remote_addr: SocketAddr,
@@ -8279,10 +10452,36 @@ async fn dial_client_session_addr(
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
     port: u16,
 ) -> Result<BoxStream, String> {
+    dial_client_session_addr_with_host(
+        remote_addr,
+        all_eps,
+        client_cfg,
+        binding,
+        uuid_bytes,
+        gw_addr,
+        vless_enc_cli,
+        None,
+        port,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_client_session_addr_with_host(
+    remote_addr: SocketAddr,
+    all_eps: &[ConnectEndpoint],
+    client_cfg: &LocalTLS,
+    binding: &Binding,
+    uuid_bytes: [u8; 16],
+    gw_addr: &str,
+    vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
+    vless_host_override: Option<&str>,
+    port: u16,
+) -> Result<BoxStream, String> {
     let cached_pfs = vless_enc_cli
         .as_ref()
         .and_then(|c| c.cached_ticket_pfs_key());
-    match dial_client_session_once(
+    match dial_client_session_once_with_host(
         remote_addr,
         all_eps,
         client_cfg,
@@ -8290,6 +10489,7 @@ async fn dial_client_session_addr(
         uuid_bytes,
         gw_addr,
         vless_enc_cli.clone(),
+        vless_host_override,
         port,
     )
     .await
@@ -8299,7 +10499,7 @@ async fn dial_client_session_addr(
             if let (Some(ref enc), Some(ref pfs)) = (&vless_enc_cli, &cached_pfs) {
                 enc.invalidate_ticket_if_pfs(pfs);
             }
-            dial_client_session_once(
+            dial_client_session_once_with_host(
                 remote_addr,
                 all_eps,
                 client_cfg,
@@ -8307,6 +10507,7 @@ async fn dial_client_session_addr(
                 uuid_bytes,
                 gw_addr,
                 vless_enc_cli,
+                vless_host_override,
                 port,
             )
             .await
@@ -8425,6 +10626,7 @@ impl AsyncWrite for DeferredVlessRespStream {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn dial_client_session_once(
     remote_addr: SocketAddr,
@@ -8434,6 +10636,32 @@ async fn dial_client_session_once(
     uuid_bytes: [u8; 16],
     gw_addr: &str,
     vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
+    port: u16,
+) -> Result<BoxStream, String> {
+    dial_client_session_once_with_host(
+        remote_addr,
+        all_eps,
+        client_cfg,
+        binding,
+        uuid_bytes,
+        gw_addr,
+        vless_enc_cli,
+        None,
+        port,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_client_session_once_with_host(
+    remote_addr: SocketAddr,
+    all_eps: &[ConnectEndpoint],
+    client_cfg: &LocalTLS,
+    binding: &Binding,
+    uuid_bytes: [u8; 16],
+    gw_addr: &str,
+    vless_enc_cli: Option<Arc<vless_enc::ClientInstance>>,
+    vless_host_override: Option<&str>,
     port: u16,
 ) -> Result<BoxStream, String> {
     if client_cfg.tsubasa.enabled() {
@@ -8474,8 +10702,8 @@ async fn dial_client_session_once(
         };
         let gw_owned = gw_addr.to_string();
         let x_stream = tokio::time::timeout(
-            Duration::from_secs(20),
-            xhttp::xhttp_client_connect(
+            Duration::from_secs(35),
+            xhttp::xhttp_client_connect_with_alpn(
                 remote_addr,
                 client_cfg,
                 dn_target,
@@ -8557,17 +10785,18 @@ async fn dial_client_session_once(
         }
     }
 
-    let defer_vless_resp = !has_vless_enc && port != mux_proto::PORT_CONTROL;
+    let defer_vless_resp = !has_vless_enc;
     let flow = normalize_flow(&client_cfg.flow).unwrap_or_default();
+    let vless_req_host = vless_host_override.unwrap_or(&binding.domain);
     {
         let mut io = VisionInnerIo(&mut outer);
         if flow == FLOW_VISION {
             let mut init_flight = Vec::with_capacity(1500);
-            encode_vless_request_into(&mut init_flight, uuid_bytes, &binding.domain, port, flow)?;
+            encode_vless_request_into(&mut init_flight, uuid_bytes, vless_req_host, port, flow)?;
             vision::append_initial_camouflage(&mut init_flight, &uuid_bytes);
             io.write_all(&init_flight).await.map_err(|e| e.to_string())?;
         } else {
-            write_vless_with_flow(&mut io, uuid_bytes, &binding.domain, port, flow).await?;
+            write_vless_with_flow(&mut io, uuid_bytes, vless_req_host, port, flow).await?;
         }
         io.flush().await.map_err(|e| e.to_string())?;
 
@@ -8583,20 +10812,71 @@ async fn dial_client_session_once(
         }
     }
 
-    if flow == FLOW_VISION {
+    let mut stream: BoxStream = if flow == FLOW_VISION {
         if defer_vless_resp {
-            Ok(vision::wrap_vision_inner_started_deferred_vless_resp(
-                outer, uuid_bytes,
-            ))
+            vision::wrap_vision_inner_started_deferred_vless_resp(outer, uuid_bytes)
         } else {
-            Ok(vision::wrap_vision_inner_started(outer, uuid_bytes))
+            vision::wrap_vision_inner_started(outer, uuid_bytes)
         }
     } else if defer_vless_resp {
-        Ok(Box::new(DeferredVlessRespStream::new(
-            outer.into_box_stream(),
-        )))
+        Box::new(DeferredVlessRespStream::new(outer.into_box_stream()))
     } else {
-        Ok(outer.into_box_stream())
+        outer.into_box_stream()
+    };
+
+    if defer_vless_resp && port == mux_proto::PORT_CONTROL {
+        stream = await_vless_control_pong(stream).await?;
+    }
+
+    Ok(stream)
+}
+
+async fn await_vless_control_pong(mut stream: BoxStream) -> Result<BoxStream, String> {
+    const MAX_PRE_PONG_FRAMES: usize = 64;
+    const MAX_PRE_PONG_BYTES: usize = 256 << 10;
+
+    write_frame(&mut stream, FRAME_PING, 0, &random_ping_padding()).await?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+    let mut early_frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for _ in 0..MAX_PRE_PONG_FRAMES {
+            let (kind, id, payload) = read_frame(&mut stream).await?;
+            if kind == FRAME_PONG {
+                return Ok::<(), String>(());
+            }
+            if matches!(
+                kind,
+                FRAME_OPEN
+                    | FRAME_DATA
+                    | FRAME_HALF
+                    | FRAME_RESET
+                    | FRAME_PING
+                    | FRAME_DIAL_APP
+                    | FRAME_DIAL_MUX
+                    | peer_route::FRAME_PEER_ROUTE
+            ) {
+                if early_frames
+                    .len()
+                    .saturating_add(FRAME_HDR_LEN)
+                    .saturating_add(payload.len())
+                    > MAX_PRE_PONG_BYTES
+                {
+                    return Err("vless control pre-pong buffer exceeded".to_string());
+                }
+                append_frame(&mut early_frames, kind, id, &payload)?;
+                continue;
+            }
+            return Err(format!("unexpected vless control response frame {}", kind));
+        }
+        Err("vless control pong frame limit exceeded".to_string())
+    })
+    .await
+    .map_err(|_| "vless control pong timeout".to_string())??;
+
+    if early_frames.is_empty() {
+        Ok(stream)
+    } else {
+        Ok(Box::new(xhttp::PrefixedStream::new(early_frames, stream)))
     }
 }
 
@@ -8671,6 +10951,7 @@ fn handle_client_dial_mux(
     payload: Vec<u8>,
     binding: &Binding,
     shared: &Arc<ClientSharedTable>,
+    peer_ctx: &Arc<PeerRouteContext>,
     sub_dialer: ClientSubchannelDialer,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -8686,6 +10967,8 @@ fn handle_client_dial_mux(
 
     let binding_c = binding.clone();
     let shared_c = shared.clone();
+    let pctx_c = peer_ctx.clone();
+    let stop_root = stop_rx.clone();
 
     tokio::spawn(async move {
         let Ok(mut mux_stream) = sub_dialer.dial_port(mux_proto::PORT_SING_MUX).await else {
@@ -8710,6 +10993,8 @@ fn handle_client_dial_mux(
             _ = mux_proto::serve_sing_mux_responder(mux_stream, proto, move |mut sub| {
                 let b_sub = binding_c.clone();
                 let s_sub = shared_c.clone();
+                let pctx_sub = pctx_c.clone();
+                let stop_sub = stop_root.clone();
                 tokio::spawn(async move {
                     let Ok(Ok((host, port, is_udp))) = tokio::time::timeout(
                         Duration::from_secs(8),
@@ -8721,6 +11006,16 @@ fn handle_client_dial_mux(
                     };
                     if is_udp {
                         let _ = mux_proto::write_sing_mux_stream_response(&mut sub, Some("udp unsupported on tcp mux")).await;
+                        return;
+                    }
+                    if port == peer_route::PORT_PEER_ROUTE {
+                        if mux_proto::write_sing_mux_stream_response(&mut sub, None)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        handle_peer_route_stream(pctx_sub, &b_sub.id, false, sub, stop_sub).await;
                         return;
                     }
                     let Some((m, _)) = s_sub.find_mux_substream(&b_sub.id, proto.as_str(), &host, port as i64) else {
@@ -9031,6 +11326,16 @@ impl Runtime {
         self.state_notify.notified().await;
     }
 
+    #[cfg(test)]
+    fn test_peer_ctx(&self) -> Option<Arc<PeerRouteContext>> {
+        self.state
+            .lock()
+            .unwrap()
+            .instance
+            .as_ref()
+            .map(|inst| inst.peer_ctx.clone())
+    }
+
     pub fn linked_bindings(&self) -> Vec<String> {
         let g = self.state.lock().unwrap();
         if let Some(ref inst) = g.instance {
@@ -9126,16 +11431,12 @@ impl Runtime {
         let old_revision = g.revision;
         let logger = self.logger.lock().unwrap().clone();
         self.traffic
-            .prepare_active(&s.mappings, s.node.role == "server");
+            .prepare_active_for_node(&s.mappings, &s.node.id, s.node.disabled);
 
-        let mut inst = match g.instance.take() {
-            Some(existing) if existing.role == s.node.role => existing,
-            Some(mut existing) => {
-                existing.stop();
-                RunningInstance::new(&s.node.role)
-            }
-            None => RunningInstance::new(&s.node.role),
-        };
+        let mut inst = g
+            .instance
+            .take()
+            .unwrap_or_else(|| RunningInstance::new(self.state_notify.clone()));
 
         match reconcile_instance(
             &mut inst,
@@ -9147,7 +11448,7 @@ impl Runtime {
         ) {
             Ok(()) => {
                 self.traffic
-                    .set_active(&s.mappings, s.node.role == "server");
+                    .set_active_for_node(&s.mappings, &s.node.id, s.node.disabled);
                 g.instance = Some(inst);
                 g.good = Some(s.clone());
                 g.good_local = effective;
@@ -9174,8 +11475,11 @@ impl Runtime {
                         logger,
                     ) {
                         Ok(()) => {
-                            self.traffic
-                                .set_active(&good.mappings, good.node.role == "server");
+                            self.traffic.set_active_for_node(
+                                &good.mappings,
+                                &good.node.id,
+                                good.node.disabled,
+                            );
                             g.instance = Some(inst);
                             g.revision = if old_revision < 0 {
                                 g.high_water
@@ -9635,6 +11939,7 @@ mod tests {
                     ca_pem: ca_pem.clone(),
                     hysteria2: Hysteria2 {
                         password: "matrix-hy2-password".to_string(),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -10077,6 +12382,7 @@ mod tests {
             key_pem,
             hysteria2: Hysteria2 {
                 password: "secret".into(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -10103,6 +12409,7 @@ mod tests {
             transport_security: "tls".into(),
             hysteria2: Hysteria2 {
                 password: "secret".into(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -11917,6 +14224,7 @@ mod tests {
             listen_port: hy2_port,
             hysteria2: Hysteria2 {
                 password: "hy2-v6-password".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -12156,6 +14464,7 @@ mod tests {
                             listen_port: shared_port,
                             hysteria2: Hysteria2 {
                                 password: "hy2-password-v1".to_string(),
+                                ..Default::default()
                             },
                             ..Default::default()
                         },
@@ -12563,6 +14872,7 @@ mod tests {
             listen_port: hy2_srv_port,
             hysteria2: Hysteria2 {
                 password: "hy2-ocean-password".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -13139,7 +15449,7 @@ mod tests {
         }
         x_task.abort();
 
-        // 4. Plain VLESS + TLS active HTTP/1.1 probe must receive realistic Nginx 404 HTML instead of silent FIN
+        // 4. Plain VLESS + TLS active HTTP/1.1 probe without real fallback destination must close immediately
         let v_port = reserve_free_tcp_port();
         let v_local = LocalTLS {
             protocol: "vless".to_string(),
@@ -13189,12 +15499,11 @@ mod tests {
             .await
             .unwrap();
         let mut resp = Vec::new();
-        tls.read_to_end(&mut resp).await.unwrap();
-        let resp_str = String::from_utf8_lossy(&resp);
+        let _ = tls.read_to_end(&mut resp).await;
         assert!(
-            resp_str.starts_with("HTTP/1.1 404 Not Found\r\nServer: nginx\r\n"),
-            "plain VLESS+TLS HTTP probe must receive Nginx 404 masquerade, got: {}",
-            resp_str
+            resp.is_empty(),
+            "plain VLESS+TLS without real fallback must close immediately without static fake Nginx 404, got: {:?}",
+            String::from_utf8_lossy(&resp)
         );
         let _ = srv_rt.close();
     }
@@ -13447,6 +15756,7 @@ mod tests {
             listen_port: hy2_port,
             hysteria2: Hysteria2 {
                 password: "hy2-cross-binding-pw".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -13456,6 +15766,7 @@ mod tests {
             ca_pem,
             hysteria2: Hysteria2 {
                 password: "hy2-cross-binding-pw".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -13588,5 +15899,2614 @@ mod tests {
         drop(sess_b);
         drop(target_udp);
         let _ = srv_rt.close();
+    }
+
+    #[tokio::test]
+    async fn tls_vision_and_tls_raw_8_concurrent_full_duplex_streams_roundtrip() {
+        use std::pin::Pin;
+        let gw_domain = "tls13.matrix.example.com";
+        let (ca_pem, cert_pem, key_pem) = generate_test_cert(gw_domain);
+
+        // 1. Verify outbound TLS data-plane emits browser-parroted TLS 1.3 ClientHello (GREASE + ALPS 0x44cd)
+        {
+            let spy_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let spy_addr = spy_ln.local_addr().unwrap();
+            let hello_rx = tokio::spawn(async move {
+                let (mut tcp, _) = spy_ln.accept().await.unwrap();
+                let mut hdr = [0u8; 5];
+                tcp.read_exact(&mut hdr).await.unwrap();
+                let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; rlen];
+                tcp.read_exact(&mut body).await.unwrap();
+                body
+            });
+            let cli_local = LocalTLS {
+                protocol: "vless".to_string(),
+                transport_security: "tls".to_string(),
+                flow: FLOW_VISION.to_string(),
+                ca_pem: ca_pem.clone(),
+                ..Default::default()
+            };
+            let dummy_bind = Binding {
+                id: "b-spy".to_string(),
+                domain: gw_domain.to_string(),
+                ..Default::default()
+            };
+            let _ = connect_outer_vision_inner(
+                spy_addr,
+                cli_local,
+                dummy_bind,
+                gw_domain.to_string(),
+            )
+            .await;
+            let ch = hello_rx.await.unwrap();
+            // Handshake message: type=0x01, len(3), version(2), random(32), sid_len(1), sid, cipher_len(2), first_cipher(2)
+            assert_eq!(ch[0], 0x01);
+            let sid_len = ch[38] as usize;
+            let first_cipher = u16::from_be_bytes([ch[39 + sid_len + 2], ch[39 + sid_len + 3]]);
+            let is_grease = (first_cipher & 0x0f0f) == 0x0a0a
+                && ((first_cipher >> 8) == (first_cipher & 0xff));
+            assert!(
+                is_grease,
+                "outbound data-plane TLS must use browser_tls_connect_stream with leading GREASE cipher, got 0x{:04x}",
+                first_cipher
+            );
+            assert!(
+                ch.windows(2).any(|w| w == [0x44, 0xcd]),
+                "outbound Chrome TLS 1.3 ClientHello must carry ALPS 0x44cd"
+            );
+        }
+
+        // Inner TLS 1.3 echo target (used by both TLS raw and TLS + Vision so VISION_CMD_DIRECT triggers!)
+        let (inner_ca, inner_cert, inner_key) = generate_test_cert("inner.echo.example");
+        let inner_srv_local = LocalTLS {
+            cert_pem: inner_cert,
+            key_pem: inner_key,
+            ..Default::default()
+        };
+        let inner_srv_cfg = build_tls_server_config(&inner_srv_local).unwrap();
+        let inner_acc = tokio_rustls::TlsAcceptor::from(inner_srv_cfg);
+        let target_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_ln.local_addr().unwrap().port() as i64;
+        let target_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = target_ln.accept().await {
+                let acc = inner_acc.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        let (mut r, mut w) = tokio::io::split(tls);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                        let _ = w.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let mut inner_roots = rustls::RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut BufReader::new(inner_ca.as_bytes())) {
+            inner_roots.add(c.unwrap()).unwrap();
+        }
+        let inner_cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(fast_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(inner_roots)
+                .with_no_client_auth(),
+        );
+
+        // Run 8 concurrent full-duplex streams echoing 1 MiB each for both TLS raw ("") and TLS + Vision (FLOW_VISION)
+        for flow in ["", FLOW_VISION] {
+            let srv_port = reserve_free_tcp_port();
+            let spy_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let spy_port = spy_ln.local_addr().unwrap().port() as i64;
+            let per_conn_s2c: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let per_conn_c = per_conn_s2c.clone();
+            let spy_jh = tokio::spawn(async move {
+                while let Ok((c_tcp, _)) = spy_ln.accept().await {
+                    let Ok(s_tcp) = TcpStream::connect(("127.0.0.1", srv_port as u16)).await else {
+                        break;
+                    };
+                    let conn_dn = Arc::new(Mutex::new(Vec::<u8>::new()));
+                    per_conn_c.lock().unwrap().push(conn_dn.clone());
+                    tokio::spawn(async move {
+                        let (mut cr, mut cw) = c_tcp.into_split();
+                        let (mut sr, mut sw) = s_tcp.into_split();
+                        let t1 = tokio::spawn(async move {
+                            let mut buf = vec![0u8; 32768];
+                            while let Ok(n) = cr.read(&mut buf).await {
+                                if n == 0 {
+                                    let _ = sw.shutdown().await;
+                                    break;
+                                }
+                                if sw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let t2 = tokio::spawn(async move {
+                            let mut buf = vec![0u8; 32768];
+                            while let Ok(n) = sr.read(&mut buf).await {
+                                if n == 0 {
+                                    let _ = cw.shutdown().await;
+                                    break;
+                                }
+                                {
+                                    let mut g = conn_dn.lock().unwrap();
+                                    if g.len() < (2 << 20) {
+                                        g.extend_from_slice(&buf[..n]);
+                                    }
+                                }
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let _ = tokio::join!(t1, t2);
+                    });
+                }
+            });
+
+            let map_port = reserve_free_tcp_port();
+            let srv_local = LocalTLS {
+                protocol: "vless".to_string(),
+                transport_security: "tls".to_string(),
+                flow: flow.to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: srv_port,
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                ca_pem: ca_pem.clone(),
+                ..Default::default()
+            };
+            let srv_node = Node {
+                id: "srv-tls8".to_string(),
+                name: "srv-tls8".to_string(),
+                role: "server".to_string(),
+                address: gw_domain.to_string(),
+                port: spy_port,
+                connect_endpoints: vec![ConnectEndpoint {
+                    id: "ep-tls8".to_string(),
+                    name: "local".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: spy_port,
+                    enabled: true,
+                }],
+                tunnel: srv_local.clone(),
+                ..Default::default()
+            };
+            let mut srv_node_for_cli = srv_node.clone();
+            srv_node_for_cli.tunnel =
+                derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv_node).unwrap();
+            let cli_node = Node {
+                id: "cli-tls8".to_string(),
+                name: "cli-tls8".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            };
+            let binding = Binding {
+                id: "bind-tls8".to_string(),
+                server_id: "srv-tls8".to_string(),
+                client_id: "cli-tls8".to_string(),
+                uuid: "550e8400-e29b-41d4-a716-446655440888".to_string(),
+                domain: gw_domain.to_string(),
+                connect_endpoint_id: "ep-tls8".to_string(),
+                ..Default::default()
+            };
+            let mapping = Mapping {
+                id: "map-tls8".to_string(),
+                name: "map-tls8".to_string(),
+                binding_id: "bind-tls8".to_string(),
+                server_id: "srv-tls8".to_string(),
+                client_id: "cli-tls8".to_string(),
+                connect_endpoint_id: "ep-tls8".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: map_port,
+                target_host: "127.0.0.1".to_string(),
+                target_port,
+                network: "tcp".to_string(),
+                pool: 2,
+                enabled: true,
+                ..Default::default()
+            };
+
+            let srv_rt = Runtime::new(srv_local.clone());
+            srv_rt
+                .apply(Snapshot {
+                    revision: 1,
+                    node: srv_node.clone(),
+                    nodes: vec![srv_node],
+                    bindings: vec![binding.clone()],
+                    mappings: vec![mapping.clone()],
+                })
+                .unwrap();
+            let cli_rt = Runtime::new(LocalTLS::default());
+            cli_rt
+                .apply(Snapshot {
+                    revision: 1,
+                    node: cli_node,
+                    nodes: vec![srv_node_for_cli],
+                    bindings: vec![binding.clone()],
+                    mappings: vec![mapping],
+                })
+                .unwrap();
+
+            // Wait for tunnel link
+            for _ in 0..50 {
+                if !srv_rt.linked_bindings().is_empty() && !cli_rt.linked_bindings().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert!(!srv_rt.linked_bindings().is_empty(), "server failed to link for flow={flow:?}");
+
+            // If Vision is active, also assert server does NOT send an unsolicited ~1KB empty camouflage frame right after VLESS req
+            if flow == FLOW_VISION {
+                let bcfg = reality::BrowserTlsClientConfig {
+                    server_name: gw_domain.to_string(),
+                    fingerprint: "chrome".to_string(),
+                    alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+                    verifier: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                        {
+                            let mut rs = rustls::RootCertStore::empty();
+                            for c in rustls_pemfile::certs(&mut BufReader::new(ca_pem.as_bytes())) {
+                                rs.add(c.unwrap()).unwrap();
+                            }
+                            Arc::new(rs)
+                        },
+                        fast_crypto_provider(),
+                    )
+                    .build()
+                    .unwrap(),
+                };
+                let probe_tcp = TcpStream::connect(("127.0.0.1", srv_port as u16)).await.unwrap();
+                let mut probe_tls = reality::browser_tls_connect_stream(probe_tcp, &bcfg)
+                    .await
+                    .unwrap();
+                let uuid_b = parse_uuid(&binding.uuid).unwrap();
+                let mut init_f = Vec::new();
+                encode_vless_request_into(
+                    &mut init_f,
+                    uuid_b,
+                    &binding.domain,
+                    mux_proto::PORT_APPLICATION,
+                    FLOW_VISION,
+                )
+                .unwrap();
+                vision::append_initial_camouflage(&mut init_f, &uuid_b);
+                probe_tls.write_all(&init_f).await.unwrap();
+                probe_tls.flush().await.unwrap();
+
+                let mut unsolicited = [0u8; 32];
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(120), probe_tls.read(&mut unsolicited))
+                        .await
+                        .is_err(),
+                    "Vision server must NOT emit an unsolicited ~1KB empty camouflage frame before first real downlink write!"
+                );
+            }
+
+            // Launch 8 concurrent full-duplex inner TLS 1.3 streams echoing 1 MiB each simultaneously!
+            let mut tasks = Vec::with_capacity(8);
+            let captured_inner_rec = Arc::new(Mutex::new(None::<Vec<u8>>));
+            for s_idx in 0..8usize {
+                let icfg = inner_cli_cfg.clone();
+                let cap_rec = captured_inner_rec.clone();
+                tasks.push(tokio::spawn(async move {
+                    struct CaptureOneInner {
+                        inner: TcpStream,
+                        slot: Arc<Mutex<Option<Vec<u8>>>>,
+                        count: usize,
+                    }
+                    impl AsyncRead for CaptureOneInner {
+                        fn poll_read(
+                            mut self: Pin<&mut Self>,
+                            cx: &mut std::task::Context<'_>,
+                            buf: &mut tokio::io::ReadBuf<'_>,
+                        ) -> std::task::Poll<std::io::Result<()>> {
+                            Pin::new(&mut self.inner).poll_read(cx, buf)
+                        }
+                    }
+                    impl AsyncWrite for CaptureOneInner {
+                        fn poll_write(
+                            mut self: Pin<&mut Self>,
+                            cx: &mut std::task::Context<'_>,
+                            buf: &[u8],
+                        ) -> std::task::Poll<std::io::Result<usize>> {
+                            match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                                std::task::Poll::Ready(Ok(n)) => {
+                                    self.count += 1;
+                                    if self.count == 16 && n >= 4096 && buf[0] == 0x17 {
+                                        let mut g = self.slot.lock().unwrap();
+                                        if g.is_none() {
+                                            *g = Some(buf[..n.min(4096)].to_vec());
+                                        }
+                                    }
+                                    std::task::Poll::Ready(Ok(n))
+                                }
+                                other => other,
+                            }
+                        }
+                        fn poll_flush(
+                            mut self: Pin<&mut Self>,
+                            cx: &mut std::task::Context<'_>,
+                        ) -> std::task::Poll<std::io::Result<()>> {
+                            Pin::new(&mut self.inner).poll_flush(cx)
+                        }
+                        fn poll_shutdown(
+                            mut self: Pin<&mut Self>,
+                            cx: &mut std::task::Context<'_>,
+                        ) -> std::task::Poll<std::io::Result<()>> {
+                            Pin::new(&mut self.inner).poll_shutdown(cx)
+                        }
+                    }
+
+                    let tcp = TcpStream::connect(("127.0.0.1", map_port as u16))
+                        .await
+                        .unwrap();
+                    configure_tcp_stream(&tcp);
+                    let connector = tokio_rustls::TlsConnector::from(icfg);
+                    let sni = ServerName::try_from("inner.echo.example".to_string()).unwrap();
+                    let tls = connector
+                        .connect(
+                            sni,
+                            CaptureOneInner {
+                                inner: tcp,
+                                slot: if s_idx == 0 {
+                                    cap_rec
+                                } else {
+                                    Arc::new(Mutex::new(None))
+                                },
+                                count: 0,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let (mut rd, mut wr) = tokio::io::split(tls);
+                    let data: Vec<u8> = (0..(1024 * 1024usize))
+                        .map(|i| ((i.wrapping_mul(31) ^ s_idx) & 0xff) as u8)
+                        .collect();
+                    let expected = data.clone();
+                    let writer_jh = tokio::spawn(async move {
+                        for chunk in data.chunks(32 * 1024) {
+                            wr.write_all(chunk).await.unwrap();
+                        }
+                        wr.flush().await.unwrap();
+                    });
+                    let mut received = vec![0u8; expected.len()];
+                    rd.read_exact(&mut received).await.unwrap();
+                    writer_jh.await.unwrap();
+                    assert_eq!(received, expected, "1 MiB mismatch on stream {s_idx}");
+                }));
+            }
+            for jh in tasks {
+                tokio::time::timeout(Duration::from_secs(20), jh)
+                    .await
+                    .expect("8-stream full-duplex 1 MiB echo timed out")
+                    .unwrap();
+            }
+
+            if flow == FLOW_VISION {
+                let inner_sample = captured_inner_rec
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("captured inner 4KiB TLS 1.3 ciphertext slice");
+                let conns = per_conn_s2c.lock().unwrap().clone();
+                let found_raw_splice = conns.iter().any(|c| {
+                    let wire = c.lock().unwrap();
+                    wire.windows(inner_sample.len())
+                        .any(|w| w == inner_sample.as_slice())
+                });
+                assert!(
+                    found_raw_splice,
+                    "VLESS+TLS+Vision must splice inner TLS 1.3 records directly onto raw TCP (VISION_CMD_DIRECT) without double encryption!"
+                );
+            }
+
+            let _ = cli_rt.close();
+            let _ = srv_rt.close();
+            spy_jh.abort();
+        }
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn vless_port_control_deferred_resp_verifies_auth_via_ping_pong_and_derive_native_enc() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // 1. model::derive_vless_encryption must directly support "native" mode alongside "xorpub" and "random"
+            let (_, _, pq_dec, _) = generate_vless_enc().unwrap();
+            let native_dec = pq_dec.replacen(".random.", ".native.", 1);
+            let derived_native = crate::model::derive_vless_encryption(&native_dec);
+            assert!(
+                !derived_native.is_empty() && derived_native.contains(".native."),
+                "model::derive_vless_encryption must support native mode directly, got {:?}",
+                derived_native
+            );
+
+            // 2. dial_client_session_once on PORT_CONTROL (defer_vless_resp = true) must verify UUID/binding auth
+            // synchronously via initial FRAME_PING / FRAME_PONG so wrong UUID returns Err immediately!
+            let gw_domain = "ctrl-auth.matrix.example.com";
+            let (ca_pem, cert_pem, key_pem) = generate_test_cert(gw_domain);
+            let srv_port = reserve_free_tcp_port();
+            let srv_local = LocalTLS {
+                protocol: "vless".to_string(),
+                transport_security: "tls".to_string(),
+                flow: FLOW_VISION.to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: srv_port,
+                cert_pem,
+                key_pem,
+                ca_pem: ca_pem.clone(),
+                ..Default::default()
+            };
+            let srv_node = Node {
+                id: "srv-auth".to_string(),
+                name: "srv-auth".to_string(),
+                role: "server".to_string(),
+                address: gw_domain.to_string(),
+                port: srv_port,
+                tunnel: srv_local.clone(),
+                ..Default::default()
+            };
+            let ok_uuid_str = "550e8400-e29b-41d4-a716-446655440901";
+            let bad_uuid_bytes = parse_uuid("550e8400-e29b-41d4-a716-446655440902").unwrap();
+            let ok_uuid_bytes = parse_uuid(ok_uuid_str).unwrap();
+            let binding = Binding {
+                id: "bind-auth".to_string(),
+                server_id: "srv-auth".to_string(),
+                client_id: "cli-auth".to_string(),
+                uuid: ok_uuid_str.to_string(),
+                domain: gw_domain.to_string(),
+                ..Default::default()
+            };
+
+            let srv_rt = Runtime::new(srv_local.clone());
+            srv_rt
+                .apply(Snapshot {
+                    revision: 1,
+                    node: srv_node.clone(),
+                    nodes: vec![srv_node.clone()],
+                    bindings: vec![binding.clone()],
+                    mappings: Vec::new(),
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let cli_cfg =
+                derive_client_tunnel(&LocalTLS::default(), &srv_local, &srv_node).unwrap();
+            let remote_sa: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+
+            let bad_res = dial_client_session_once(
+                remote_sa,
+                &[],
+                &cli_cfg,
+                &binding,
+                bad_uuid_bytes,
+                gw_domain,
+                None,
+                mux_proto::PORT_CONTROL,
+            )
+            .await;
+            assert!(
+                bad_res.is_err(),
+                "dial_client_session_once on PORT_CONTROL MUST return Err when server rejects UUID!"
+            );
+
+            let mut ok_stream = dial_client_session_once(
+                remote_sa,
+                &[],
+                &cli_cfg,
+                &binding,
+                ok_uuid_bytes,
+                gw_domain,
+                None,
+                mux_proto::PORT_CONTROL,
+            )
+            .await
+            .expect("dial_client_session_once on PORT_CONTROL with valid UUID must succeed");
+            write_frame(&mut ok_stream, FRAME_PING, 0, b"after-connect-ping")
+                .await
+                .unwrap();
+            ok_stream.flush().await.unwrap();
+            let (k, _, _) = read_frame(&mut ok_stream).await.unwrap();
+            assert_eq!(k, FRAME_PONG);
+
+            let _ = srv_rt.close();
+        })
+        .await
+        .expect("vless_port_control_deferred_resp test timed out");
+    }
+
+    #[tokio::test]
+    async fn vless_port_control_deferred_resp_preserves_early_dial_app_before_pong() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client_io, mut server_io) = tokio::io::duplex(16384);
+            let dial_payload = {
+                let mut p = Vec::new();
+                p.extend_from_slice(&27190u16.to_be_bytes());
+                p.extend_from_slice(b"127.0.0.1");
+                p
+            };
+            let expected_dial_payload = dial_payload.clone();
+            let srv_task = tokio::spawn(async move {
+                // Server writes 2-byte VLESS [0, 0] response header + an early FRAME_DIAL_APP (7)
+                // queued by a waiting mapped-port visitor BEFORE reading FRAME_PING and replying FRAME_PONG (6).
+                server_io.write_all(&[0, 0]).await.unwrap();
+                write_frame(&mut server_io, FRAME_DIAL_APP, 42, &dial_payload)
+                    .await
+                    .unwrap();
+                server_io.flush().await.unwrap();
+                let (k, _, _) = read_frame(&mut server_io).await.unwrap();
+                assert_eq!(k, FRAME_PING);
+                write_frame(&mut server_io, FRAME_PONG, 0, b"pong-ok")
+                    .await
+                    .unwrap();
+                server_io.flush().await.unwrap();
+                server_io
+            });
+
+            let deferred: BoxStream = Box::new(DeferredVlessRespStream::new(Box::new(client_io)));
+            let mut established = await_vless_control_pong(deferred)
+                .await
+                .expect("early FRAME_DIAL_APP before FRAME_PONG must not abort VLESS control handshake");
+            let (kind, req_id, payload) = read_frame(&mut established).await.unwrap();
+            assert_eq!(kind, FRAME_DIAL_APP);
+            assert_eq!(req_id, 42);
+            assert_eq!(payload, expected_dial_payload);
+            let _srv_io = srv_task.await.unwrap();
+
+            // Unknown/corrupt frame kind must still fail closed immediately
+            let (bad_cli, mut bad_srv) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                bad_srv.write_all(&[0, 0]).await.unwrap();
+                write_frame(&mut bad_srv, 99, 0, b"bogus").await.unwrap();
+            });
+            let bad_deferred: BoxStream = Box::new(DeferredVlessRespStream::new(Box::new(bad_cli)));
+            assert!(await_vless_control_pong(bad_deferred).await.is_err());
+        })
+        .await
+        .expect("vless_port_control_deferred_resp_preserves_early_dial_app_before_pong timed out");
+    }
+
+    #[tokio::test]
+    async fn start_server_transport_spawns_reality_post_handshake_detector() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let domain = "auto-probe.reality.veilink.test";
+            let rc_cert = rcgen::generate_simple_self_signed(vec![domain.to_string()]).unwrap();
+            let cert_der = rustls::pki_types::CertificateDer::from(rc_cert.cert.der().to_vec());
+            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(rc_cert.key_pair.serialize_der()),
+            );
+            let mut dest_tls_cfg =
+                rustls::ServerConfig::builder_with_provider(fast_crypto_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert_der], key_der)
+                    .unwrap();
+            dest_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            dest_tls_cfg.send_tls13_tickets = 4;
+
+            let dest_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest_addr = dest_ln.local_addr().unwrap();
+            let dest_acc = tokio_rustls::TlsAcceptor::from(Arc::new(dest_tls_cfg));
+            let dest_task = tokio::spawn(async move {
+                while let Ok((tcp, _)) = dest_ln.accept().await {
+                    let acc = dest_acc.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acc.accept(tcp).await {
+                            let mut sink = [0u8; 64];
+                            let _ = tls.read(&mut sink).await;
+                        }
+                    });
+                }
+            });
+
+            let (x_priv, x_pub) = generate_x25519().unwrap();
+            let srv_port = reserve_free_tcp_port();
+            let srv_local = LocalTLS {
+                protocol: "vless".to_string(),
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: srv_port,
+                reality: Reality {
+                    dest: dest_addr.to_string(),
+                    private_key: x_priv,
+                    short_id: "11223344".to_string(),
+                    server_names: domain.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let binding = Binding {
+                id: "bind-reality-autoprobe".to_string(),
+                server_id: "srv-r".to_string(),
+                client_id: "cli-r".to_string(),
+                uuid: "550e8400-e29b-41d4-a716-446655440999".to_string(),
+                domain: domain.to_string(),
+                ..Default::default()
+            };
+            let server_rt = ServerRuntime::new();
+            let mut th = start_server_transport(
+                std::slice::from_ref(&binding),
+                &srv_local,
+                false,
+                &server_rt,
+                Arc::new(Traffic::new()),
+                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(tokio::sync::Notify::new()),
+                None,
+            )
+            .expect("start_server_transport with REALITY enabled must succeed");
+
+            let rcfg = th
+                .reality_cfg
+                .clone()
+                .expect("ServerTransportHandle must capture RealityServerConfig");
+            let alpn = vec!["h2".to_string(), "http/1.1".to_string()];
+            let key_pq =
+                reality::RealityMirrorKey::new(&dest_addr.to_string(), domain, &alpn, true, true);
+            let key_classic =
+                reality::RealityMirrorKey::new(&dest_addr.to_string(), domain, &alpn, false, true);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut learned = None;
+            while std::time::Instant::now() < deadline {
+                if let (Some(pq), Some(cl)) = (
+                    rcfg.replay_cache.get_post_handshake_lens(&key_pq),
+                    rcfg.replay_cache.get_post_handshake_lens(&key_classic),
+                ) {
+                    assert_eq!(pq, cl);
+                    learned = Some(pq);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let learned_lens = learned.expect(
+                "start_server_transport must automatically spawn detect_dest_post_handshake_lens and populate post-handshake NST lengths",
+            );
+            assert_eq!(learned_lens.len(), 1);
+            assert!(
+                learned_lens[0] > 300,
+                "4-ticket coalesced dest NST record ({}) must exceed synthetic 215..278B fallback",
+                learned_lens[0]
+            );
+            assert!(rcfg.post_handshake_lens_fresh(&key_pq, Duration::from_secs(480)));
+            assert!(rcfg.post_handshake_lens_fresh(&key_classic, Duration::from_secs(480)));
+
+            // Verify live REALITY client handshake to start_server_transport receives the learned NST record on wire
+            let cli_local = LocalTLS {
+                protocol: "vless".to_string(),
+                reality: Reality {
+                    public_key: x_pub,
+                    short_id: "11223344".to_string(),
+                    server_names: domain.to_string(),
+                    fingerprint: "chrome".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cli_rcfg = build_reality_client_cfg(&cli_local, domain, domain).unwrap();
+            let tcp_cli = TcpStream::connect(("127.0.0.1", srv_port as u16))
+                .await
+                .unwrap();
+            let cli_tls = reality::reality_connect_stream(tcp_cli, &cli_rcfg)
+                .await
+                .unwrap();
+            let mut raw_cli = cli_tls.into_inner();
+            let mut hdr = [0u8; 5];
+            raw_cli.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(&hdr[..3], &[0x17, 0x03, 0x03]);
+            let body_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            assert_eq!(
+                body_len, learned_lens[0],
+                "live REALITY server transport must emit the background-probed post-handshake NST record length"
+            );
+
+            th.stop();
+            dest_task.abort();
+        })
+        .await
+        .expect("start_server_transport_spawns_reality_post_handshake_detector timed out");
+    }
+
+    async fn spawn_tcp_echo_server() -> (i64, tokio::task::JoinHandle<()>) {
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port() as i64;
+        let jh = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        (port, jh)
+    }
+
+    async fn spawn_udp_echo_server() -> (i64, tokio::task::JoinHandle<()>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port() as i64;
+        let jh = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        (port, jh)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forward_1hop_true_transit_tcp_and_udp_across_protocols() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(
+                tmp.path().join("peer1.db").to_str().unwrap(),
+                tmp.path().join("peer1.key").to_str().unwrap(),
+            )
+            .unwrap();
+
+            let domain = "peer-b.transit.example.com";
+            let (ca_pem, cert_pem, key_pem) = generate_test_cert(domain);
+            let (x_priv, x_pub) = generate_x25519().unwrap();
+
+            let port_reality = reserve_free_tcp_port();
+            let port_xhttp = reserve_free_tcp_port();
+            let port_hy2 = reserve_free_udp_port();
+            let sock_ts1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port_tsubasa = sock_ts1.local_addr().unwrap().port() as i64;
+            drop(sock_ts1);
+
+            // Peer A: pure outbound peer (`tunnels: []`), hosts local ingress TCP & UDP listeners
+            let peer_a = store
+                .save_node(Node {
+                    id: "peer-a".to_string(),
+                    name: "Peer A".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            // Peer B: multi-tunnel listener hosting VLESS-REALITY (Vision), XHTTP, Hysteria2, and Tsubasa
+            let peer_b = store
+                .save_node(Node {
+                    id: "peer-b".to_string(),
+                    name: "Peer B".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    address: domain.to_string(),
+                    port: port_reality,
+                    tunnels: vec![
+                        TunnelEntry {
+                            id: "tun-reality".to_string(),
+                            name: "VLESS REALITY Vision".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "vless".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_reality,
+                                flow: FLOW_VISION.to_string(),
+                                reality: Reality {
+                                    dest: "127.0.0.1:9".to_string(),
+                                    private_key: x_priv,
+                                    public_key: x_pub,
+                                    short_id: "0102030405060708".to_string(),
+                                    server_names: domain.to_string(),
+                                    fingerprint: "chrome".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-reality".to_string(),
+                                name: "local-reality".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_reality,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                        TunnelEntry {
+                            id: "tun-xhttp".to_string(),
+                            name: "VLESS XHTTP".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "vless".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_xhttp,
+                                cert_pem: cert_pem.clone(),
+                                key_pem: key_pem.clone(),
+                                ca_pem: ca_pem.clone(),
+                                xhttp: XHTTP {
+                                    path: "/veilink/".to_string(),
+                                    mode: "stream-one".to_string(),
+                                    tls: true,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-xhttp".to_string(),
+                                name: "local-xhttp".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_xhttp,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                        TunnelEntry {
+                            id: "tun-hy2".to_string(),
+                            name: "Hysteria2".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "hysteria2".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_hy2,
+                                cert_pem: cert_pem.clone(),
+                                key_pem: key_pem.clone(),
+                                ca_pem: ca_pem.clone(),
+                                hysteria2: Hysteria2 {
+                                    password: "peer-b-hy2-secret-password".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-hy2".to_string(),
+                                name: "local-hy2".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_hy2,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                        TunnelEntry {
+                            id: "tun-tsubasa".to_string(),
+                            name: "Tsubasa".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "tsubasa".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_tsubasa,
+                                tsubasa: Tsubasa {
+                                    password: "peer-b-tsubasa-secret-password".to_string(),
+                                    port_count: 1,
+                                    paths: 1,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-tsubasa".to_string(),
+                                name: "local-tsubasa".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_tsubasa,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let (target_tcp_port, tcp_echo_jh) = spawn_tcp_echo_server().await;
+            let (target_udp_port, udp_echo_jh) = spawn_udp_echo_server().await;
+
+            // Create forward TCP & UDP mappings (Peer A ingress -> Peer B egress) across all 4 protocols
+            let protocols = [
+                ("tun-reality", "ep-reality", false, ""),
+                ("tun-reality", "ep-reality", true, "smux"),
+                ("tun-xhttp", "ep-xhttp", false, ""),
+                ("tun-hy2", "ep-hy2", false, ""),
+                ("tun-tsubasa", "ep-tsubasa", false, ""),
+            ];
+            let mut tcp_cases = Vec::new();
+            for (idx, &(tid, epid, mux, mux_type)) in protocols.iter().enumerate() {
+                let lport = reserve_free_tcp_port();
+                let saved = store
+                    .save_mapping(Mapping {
+                        id: format!("fwd-tcp-{idx}"),
+                        name: format!("fwd-tcp-{tid}-{idx}"),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![model::RouteHopSpec {
+                            next_node_id: peer_b.id.clone(),
+                            dial_mode: "forward".to_string(),
+                            tunnel_id: tid.to_string(),
+                            connect_endpoint_id: epid.to_string(),
+                            ..Default::default()
+                        }],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: lport,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_tcp_port,
+                        network: "tcp".to_string(),
+                        pool: 2,
+                        mux,
+                        mux_type: mux_type.to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                tcp_cases.push((saved.id, tid, lport));
+            }
+
+            let mut udp_cases = Vec::new();
+            for (idx, &(tid, epid)) in [
+                ("tun-reality", "ep-reality"),
+                ("tun-xhttp", "ep-xhttp"),
+                ("tun-hy2", "ep-hy2"),
+                ("tun-tsubasa", "ep-tsubasa"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let lport = reserve_free_udp_port();
+                let saved = store
+                    .save_mapping(Mapping {
+                        id: format!("fwd-udp-{idx}"),
+                        name: format!("fwd-udp-{tid}"),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![model::RouteHopSpec {
+                            next_node_id: peer_b.id.clone(),
+                            dial_mode: "forward".to_string(),
+                            tunnel_id: tid.to_string(),
+                            connect_endpoint_id: epid.to_string(),
+                            ..Default::default()
+                        }],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: lport,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_udp_port,
+                        network: "udp".to_string(),
+                        pool: 2,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                udp_cases.push((saved.id, tid, lport));
+            }
+
+            store.mark_peer_capable(&peer_a.id).unwrap();
+            store.mark_peer_capable(&peer_b.id).unwrap();
+            let (_, snap_a) = store.ensure_credential_and_snapshot(&peer_a.id).unwrap();
+            let (_, snap_b) = store.ensure_credential_and_snapshot(&peer_b.id).unwrap();
+            assert_eq!(snap_a.bindings.len(), 4);
+            assert_eq!(snap_b.bindings.len(), 4);
+
+            let runtime_b = Runtime::new(LocalTLS::default());
+            let runtime_a = Runtime::new(LocalTLS::default());
+            runtime_b.apply(snap_b.clone()).expect("apply peer B");
+            runtime_a.apply(snap_a.clone()).expect("apply peer A");
+
+            let expected_bids: Vec<String> = {
+                let mut v: Vec<String> = snap_a.bindings.iter().map(|b| b.id.clone()).collect();
+                v.sort();
+                v
+            };
+            let mut all_linked = false;
+            for _ in 0..100 {
+                if runtime_a.linked_bindings() == expected_bids
+                    && runtime_b.linked_bindings() == expected_bids
+                {
+                    all_linked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                all_linked,
+                "all 4 forward bindings must link: a={:?}, b={:?}, expected={:?}",
+                runtime_a.linked_bindings(),
+                runtime_b.linked_bindings(),
+                expected_bids
+            );
+
+            // 1. Test TCP echo & 0-RTT initial payload delivery across all protocols
+            for (mid, tid, lport) in &tcp_cases {
+                let mut conn = TcpStream::connect(("127.0.0.1", *lport as u16))
+                    .await
+                    .unwrap();
+                // Start with 0x16, 0x03, 0x01 (TLS ClientHello header) to exercise Vision inner-TLS path too
+                let mut payload = vec![0x16, 0x03, 0x01, 0x00, 0x20];
+                payload.extend((0..32 * 1024).map(|i| ((i * 13 + 7) & 0xff) as u8));
+                conn.write_all(&payload).await.unwrap();
+                conn.shutdown().await.unwrap();
+                let mut echoed = Vec::with_capacity(payload.len());
+                tokio::time::timeout(Duration::from_secs(8), conn.read_to_end(&mut echoed))
+                    .await
+                    .unwrap_or_else(|_| panic!("TCP echo timeout on {mid} ({tid})"))
+                    .unwrap();
+                assert_eq!(echoed, payload, "TCP payload mismatch on {mid} ({tid})");
+
+                let t_a = runtime_a.traffic().snapshot();
+                let bytes_a = t_a
+                    .get(mid)
+                    .unwrap_or_else(|| panic!("runtime_a must record traffic for {mid}"));
+                assert_eq!(bytes_a.up, payload.len() as u64, "{mid} up bytes");
+                assert_eq!(bytes_a.down, payload.len() as u64, "{mid} down bytes");
+            }
+
+            // 2. Test UDP echo across all 4 protocols (including native datagram UDP on Hy2 & Tsubasa)
+            for (mid, tid, lport) in &udp_cases {
+                let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                sock.connect(("127.0.0.1", *lport as u16)).await.unwrap();
+                let mut total_bytes = 0u64;
+                for seq in 0..4u8 {
+                    let mut pkt = vec![0u8; 768];
+                    for (i, b) in pkt.iter_mut().enumerate() {
+                        *b = ((i + seq as usize * 29) & 0xff) as u8;
+                    }
+                    sock.send(&pkt).await.unwrap();
+                    let mut rbuf = vec![0u8; 2048];
+                    let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut rbuf))
+                        .await
+                        .unwrap_or_else(|_| panic!("UDP echo timeout on {mid} ({tid}) seq={seq}"))
+                        .unwrap();
+                    assert_eq!(&rbuf[..n], pkt.as_slice(), "UDP mismatch on {mid} ({tid})");
+                    total_bytes += pkt.len() as u64;
+                }
+                let t_a = runtime_a.traffic().snapshot();
+                let bytes_a = t_a
+                    .get(mid)
+                    .unwrap_or_else(|| panic!("runtime_a must record UDP traffic for {mid}"));
+                assert_eq!(bytes_a.up, total_bytes, "{mid} UDP up bytes");
+                assert_eq!(bytes_a.down, total_bytes, "{mid} UDP down bytes");
+            }
+
+            // Review Focus #5: Egress Peer B must record 0 traffic for Peer A's ingress mappings!
+            assert!(
+                runtime_b.traffic().snapshot().is_empty(),
+                "egress runtime_b.traffic() must stay empty for Peer A's ingress mappings, got: {:?}",
+                runtime_b.traffic().snapshot()
+            );
+
+            let _ = runtime_a.close();
+            let _ = runtime_b.close();
+            tcp_echo_jh.abort();
+            udp_echo_jh.abort();
+        })
+        .await
+        .expect("forward_1hop_true_transit_tcp_and_udp_across_protocols timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multihop_chain_a_to_b_to_c_and_dual_nat_bridge_a_to_b_from_c() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (target_tcp_port, tcp_echo_jh) = spawn_tcp_echo_server().await;
+            let (target_udp_port, udp_echo_jh) = spawn_udp_echo_server().await;
+
+            // =========================================================================
+            // Case A: A ──dial──> B (Hy2) ──dial──> C (Tsubasa) ──> Target
+            // =========================================================================
+            {
+                let tmp = tempfile::tempdir().unwrap();
+                let store = crate::store::Store::open(
+                    tmp.path().join("chain.db").to_str().unwrap(),
+                    tmp.path().join("chain.key").to_str().unwrap(),
+                )
+                .unwrap();
+
+                let domain_b = "relay-b.chain.example.com";
+                let (ca_b, cert_b, key_b) = generate_test_cert(domain_b);
+                let port_b_hy2 = reserve_free_udp_port();
+                let port_c_ts = reserve_free_udp_port();
+
+                let peer_a = store
+                    .save_node(Node {
+                        id: "peer-a".to_string(),
+                        name: "Peer A".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let peer_b = store
+                    .save_node(Node {
+                        id: "peer-b".to_string(),
+                        name: "Relay B".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        address: domain_b.to_string(),
+                        port: port_b_hy2,
+                        tunnels: vec![TunnelEntry {
+                            id: "b-hy2".to_string(),
+                            name: "B Hy2".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "hysteria2".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_b_hy2,
+                                cert_pem: cert_b,
+                                key_pem: key_b,
+                                ca_pem: ca_b,
+                                hysteria2: Hysteria2 {
+                                    password: "relay-b-hy2-password".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-b".to_string(),
+                                name: "b".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_b_hy2,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let peer_c = store
+                    .save_node(Node {
+                        id: "peer-c".to_string(),
+                        name: "Egress C".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        address: "127.0.0.1".to_string(),
+                        port: port_c_ts,
+                        tunnels: vec![TunnelEntry {
+                            id: "c-ts".to_string(),
+                            name: "C Tsubasa".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "tsubasa".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_c_ts,
+                                tsubasa: Tsubasa {
+                                    password: "egress-c-tsubasa-password".to_string(),
+                                    port_count: 1,
+                                    paths: 1,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-c".to_string(),
+                                name: "c".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_c_ts,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                let chain_tcp_port = reserve_free_tcp_port();
+                let chain_udp_port = reserve_free_udp_port();
+                store
+                    .save_mapping(Mapping {
+                        id: "chain-tcp".to_string(),
+                        name: "chain-tcp".to_string(),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![
+                            model::RouteHopSpec {
+                                next_node_id: peer_b.id.clone(),
+                                dial_mode: "forward".to_string(),
+                                tunnel_id: "b-hy2".to_string(),
+                                connect_endpoint_id: "ep-b".to_string(),
+                                ..Default::default()
+                            },
+                            model::RouteHopSpec {
+                                next_node_id: peer_c.id.clone(),
+                                dial_mode: "forward".to_string(),
+                                tunnel_id: "c-ts".to_string(),
+                                connect_endpoint_id: "ep-c".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: chain_tcp_port,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_tcp_port,
+                        network: "tcp".to_string(),
+                        pool: 2,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                store
+                    .save_mapping(Mapping {
+                        id: "chain-udp".to_string(),
+                        name: "chain-udp".to_string(),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![
+                            model::RouteHopSpec {
+                                next_node_id: peer_b.id.clone(),
+                                dial_mode: "forward".to_string(),
+                                tunnel_id: "b-hy2".to_string(),
+                                connect_endpoint_id: "ep-b".to_string(),
+                                ..Default::default()
+                            },
+                            model::RouteHopSpec {
+                                next_node_id: peer_c.id.clone(),
+                                dial_mode: "forward".to_string(),
+                                tunnel_id: "c-ts".to_string(),
+                                connect_endpoint_id: "ep-c".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: chain_udp_port,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_udp_port,
+                        network: "udp".to_string(),
+                        pool: 2,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                for id in [&peer_a.id, &peer_b.id, &peer_c.id] {
+                    store.mark_peer_capable(id).unwrap();
+                }
+                let (_, snap_a) = store.ensure_credential_and_snapshot(&peer_a.id).unwrap();
+                let (_, snap_b) = store.ensure_credential_and_snapshot(&peer_b.id).unwrap();
+                let (_, snap_c) = store.ensure_credential_and_snapshot(&peer_c.id).unwrap();
+
+                let rt_c = Runtime::new(LocalTLS::default());
+                let rt_b = Runtime::new(LocalTLS::default());
+                let rt_a = Runtime::new(LocalTLS::default());
+                rt_c.apply(snap_c).expect("apply C");
+                rt_b.apply(snap_b).expect("apply B");
+                rt_a.apply(snap_a).expect("apply A");
+
+                // Relay B must bind zero extra mapping listening ports!
+                {
+                    let g = rt_b.state.lock().unwrap();
+                    let inst_b = g.instance.as_ref().unwrap();
+                    assert!(
+                        inst_b.server.mappings.is_empty(),
+                        "Relay B must bind zero mapping listening ports"
+                    );
+                }
+
+                let mut ready = false;
+                for _ in 0..100 {
+                    if rt_a.linked_bindings().len() == 1
+                        && rt_b.linked_bindings().len() == 2
+                        && rt_c.linked_bindings().len() == 1
+                    {
+                        ready = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(
+                    ready,
+                    "chain A->B->C failed to link: a={:?} b={:?} c={:?}",
+                    rt_a.linked_bindings(),
+                    rt_b.linked_bindings(),
+                    rt_c.linked_bindings()
+                );
+
+                // TCP echo over A -> B -> C
+                let mut conn = TcpStream::connect(("127.0.0.1", chain_tcp_port as u16))
+                    .await
+                    .unwrap();
+                let tcp_msg = b"multihop-chain-a-b-c-tcp-payload-0123456789";
+                conn.write_all(tcp_msg).await.unwrap();
+                conn.shutdown().await.unwrap();
+                let mut tcp_out = Vec::new();
+                tokio::time::timeout(Duration::from_secs(6), conn.read_to_end(&mut tcp_out))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(tcp_out, tcp_msg);
+
+                // UDP echo over A -> B (Hy2 native dgram) -> C (Tsubasa native dgram)
+                let usock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                usock
+                    .connect(("127.0.0.1", chain_udp_port as u16))
+                    .await
+                    .unwrap();
+                let udp_msg = b"multihop-chain-a-b-c-zero-hol-udp";
+                usock.send(udp_msg).await.unwrap();
+                let mut ubuf = [0u8; 512];
+                let un = tokio::time::timeout(Duration::from_secs(5), usock.recv(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&ubuf[..un], udp_msg);
+
+                assert_eq!(rt_a.traffic().snapshot()["chain-tcp"].up, tcp_msg.len() as u64);
+                assert_eq!(rt_a.traffic().snapshot()["chain-udp"].down, udp_msg.len() as u64);
+                assert!(rt_b.traffic().snapshot().is_empty());
+                assert!(rt_c.traffic().snapshot().is_empty());
+
+                let _ = rt_a.close();
+                let _ = rt_b.close();
+                let _ = rt_c.close();
+            }
+
+            // =========================================================================
+            // Case B: Dual-NAT Bridge A ──dial──> Relay B <──dial── C ──> Target
+            // Both A and C have `tunnels: []` (pure outbound NAT peers)!
+            // =========================================================================
+            {
+                let tmp = tempfile::tempdir().unwrap();
+                let store = crate::store::Store::open(
+                    tmp.path().join("dualnat.db").to_str().unwrap(),
+                    tmp.path().join("dualnat.key").to_str().unwrap(),
+                )
+                .unwrap();
+
+                let domain_b = "relay-b.dualnat.example.com";
+                let (x_priv, x_pub) = generate_x25519().unwrap();
+                let port_b_reality = reserve_free_tcp_port();
+
+                let peer_a = store
+                    .save_node(Node {
+                        id: "nat-a".to_string(),
+                        name: "NAT Peer A".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let peer_c = store
+                    .save_node(Node {
+                        id: "nat-c".to_string(),
+                        name: "NAT Peer C".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let relay_b = store
+                    .save_node(Node {
+                        id: "relay-b".to_string(),
+                        name: "Public Relay B".to_string(),
+                        role: model::ROLE_PEER.to_string(),
+                        address: domain_b.to_string(),
+                        port: port_b_reality,
+                        tunnels: vec![TunnelEntry {
+                            id: "b-reality".to_string(),
+                            name: "B REALITY".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "vless".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_b_reality,
+                                reality: Reality {
+                                    dest: "127.0.0.1:9".to_string(),
+                                    private_key: x_priv,
+                                    public_key: x_pub,
+                                    short_id: "aabbccdd11223344".to_string(),
+                                    server_names: domain_b.to_string(),
+                                    fingerprint: "chrome".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-b".to_string(),
+                                name: "b".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_b_reality,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                let nat_tcp_port = reserve_free_tcp_port();
+                let nat_udp_port = reserve_free_udp_port();
+                let saved_tcp = store
+                    .save_mapping(Mapping {
+                        id: "dualnat-tcp".to_string(),
+                        name: "dualnat-tcp".to_string(),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![
+                            model::RouteHopSpec {
+                                next_node_id: relay_b.id.clone(),
+                                dial_mode: "auto".to_string(),
+                                ..Default::default()
+                            },
+                            model::RouteHopSpec {
+                                next_node_id: peer_c.id.clone(),
+                                dial_mode: "auto".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: nat_tcp_port,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_tcp_port,
+                        network: "tcp".to_string(),
+                        pool: 2,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(saved_tcp.hops[0].resolved_direction, "forward");
+                assert_eq!(saved_tcp.hops[1].resolved_direction, "reverse");
+
+                store
+                    .save_mapping(Mapping {
+                        id: "dualnat-udp".to_string(),
+                        name: "dualnat-udp".to_string(),
+                        ingress_node_id: peer_a.id.clone(),
+                        hops: vec![
+                            model::RouteHopSpec {
+                                next_node_id: relay_b.id.clone(),
+                                dial_mode: "auto".to_string(),
+                                ..Default::default()
+                            },
+                            model::RouteHopSpec {
+                                next_node_id: peer_c.id.clone(),
+                                dial_mode: "auto".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        listen_host: "127.0.0.1".to_string(),
+                        listen_port: nat_udp_port,
+                        target_host: "127.0.0.1".to_string(),
+                        target_port: target_udp_port,
+                        network: "udp".to_string(),
+                        pool: 2,
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                for id in [&peer_a.id, &relay_b.id, &peer_c.id] {
+                    store.mark_peer_capable(id).unwrap();
+                }
+                let (_, snap_a) = store.ensure_credential_and_snapshot(&peer_a.id).unwrap();
+                let (_, snap_b) = store.ensure_credential_and_snapshot(&relay_b.id).unwrap();
+                let (_, snap_c) = store.ensure_credential_and_snapshot(&peer_c.id).unwrap();
+
+                let rt_b = Runtime::new(LocalTLS::default());
+                let rt_c = Runtime::new(LocalTLS::default());
+                let rt_a = Runtime::new(LocalTLS::default());
+                rt_b.apply(snap_b).expect("apply Relay B");
+                rt_c.apply(snap_c).expect("apply NAT C");
+                rt_a.apply(snap_a).expect("apply NAT A");
+
+                let mut ready = false;
+                for _ in 0..100 {
+                    if rt_a.linked_bindings().len() == 1
+                        && rt_b.linked_bindings().len() == 2
+                        && rt_c.linked_bindings().len() == 1
+                    {
+                        ready = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(
+                    ready,
+                    "dual-NAT A->B<-C failed to link: a={:?} b={:?} c={:?}",
+                    rt_a.linked_bindings(),
+                    rt_b.linked_bindings(),
+                    rt_c.linked_bindings()
+                );
+
+                let mut conn = TcpStream::connect(("127.0.0.1", nat_tcp_port as u16))
+                    .await
+                    .unwrap();
+                let msg = b"dual-nat-hole-free-bridge-payload";
+                conn.write_all(msg).await.unwrap();
+                conn.shutdown().await.unwrap();
+                let mut echoed = Vec::new();
+                tokio::time::timeout(Duration::from_secs(6), conn.read_to_end(&mut echoed))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(echoed, msg);
+
+                let usock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                usock
+                    .connect(("127.0.0.1", nat_udp_port as u16))
+                    .await
+                    .unwrap();
+                let umsg = b"dual-nat-udp-echo-ok";
+                usock.send(umsg).await.unwrap();
+                let mut ubuf = [0u8; 256];
+                let un = tokio::time::timeout(Duration::from_secs(5), usock.recv(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&ubuf[..un], umsg);
+
+                assert_eq!(rt_a.traffic().snapshot()["dualnat-tcp"].up, msg.len() as u64);
+                assert!(rt_b.traffic().snapshot().is_empty());
+                assert!(rt_c.traffic().snapshot().is_empty());
+
+                let _ = rt_a.close();
+                let _ = rt_b.close();
+                let _ = rt_c.close();
+            }
+
+            tcp_echo_jh.abort();
+            udp_echo_jh.abort();
+        })
+        .await
+        .expect("multihop_chain_a_to_b_to_c_and_dual_nat_bridge_a_to_b_from_c timed out");
+    }
+
+    #[tokio::test]
+    async fn unauthorized_peer_route_target_or_expired_ttl_is_rejected() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(
+                tmp.path().join("sec.db").to_str().unwrap(),
+                tmp.path().join("sec.key").to_str().unwrap(),
+            )
+            .unwrap();
+
+            let (allowed_port, allowed_echo_jh) = spawn_tcp_echo_server().await;
+            let forbidden_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let forbidden_port = forbidden_ln.local_addr().unwrap().port();
+            let forbidden_hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = forbidden_hits.clone();
+            let forbidden_jh = tokio::spawn(async move {
+                while let Ok((_s, _)) = forbidden_ln.accept().await {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let domain_b = "sec-b.example.com";
+            let (ca_b, cert_b, key_b) = generate_test_cert(domain_b);
+            let port_b = reserve_free_tcp_port();
+
+            let peer_a = store
+                .save_node(Node {
+                    id: "sec-a".to_string(),
+                    name: "Sec A".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let peer_b = store
+                .save_node(Node {
+                    id: "sec-b".to_string(),
+                    name: "Sec B".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    address: domain_b.to_string(),
+                    port: port_b,
+                    tunnels: vec![TunnelEntry {
+                        id: "b-tls".to_string(),
+                        name: "B TLS".to_string(),
+                        enabled: true,
+                        tunnel: LocalTLS {
+                            protocol: "vless".to_string(),
+                            transport_security: "tls".to_string(),
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: port_b,
+                            cert_pem: cert_b,
+                            key_pem: key_b,
+                            ca_pem: ca_b,
+                            ..Default::default()
+                        },
+                        connect_endpoints: vec![ConnectEndpoint {
+                            id: "ep-b".to_string(),
+                            name: "b".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port: port_b,
+                            enabled: true,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let map_listen = reserve_free_tcp_port();
+            let saved_map = store
+                .save_mapping(Mapping {
+                    id: "map-allowed".to_string(),
+                    name: "map-allowed".to_string(),
+                    ingress_node_id: peer_a.id.clone(),
+                    hops: vec![model::RouteHopSpec {
+                        next_node_id: peer_b.id.clone(),
+                        dial_mode: "forward".to_string(),
+                        tunnel_id: "b-tls".to_string(),
+                        connect_endpoint_id: "ep-b".to_string(),
+                        ..Default::default()
+                    }],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: map_listen,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: allowed_port,
+                    network: "tcp".to_string(),
+                    pool: 1,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            store.mark_peer_capable(&peer_a.id).unwrap();
+            store.mark_peer_capable(&peer_b.id).unwrap();
+            let (_, snap_a) = store.ensure_credential_and_snapshot(&peer_a.id).unwrap();
+            let (_, snap_b) = store.ensure_credential_and_snapshot(&peer_b.id).unwrap();
+            let binding = snap_a.bindings[0].clone();
+            let gw_for_a = binding_gateway(snap_a.nodes[0].clone(), &binding).unwrap();
+            let cli_cfg = gateway_client_config(&LocalTLS::default(), &gw_for_a).unwrap();
+            let uuid_bytes = parse_uuid(&binding.uuid).unwrap();
+
+            let rt_b = Runtime::new(LocalTLS::default());
+            rt_b.apply(snap_b).expect("apply Peer B");
+
+            let remote_sa: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
+
+            let bad_headers = [
+                // 1. Unconfigured target port on otherwise valid route_id
+                peer_route::PeerRouteHeader {
+                    channel: peer_route::PeerChannelKind::L4Tcp,
+                    ttl: 1,
+                    route_id: saved_map.id.clone(),
+                    udp_flow_id: 0,
+                    remaining_hops: Vec::new(),
+                    final_target: peer_route::TargetAddr::Ipv4([127, 0, 0, 1], forbidden_port),
+                },
+                // 2. Unconfigured next_binding_id smuggling attempt
+                peer_route::PeerRouteHeader {
+                    channel: peer_route::PeerChannelKind::L4Tcp,
+                    ttl: 2,
+                    route_id: saved_map.id.clone(),
+                    udp_flow_id: 0,
+                    remaining_hops: vec![peer_route::NextHopEntry {
+                        next_peer_id: "rogue-peer".to_string(),
+                        binding_id: "unconfigured-binding".to_string(),
+                        direction: peer_route::HopDirection::Forward,
+                    }],
+                    final_target: peer_route::TargetAddr::Ipv4([127, 0, 0, 1], forbidden_port),
+                },
+                // 3. Expired TTL (ttl == 0) even with authorized target port
+                peer_route::PeerRouteHeader {
+                    channel: peer_route::PeerChannelKind::L4Tcp,
+                    ttl: 0,
+                    route_id: saved_map.id.clone(),
+                    udp_flow_id: 0,
+                    remaining_hops: Vec::new(),
+                    final_target: peer_route::TargetAddr::Ipv4(
+                        [127, 0, 0, 1],
+                        allowed_port as u16,
+                    ),
+                },
+            ];
+
+            for (case_idx, bad_hdr) in bad_headers.iter().enumerate() {
+                let mut stream = dial_client_session_once(
+                    remote_sa,
+                    &gw_for_a.connect_endpoints,
+                    &cli_cfg,
+                    &binding,
+                    uuid_bytes,
+                    domain_b,
+                    None,
+                    peer_route::PORT_PEER_ROUTE,
+                )
+                .await
+                .expect("dial PORT_PEER_ROUTE");
+                let wire = bad_hdr.encode_with_payload(b"probe-forbidden").unwrap();
+                let _ = stream.write_all(&wire).await;
+                let _ = stream.flush().await;
+
+                let mut buf = [0u8; 64];
+                let read_res =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+                        .await
+                        .expect("rejected stream must close/reset promptly without hanging");
+                match read_res {
+                    Ok(0) | Err(_) => {}
+                    Ok(n) => panic!(
+                        "case {case_idx} must reject stream immediately, unexpectedly received {n} bytes"
+                    ),
+                }
+            }
+
+            // Control check: a valid authorized header over PORT_PEER_ROUTE DOES echo cleanly!
+            let ok_hdr = peer_route::PeerRouteHeader {
+                channel: peer_route::PeerChannelKind::L4Tcp,
+                ttl: 1,
+                route_id: saved_map.id.clone(),
+                udp_flow_id: 0,
+                remaining_hops: Vec::new(),
+                final_target: peer_route::TargetAddr::Ipv4([127, 0, 0, 1], allowed_port as u16),
+            };
+            let mut ok_stream = dial_client_session_once(
+                remote_sa,
+                &gw_for_a.connect_endpoints,
+                &cli_cfg,
+                &binding,
+                uuid_bytes,
+                domain_b,
+                None,
+                peer_route::PORT_PEER_ROUTE,
+            )
+            .await
+            .unwrap();
+            ok_stream
+                .write_all(&ok_hdr.encode_with_payload(b"authorized-ok").unwrap())
+                .await
+                .unwrap();
+            ok_stream.shutdown().await.unwrap();
+            let mut ok_echo = Vec::new();
+            ok_stream.read_to_end(&mut ok_echo).await.unwrap();
+            assert_eq!(ok_echo, b"authorized-ok");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                forbidden_hits.load(Ordering::SeqCst),
+                0,
+                "forbidden port must NEVER receive any connection"
+            );
+
+            let _ = rt_b.close();
+            allowed_echo_jh.abort();
+            forbidden_jh.abort();
+        })
+        .await
+        .expect("unauthorized_peer_route_target_or_expired_ttl_is_rejected timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round1_udp_coupled_lifecycle_ack_order_and_outbound_worker_stream_counts() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_tcp_port = tcp_listener.local_addr().unwrap().port() as i64;
+            let tcp_echo_jh = tokio::spawn(async move {
+                while let Ok((mut s, _)) = tcp_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let udp_target_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let target_udp_port = udp_target_sock.local_addr().unwrap().port() as i64;
+            let oneway_rx_count = Arc::new(AtomicUsize::new(0));
+            let oneway_rx_c = oneway_rx_count.clone();
+            let udp_srv = udp_target_sock.clone();
+            let udp_srv_jh = tokio::spawn(async move {
+                let mut buf = vec![0u8; 65535];
+                while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                    if buf[..n].starts_with(b"ONEWAY:") {
+                        oneway_rx_c.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        let _ = udp_srv.send_to(&buf[..n], peer).await;
+                    }
+                }
+            });
+
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(
+                tmp.path().join("r1.db").to_str().unwrap(),
+                tmp.path().join("r1.key").to_str().unwrap(),
+            )
+            .unwrap();
+
+            let domain_b = "peer-b.r1.example.com";
+            let (ca_b, cert_b, key_b) = generate_test_cert(domain_b);
+
+            let (x_priv, x_pub) = generate_x25519().unwrap();
+            let port_b_vless = reserve_free_tcp_port();
+            let port_b_hy2 = reserve_free_udp_port();
+            let port_c_ts = reserve_free_udp_port();
+
+            let peer_a = store
+                .save_node(Node {
+                    id: "r1-peer-a".to_string(),
+                    name: "R1 Peer A".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let peer_b = store
+                .save_node(Node {
+                    id: "r1-peer-b".to_string(),
+                    name: "R1 Peer B".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    address: domain_b.to_string(),
+                    port: port_b_hy2,
+                    tunnels: vec![
+                        TunnelEntry {
+                            id: "b-vless".to_string(),
+                            name: "B VLESS".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "vless".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_b_vless,
+                                reality: Reality {
+                                    dest: "127.0.0.1:9".to_string(),
+                                    private_key: x_priv,
+                                    public_key: x_pub,
+                                    short_id: "11223344aabbccdd".to_string(),
+                                    server_names: domain_b.to_string(),
+                                    fingerprint: "chrome".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-b-vless".to_string(),
+                                name: "b-vless".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_b_vless,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                        TunnelEntry {
+                            id: "b-hy2".to_string(),
+                            name: "B Hy2".to_string(),
+                            enabled: true,
+                            tunnel: LocalTLS {
+                                protocol: "hysteria2".to_string(),
+                                transport_security: "tls".to_string(),
+                                listen_host: "127.0.0.1".to_string(),
+                                listen_port: port_b_hy2,
+                                cert_pem: cert_b,
+                                key_pem: key_b,
+                                ca_pem: ca_b,
+                                hysteria2: Hysteria2 {
+                                    password: "r1-hy2-secret-password".to_string(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            connect_endpoints: vec![ConnectEndpoint {
+                                id: "ep-b-hy2".to_string(),
+                                name: "b-hy2".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                port: port_b_hy2,
+                                enabled: true,
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+                .unwrap();
+            let peer_c = store
+                .save_node(Node {
+                    id: "r1-peer-c".to_string(),
+                    name: "R1 Peer C".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    address: "127.0.0.1".to_string(),
+                    port: port_c_ts,
+                    tunnels: vec![TunnelEntry {
+                        id: "c-ts".to_string(),
+                        name: "C Tsubasa".to_string(),
+                        enabled: true,
+                        tunnel: LocalTLS {
+                            protocol: "tsubasa".to_string(),
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: port_c_ts,
+                            tsubasa: Tsubasa {
+                                password: "r1-tsubasa-secret-password".to_string(),
+                                port_count: 1,
+                                paths: 1,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        connect_endpoints: vec![ConnectEndpoint {
+                            id: "ep-c-ts".to_string(),
+                            name: "c-ts".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port: port_c_ts,
+                            enabled: true,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let vless_tcp_port = reserve_free_tcp_port();
+            let hy2_tcp_port = reserve_free_tcp_port();
+            let hy2_1hop_udp_port = reserve_free_udp_port();
+            let chain_udp_port = reserve_free_udp_port();
+
+            store
+                .save_mapping(Mapping {
+                    id: "r1-vless-tcp".to_string(),
+                    name: "r1-vless-tcp".to_string(),
+                    ingress_node_id: peer_a.id.clone(),
+                    hops: vec![model::RouteHopSpec {
+                        next_node_id: peer_b.id.clone(),
+                        dial_mode: "forward".to_string(),
+                        tunnel_id: "b-vless".to_string(),
+                        connect_endpoint_id: "ep-b-vless".to_string(),
+                        ..Default::default()
+                    }],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: vless_tcp_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: target_tcp_port,
+                    network: "tcp".to_string(),
+                    pool: 2,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .save_mapping(Mapping {
+                    id: "r1-hy2-tcp".to_string(),
+                    name: "r1-hy2-tcp".to_string(),
+                    ingress_node_id: peer_a.id.clone(),
+                    hops: vec![model::RouteHopSpec {
+                        next_node_id: peer_b.id.clone(),
+                        dial_mode: "forward".to_string(),
+                        tunnel_id: "b-hy2".to_string(),
+                        connect_endpoint_id: "ep-b-hy2".to_string(),
+                        ..Default::default()
+                    }],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: hy2_tcp_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: target_tcp_port,
+                    network: "tcp".to_string(),
+                    pool: 2,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .save_mapping(Mapping {
+                    id: "r1-hy2-1hop-udp".to_string(),
+                    name: "r1-hy2-1hop-udp".to_string(),
+                    ingress_node_id: peer_a.id.clone(),
+                    hops: vec![model::RouteHopSpec {
+                        next_node_id: peer_b.id.clone(),
+                        dial_mode: "forward".to_string(),
+                        tunnel_id: "b-hy2".to_string(),
+                        connect_endpoint_id: "ep-b-hy2".to_string(),
+                        ..Default::default()
+                    }],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: hy2_1hop_udp_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: target_udp_port,
+                    network: "udp".to_string(),
+                    pool: 2,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let saved_chain_udp = store
+                .save_mapping(Mapping {
+                    id: "r1-chain-udp".to_string(),
+                    name: "r1-chain-udp".to_string(),
+                    ingress_node_id: peer_a.id.clone(),
+                    hops: vec![
+                        model::RouteHopSpec {
+                            next_node_id: peer_b.id.clone(),
+                            dial_mode: "forward".to_string(),
+                            tunnel_id: "b-hy2".to_string(),
+                            connect_endpoint_id: "ep-b-hy2".to_string(),
+                            ..Default::default()
+                        },
+                        model::RouteHopSpec {
+                            next_node_id: peer_c.id.clone(),
+                            dial_mode: "forward".to_string(),
+                            tunnel_id: "c-ts".to_string(),
+                            connect_endpoint_id: "ep-c-ts".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: chain_udp_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: target_udp_port,
+                    network: "udp".to_string(),
+                    pool: 2,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            for id in [&peer_a.id, &peer_b.id, &peer_c.id] {
+                store.mark_peer_capable(id).unwrap();
+            }
+            let (_, snap_a) = store.ensure_credential_and_snapshot(&peer_a.id).unwrap();
+            let (_, snap_b) = store.ensure_credential_and_snapshot(&peer_b.id).unwrap();
+            let (_, snap_c) = store.ensure_credential_and_snapshot(&peer_c.id).unwrap();
+
+            let vless_bid = snap_a
+                .bindings
+                .iter()
+                .find(|b| b.tunnel_id == "b-vless")
+                .unwrap()
+                .id
+                .clone();
+            let hy2_bid = snap_a
+                .bindings
+                .iter()
+                .find(|b| b.tunnel_id == "b-hy2")
+                .unwrap()
+                .id
+                .clone();
+
+            let rt_c = Runtime::new(LocalTLS::default());
+            let rt_b = Runtime::new(LocalTLS::default());
+            let rt_a = Runtime::new(LocalTLS::default());
+            rt_c.apply(snap_c.clone()).unwrap();
+            rt_b.apply(snap_b.clone()).unwrap();
+            rt_a.apply(snap_a.clone()).unwrap();
+
+            let pctx_a = rt_a.test_peer_ctx().unwrap();
+            let pctx_b = rt_b.test_peer_ctx().unwrap();
+            let pctx_c = rt_c.test_peer_ctx().unwrap();
+
+            // Wait until both pool=2 workers connect on Peer A for both VLESS and Hy2, plus B->C
+            let mut pool_ready = false;
+            for _ in 0..100 {
+                let (v_cnt, h_cnt) = {
+                    let og = pctx_a.outbound_sessions.lock().unwrap();
+                    (
+                        og.get(&vless_bid).map(|l| l.len()).unwrap_or(0),
+                        og.get(&hy2_bid).map(|l| l.len()).unwrap_or(0),
+                    )
+                };
+                if v_cnt == 2
+                    && h_cnt == 2
+                    && rt_b.linked_bindings().len() == 3
+                    && rt_c.linked_bindings().len() == 1
+                {
+                    pool_ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            assert!(pool_ready, "pool=2 outbound workers failed to connect");
+
+            // -----------------------------------------------------------------
+            // 1. Issue 3: OutboundWorkerSession::active_streams RAII accounting & distribution
+            // -----------------------------------------------------------------
+            {
+                let mut v1 = TcpStream::connect(("127.0.0.1", vless_tcp_port as u16))
+                    .await
+                    .unwrap();
+                let mut v2 = TcpStream::connect(("127.0.0.1", vless_tcp_port as u16))
+                    .await
+                    .unwrap();
+                let mut ebuf = [0u8; 8];
+                v1.write_all(b"ping-v1!").await.unwrap();
+                v1.read_exact(&mut ebuf).await.unwrap();
+                assert_eq!(&ebuf, b"ping-v1!");
+                v2.write_all(b"ping-v2!").await.unwrap();
+                v2.read_exact(&mut ebuf).await.unwrap();
+                assert_eq!(&ebuf, b"ping-v2!");
+
+                let vless_counts: Vec<usize> = {
+                    let og = pctx_a.outbound_sessions.lock().unwrap();
+                    og[&vless_bid]
+                        .iter()
+                        .map(|w| w.active_streams.load(Ordering::Relaxed))
+                        .collect()
+                };
+                assert_eq!(
+                    vless_counts,
+                    vec![1, 1],
+                    "concurrent VLESS forward streams must distribute [1, 1] across pool=2 workers"
+                );
+
+                // On Hy2, verify active_streams increments for concurrent streams and spills to worker 1 past HY2_SOFT_STREAMS_PER_CONN
+                let mut h1 = TcpStream::connect(("127.0.0.1", hy2_tcp_port as u16))
+                    .await
+                    .unwrap();
+                h1.write_all(b"ping-h1!").await.unwrap();
+                h1.read_exact(&mut ebuf).await.unwrap();
+                assert_eq!(&ebuf, b"ping-h1!");
+
+                let synthetic_guards: Vec<Arc<OutboundStreamCountGuard>> = {
+                    let og = pctx_a.outbound_sessions.lock().unwrap();
+                    let w0 = &og[&hy2_bid][0];
+                    assert_eq!(w0.active_streams.load(Ordering::Relaxed), 1);
+                    (0..HY2_SOFT_STREAMS_PER_CONN)
+                        .map(|_| OutboundStreamCountGuard::new(&w0.active_streams))
+                        .collect()
+                };
+
+                let mut h2 = TcpStream::connect(("127.0.0.1", hy2_tcp_port as u16))
+                    .await
+                    .unwrap();
+                h2.write_all(b"ping-h2!").await.unwrap();
+                h2.read_exact(&mut ebuf).await.unwrap();
+                assert_eq!(&ebuf, b"ping-h2!");
+
+                {
+                    let og = pctx_a.outbound_sessions.lock().unwrap();
+                    assert_eq!(
+                        og[&hy2_bid][1].active_streams.load(Ordering::Relaxed),
+                        1,
+                        "Hy2 stream must spill onto pooled worker 1 once worker 0 reaches soft tier"
+                    );
+                }
+
+                drop(synthetic_guards);
+                drop(v1);
+                drop(v2);
+                drop(h1);
+                drop(h2);
+
+                let mut drained = false;
+                for _ in 0..50 {
+                    let total_active: usize = {
+                        let og = pctx_a.outbound_sessions.lock().unwrap();
+                        og.values()
+                            .flat_map(|l| l.iter())
+                            .map(|w| w.active_streams.load(Ordering::Relaxed))
+                            .sum()
+                    };
+                    if total_active == 0 {
+                        drained = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    drained,
+                    "all OutboundWorkerSession::active_streams must return to 0 after streams close"
+                );
+            }
+
+            // -----------------------------------------------------------------
+            // 2. Issue 2: arm_upstream_udp_hop_and_ack registers BEFORE 0x00 ACK & XUDP fallback keeps udp_flow_id == 0
+            // -----------------------------------------------------------------
+            {
+                let (mut cli_dup, srv_dup) = tokio::io::duplex(1);
+                let pctx_b_arm = pctx_b.clone();
+                let hy2_bid_arm = hy2_bid.clone();
+                let test_flow_id = peer_route::PEER_UDP_FLOW_HIGH_BIT | 0x0077_7777;
+                let arm_jh = tokio::spawn(async move {
+                    pctx_b_arm
+                        .arm_upstream_udp_hop_and_ack(
+                            &hy2_bid_arm,
+                            true,
+                            test_flow_id,
+                            Box::new(srv_dup),
+                        )
+                        .await
+                });
+                let mut ack = [0xffu8; 1];
+                cli_dup.read_exact(&mut ack).await.unwrap();
+                assert_eq!(ack, [0x00]);
+                assert!(
+                    pctx_b.inbound_udp_flows.active_flow_count() >= 1,
+                    "UdpFlowRegistry must already contain incoming_flow_id BEFORE [0x00] ready-ACK becomes readable"
+                );
+                assert!(pctx_b
+                    .inbound_udp_flows
+                    .dispatch(&hy2_bid, test_flow_id, b"first-zero-race-dgram"));
+                let (_arm_tx, mut arm_rx) = arm_jh.await.unwrap().expect("arm ok");
+                let first_pkt = recv_udp_hop_packet(&mut arm_rx).await.unwrap();
+                assert_eq!(first_pkt, b"first-zero-race-dgram");
+                drop(cli_dup);
+                drop(arm_rx);
+
+                // Force XUDP fallback on Hy2 (simulating `hy2_sess.udp_supported == false`)
+                pctx_a
+                    .force_xudp_on_outbound_udp
+                    .store(true, Ordering::SeqCst);
+                let xudp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                xudp_sock
+                    .connect(("127.0.0.1", hy2_1hop_udp_port as u16))
+                    .await
+                    .unwrap();
+                xudp_sock.send(b"ECHO:xudp-fallback-over-hy2").await.unwrap();
+                let mut ubuf = [0u8; 256];
+                let un = tokio::time::timeout(Duration::from_secs(3), xudp_sock.recv(&mut ubuf))
+                    .await
+                    .expect("XUDP fallback over Hy2 must echo cleanly without flow_id mismatch")
+                    .unwrap();
+                assert_eq!(&ubuf[..un], b"ECHO:xudp-fallback-over-hy2");
+                assert_eq!(
+                    pctx_a.outbound_udp_flows.active_flow_count(),
+                    0,
+                    "XUDP fallback must keep udp_flow_id == 0 and register zero native dgram flows on opener"
+                );
+                assert_eq!(
+                    pctx_b.inbound_udp_flows.active_flow_count(),
+                    0,
+                    "XUDP fallback must keep udp_flow_id == 0 and register zero native dgram flows on receiver"
+                );
+                pctx_a
+                    .force_xudp_on_outbound_udp
+                    .store(false, Ordering::SeqCst);
+            }
+
+            // -----------------------------------------------------------------
+            // 3. Issue 1: Shared bidirectional last_active_ms under unidirectional UDP + immediate coupled teardown
+            // -----------------------------------------------------------------
+            {
+                pctx_a.udp_idle_timeout_ms.store(350, Ordering::SeqCst);
+                pctx_b.udp_idle_timeout_ms.store(350, Ordering::SeqCst);
+                pctx_c.udp_idle_timeout_ms.store(350, Ordering::SeqCst);
+
+                let visitor_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                visitor_udp
+                    .connect(("127.0.0.1", chain_udp_port as u16))
+                    .await
+                    .unwrap();
+
+                visitor_udp.send(b"ECHO:chain-init").await.unwrap();
+                let mut ubuf = [0u8; 256];
+                let n = tokio::time::timeout(Duration::from_secs(4), visitor_udp.recv(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&ubuf[..n], b"ECHO:chain-init");
+                assert_eq!(pctx_a.outbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_b.inbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_b.outbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_c.inbound_udp_flows.active_flow_count(), 1);
+
+                // Stream unidirectional UDP packets (NO downlink replies!) for 840ms (> 2.4x 350ms timeout)
+                for seq in 0..12u32 {
+                    visitor_udp
+                        .send(format!("ONEWAY:pkt-{seq}").as_bytes())
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                }
+                assert!(
+                    oneway_rx_count.load(Ordering::SeqCst) >= 10,
+                    "unidirectional UDP packets must keep arriving past idle_timeout"
+                );
+                assert_eq!(
+                    pctx_a.outbound_udp_flows.active_flow_count(),
+                    1,
+                    "Ingress L4Udp flow must NOT tear down during unidirectional traffic"
+                );
+                assert_eq!(
+                    pctx_c.inbound_udp_flows.active_flow_count(),
+                    1,
+                    "Egress L4Udp flow must NOT tear down during unidirectional traffic"
+                );
+
+                // Bidirectional echo on the same association must still work immediately
+                visitor_udp.send(b"ECHO:after-unidirectional").await.unwrap();
+                let n2 =
+                    tokio::time::timeout(Duration::from_secs(3), visitor_udp.recv(&mut ubuf))
+                        .await
+                        .expect("association must remain alive and never blackhole after >idle_timeout unidirectional traffic")
+                        .unwrap();
+                assert_eq!(&ubuf[..n2], b"ECHO:after-unidirectional");
+
+                // True bidirectional silence > 350ms must expire the flow cleanly across A, B, and C
+                let mut idle_expired = false;
+                for _ in 0..40 {
+                    if pctx_a.outbound_udp_flows.active_flow_count() == 0
+                        && pctx_b.inbound_udp_flows.active_flow_count() == 0
+                        && pctx_b.outbound_udp_flows.active_flow_count() == 0
+                        && pctx_c.inbound_udp_flows.active_flow_count() == 0
+                    {
+                        idle_expired = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                assert!(
+                    idle_expired,
+                    "bidirectional silence past idle_timeout must tear down UDP flow entries across A, B, and C"
+                );
+
+                // Now set 60s timeout BEFORE opening a fresh 2-hop flow on the SAME visitor_udp socket,
+                // then force downstream `ctrl_stream` close on Egress C to prove 0-blackhole immediate cascade!
+                pctx_a.udp_idle_timeout_ms.store(60_000, Ordering::SeqCst);
+                pctx_b.udp_idle_timeout_ms.store(60_000, Ordering::SeqCst);
+                pctx_c.udp_idle_timeout_ms.store(60_000, Ordering::SeqCst);
+
+                visitor_udp.send(b"ECHO:60s-flow-live").await.unwrap();
+                let n60 = tokio::time::timeout(Duration::from_secs(3), visitor_udp.recv(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&ubuf[..n60], b"ECHO:60s-flow-live");
+                assert_eq!(pctx_a.outbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_b.inbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_b.outbound_udp_flows.active_flow_count(), 1);
+                assert_eq!(pctx_c.inbound_udp_flows.active_flow_count(), 1);
+
+                let mut snap_c_map_off = snap_c.clone();
+                snap_c_map_off.revision += 10;
+                for m in &mut snap_c_map_off.mappings {
+                    if m.id == saved_chain_udp.id {
+                        m.enabled = false;
+                    }
+                }
+                rt_c.apply(snap_c_map_off).unwrap();
+
+                let mut cascaded = false;
+                for _ in 0..50 {
+                    if pctx_a.outbound_udp_flows.active_flow_count() == 0
+                        && pctx_b.inbound_udp_flows.active_flow_count() == 0
+                        && pctx_b.outbound_udp_flows.active_flow_count() == 0
+                        && pctx_c.inbound_udp_flows.active_flow_count() == 0
+                    {
+                        cascaded = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    cascaded,
+                    "downstream L4Udp close on Egress C must immediately cascade C -> B -> A without waiting 60s"
+                );
+
+                // Re-enable the mapping on Egress C and verify the SAME client UDP socket recovers on its very next packet!
+                let mut snap_c_map_on = snap_c.clone();
+                snap_c_map_on.revision += 20;
+                rt_c.apply(snap_c_map_on).unwrap();
+
+                visitor_udp
+                    .send(b"ECHO:recovered-first-packet")
+                    .await
+                    .unwrap();
+                let nr = tokio::time::timeout(Duration::from_secs(3), visitor_udp.recv(&mut ubuf))
+                    .await
+                    .expect("same visitor UDP SocketAddr must recover on the very first packet after downstream teardown")
+                    .unwrap();
+                assert_eq!(&ubuf[..nr], b"ECHO:recovered-first-packet");
+            }
+
+            let _ = rt_a.close();
+            let _ = rt_b.close();
+            let _ = rt_c.close();
+            tcp_echo_jh.abort();
+            udp_srv_jh.abort();
+        })
+        .await
+        .expect("round1_udp_coupled_lifecycle_ack_order_and_outbound_worker_stream_counts timed out");
+    }
+
+    #[tokio::test]
+    async fn v08_to_v09_inplace_upgrade_applies_on_same_runtime_and_udp_hop_validates_flow_id_parity() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("inplace_upg.db");
+            let key_path = dir.path().join("inplace_upg.key");
+            let store =
+                crate::store::Store::open(db_path.to_str().unwrap(), key_path.to_str().unwrap())
+                    .unwrap();
+
+            let srv_domain = "peer-upg.example.com";
+            let (ca_srv, cert_srv, key_srv) = generate_test_cert(srv_domain);
+            let port_srv_hy2 = reserve_free_udp_port();
+            let fwd_listen_port = reserve_free_tcp_port();
+            let rev_listen_port = reserve_free_tcp_port();
+
+            let srv = store
+                .save_node(Node {
+                    id: "upg-srv".to_string(),
+                    name: "Upgrade Server".to_string(),
+                    role: model::ROLE_PEER.to_string(),
+                    address: srv_domain.to_string(),
+                    port: port_srv_hy2,
+                    tunnels: vec![TunnelEntry {
+                        id: "primary".to_string(),
+                        name: "Hy2".to_string(),
+                        enabled: true,
+                        tunnel: LocalTLS {
+                            protocol: "hysteria2".to_string(),
+                            transport_security: "tls".to_string(),
+                            listen_host: "127.0.0.1".to_string(),
+                            listen_port: port_srv_hy2,
+                            cert_pem: cert_srv,
+                            key_pem: key_srv,
+                            ca_pem: ca_srv,
+                            hysteria2: Hysteria2 {
+                                password: "upg-hy2-secret-password".to_string(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        connect_endpoints: vec![ConnectEndpoint {
+                            id: "primary".to_string(),
+                            name: "local".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port: port_srv_hy2,
+                            enabled: true,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+
+            // Legacy v0.8 client node
+            let cli = store
+                .save_node(Node {
+                    id: "upg-legacy-cli".to_string(),
+                    name: "Legacy v0.8 Client".to_string(),
+                    role: "client".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let cli_tok = store
+                .enroll_token(&cli.id, Duration::from_secs(300))
+                .unwrap();
+            let cli_cred = store.enroll(&cli.id, &cli_tok).unwrap();
+
+            // 1 legacy reverse mapping + 1 new v0.9 forward mapping on the same legacy client node
+            let _rev_map = store
+                .save_mapping(Mapping {
+                    name: "legacy-rev".to_string(),
+                    server_id: srv.id.clone(),
+                    client_id: cli.id.clone(),
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: rev_listen_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: 9,
+                    network: "tcp".to_string(),
+                    pool: 1,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fwd_map = store
+                .save_mapping(Mapping {
+                    name: "new-v09-fwd".to_string(),
+                    ingress_node_id: cli.id.clone(),
+                    hops: vec![model::RouteHopSpec {
+                        next_node_id: srv.id.clone(),
+                        dial_mode: "forward".to_string(),
+                        tunnel_id: "primary".to_string(),
+                        connect_endpoint_id: "primary".to_string(),
+                        ..Default::default()
+                    }],
+                    listen_host: "127.0.0.1".to_string(),
+                    listen_port: fwd_listen_port,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: 9,
+                    network: "tcp".to_string(),
+                    pool: 1,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let (_, srv_snap) = store.ensure_credential_and_snapshot(&srv.id).unwrap();
+            let rt_srv = Runtime::new(LocalTLS::default());
+            rt_srv.apply(srv_snap).expect("apply server snapshot");
+
+            // Step 1 (v0.8): legacy client pulls with peer_capable = false at revision R and applies to Runtime
+            let legacy_snap = store.snapshot_for_pull(&cli.id, &cli_cred, false).unwrap();
+            let r_legacy = legacy_snap.revision;
+            assert_eq!(legacy_snap.mappings.len(), 1);
+            let rt_cli = Runtime::new(LocalTLS::default());
+            rt_cli
+                .apply(legacy_snap)
+                .expect("legacy v0.8 snapshot must apply cleanly at revision R");
+
+            // Step 2 (v0.8 -> v0.9 in-place upgrade on the SAME Runtime instance!):
+            // Node pulls via authenticated `pull_snapshot(..., true)`, receives bumped revision R + 1, and applies to `rt_cli`.
+            let (peer_snap, bumped_rev) = store.pull_snapshot(&cli.id, &cli_cred, true).unwrap();
+            assert_eq!(bumped_rev, Some(r_legacy + 1));
+            assert_eq!(store.mark_peer_capable(&cli.id).unwrap(), None);
+            assert_eq!(
+                peer_snap.revision,
+                r_legacy + 1,
+                "mark_peer_capable transition must bump desired_revision from R to R + 1"
+            );
+            assert_eq!(peer_snap.mappings.len(), 2);
+            rt_cli
+                .apply(peer_snap)
+                .expect("upgraded v0.9 peer snapshot MUST apply on the SAME Runtime without 'revision reused with different configuration'");
+
+            // Wait for Hy2 session between rt_cli and rt_srv so we can test arm_upstream_udp_hop_and_ack parity & duplicate checks
+            let bid = fwd_map.hops[0].binding_id.clone();
+            let mut linked = false;
+            for _ in 0..100 {
+                if rt_cli.linked_bindings().contains(&bid) && rt_srv.linked_bindings().contains(&bid)
+                {
+                    linked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(linked, "Hy2 binding between upgraded cli and srv must link");
+
+            let pctx_srv = rt_srv.test_peer_ctx().unwrap();
+            let pctx_cli = rt_cli.test_peer_ctx().unwrap();
+
+            // (a) Non-zero incoming_flow_id WITHOUT PEER_UDP_FLOW_HIGH_BIT must fail before ready-ACK
+            {
+                let (mut peer_end, local_end) = tokio::io::duplex(16);
+                let res = pctx_srv
+                    .arm_upstream_udp_hop_and_ack(&bid, true, 42, Box::new(local_end))
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "non-zero incoming_flow_id missing PEER_UDP_FLOW_HIGH_BIT must be rejected"
+                );
+                let mut probe = [0u8; 1];
+                assert_eq!(
+                    peer_end.read(&mut probe).await.unwrap(),
+                    0,
+                    "rejected incoming_flow_id must NOT send 0x00 ready-ACK"
+                );
+            }
+
+            // (b) Wrong parity: from_inbound = true requires ODD flow_id; EVEN must fail before ready-ACK
+            {
+                let (mut peer_end, local_end) = tokio::io::duplex(16);
+                let wrong_even = peer_route::PEER_UDP_FLOW_HIGH_BIT | 0x0000_0042;
+                let res = pctx_srv
+                    .arm_upstream_udp_hop_and_ack(&bid, true, wrong_even, Box::new(local_end))
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "from_inbound=true must reject even incoming_flow_id"
+                );
+                let mut probe = [0u8; 1];
+                assert_eq!(peer_end.read(&mut probe).await.unwrap(), 0);
+            }
+
+            // (c) Wrong parity: from_inbound = false requires EVEN flow_id; ODD must fail before ready-ACK
+            {
+                let (mut peer_end, local_end) = tokio::io::duplex(16);
+                let wrong_odd = peer_route::PEER_UDP_FLOW_HIGH_BIT | 0x0000_0043;
+                let res = pctx_cli
+                    .arm_upstream_udp_hop_and_ack(&bid, false, wrong_odd, Box::new(local_end))
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "from_inbound=false must reject odd incoming_flow_id"
+                );
+                let mut probe = [0u8; 1];
+                assert_eq!(peer_end.read(&mut probe).await.unwrap(), 0);
+            }
+
+            // (d) Duplicate active (binding_id, flow_id) must be rejected without evicting the live flow
+            {
+                let valid_odd = peer_route::PEER_UDP_FLOW_HIGH_BIT | 0x0000_0055;
+                let (mut peer_end_1, local_end_1) = tokio::io::duplex(16);
+                let pctx_srv_1 = pctx_srv.clone();
+                let bid_1 = bid.clone();
+                let jh1 = tokio::spawn(async move {
+                    pctx_srv_1
+                        .arm_upstream_udp_hop_and_ack(&bid_1, true, valid_odd, Box::new(local_end_1))
+                        .await
+                });
+                let mut ack1 = [0xffu8; 1];
+                peer_end_1.read_exact(&mut ack1).await.unwrap();
+                assert_eq!(ack1, [0x00]);
+                let (_tx1, mut rx1) = jh1.await.unwrap().expect("first valid flow must arm");
+
+                let (mut peer_end_2, local_end_2) = tokio::io::duplex(16);
+                let dup_res = pctx_srv
+                    .arm_upstream_udp_hop_and_ack(&bid, true, valid_odd, Box::new(local_end_2))
+                    .await;
+                assert!(
+                    dup_res.is_err(),
+                    "duplicate active incoming_flow_id on same binding must be rejected"
+                );
+                let mut probe = [0u8; 1];
+                assert_eq!(peer_end_2.read(&mut probe).await.unwrap(), 0);
+
+                // First flow must still receive dispatched datagrams cleanly!
+                assert!(pctx_srv.inbound_udp_flows.dispatch(&bid, valid_odd, b"live-flow-intact"));
+                let pkt = recv_udp_hop_packet(&mut rx1).await.unwrap();
+                assert_eq!(pkt, b"live-flow-intact");
+                drop(peer_end_1);
+                drop(rx1);
+            }
+
+            let _ = rt_cli.close();
+            let _ = rt_srv.close();
+        })
+        .await
+        .expect("v08_to_v09_inplace_upgrade test timed out");
     }
 }

@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
+use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, Notify};
@@ -21,16 +22,19 @@ use crate::tunnel::mono_now_ms;
 
 use super::crypto::{
     derive_base_psk_cached, derive_binding_psk, Caps, Initiator, KemStep, KemUpgradeExchange,
-    MultiResponder, PathJoin, PeerKeyEntry, ReplyMeta, Session, PSK_SIZE,
+    MultiResponder, PathJoin, PeerKeyEntry, ReplyMeta, Session, HEADER_SIZE, PSK_SIZE,
+    SHORT_HEADER_SIZE, TAG_SIZE,
 };
 use super::mimic_quic::{
-    AcceptOutcome, ProbeRelay, QuicClientHandshake, QuicDataShaper, QuicServerAcceptor,
+    probe_origin_quic_flight_cached, AcceptOutcome, ProbeRelay, QuicClientHandshake,
+    QuicDataShaper, QuicServerAcceptor,
 };
 use super::obfs::{ObfsMode, Obfuscator, ShortObfuscator};
 use super::parse_fallback_site;
 use super::path::{
     decode_and_strip_fields, encode_keepalive_with_fields, FragReassembler, PathScheduler,
-    PathStats, ShapeState, SizeAutoShaper, MAX_PATHS, RETIRED_FOR,
+    PathStats, ShapeState, SizeAutoShaper, DEFAULT_OBFS_MAX_WIRE, DEFAULT_QUIC_MAX_WIRE, MAX_PATHS,
+    RETIRED_FOR,
 };
 use super::stream::{
     TsubasaBidiStream, TsubasaStreamMux, FRAME_TYPE_MASK, TYPE_FRAG, TYPE_KEEPALIVE, TYPE_KEM,
@@ -45,25 +49,27 @@ const PENDING_OBFS_TTL: Duration = Duration::from_secs(10);
 const PEER_HINT_MAX_ENTRIES: usize = 4096;
 const FALLBACK_DNS_REFRESH_SECS: u64 = 300;
 const FALLBACK_DNS_RETRY_SECS: u64 = 15;
+const ORIGIN_FLIGHT_REFRESH_SECS: u64 = 6 * 3600;
 const UNAUTH_RATE_WINDOW: Duration = Duration::from_secs(1);
 const UNAUTH_MAX_PER_IP_PER_SEC: u32 = 128;
 const UNAUTH_LIMITER_MAX_IPS: usize = 4096;
 const OBFS_CT_RESEND_MS: u64 = 180;
+const OBFS_RESP_RESEND_MS: u64 = 100;
 const KEYRING_REFRESH_MS: u64 = 100;
 const MUX_TICK_MS: u64 = 15;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const OBFS_RETRY_MS: u64 = 200;
-const QUIC_RETRY_MS: u64 = 250;
-const PATH_JOIN_TIMEOUT: Duration = Duration::from_millis(450);
+const OBFS_RETRY_SCHEDULE_MS: [u64; 4] = [250, 500, 1000, 2000];
+const QUIC_RETRY_SCHEDULE_MS: [u64; 4] = [300, 600, 1200, 2400];
+const MIN_PATH_JOIN_TIMEOUT_MS: u64 = 900;
+const QUIC_POST_HS_CLIENT_SETTINGS_WIRE_LEN: usize = 73;
+const QUIC_POST_HS_SERVER_TICKET_MIN_WIRE_LEN: usize = 250;
+const QUIC_POST_HS_SERVER_TICKET_MAX_WIRE_LEN: usize = 500;
 
 const BASE_CAPS: Caps = Caps::CAP_PQ
     .union(Caps::CAP_STREAM)
     .union(Caps::CAP_DATAGRAM)
     .union(Caps::CAP_310)
-    .union(Caps::CAP_312)
-    .union(Caps::CAP_BACK)
-    .union(Caps::CAP_TWO_KEYS)
-    .union(Caps::CAP_ELSEWHERE);
+    .union(Caps::CAP_TWO_KEYS);
 
 fn obfs_mode_of(local: &LocalTLS) -> ObfsMode {
     if local.tsubasa.effective_obfs_prefix() == "tls" {
@@ -73,20 +79,71 @@ fn obfs_mode_of(local: &LocalTLS) -> ObfsMode {
     }
 }
 
+fn default_max_wire_for(local: &LocalTLS) -> u16 {
+    if local.tsubasa.effective_look() == "quic" {
+        DEFAULT_QUIC_MAX_WIRE
+    } else {
+        DEFAULT_OBFS_MAX_WIRE
+    }
+}
+
 fn tx_overhead_for(local: &LocalTLS, is_client: bool) -> usize {
+    let inner_hdr = if BASE_CAPS.contains(Caps::CAP_312) {
+        SHORT_HEADER_SIZE
+    } else {
+        HEADER_SIZE
+    };
     match local.tsubasa.effective_look() {
         "quic" => {
             if is_client {
-                9 + 8 + 16
+                9 + inner_hdr + TAG_SIZE
             } else {
-                1 + 8 + 16
+                1 + inner_hdr + TAG_SIZE
             }
         }
         _ => match obfs_mode_of(local) {
-            ObfsMode::Tls => 5 + 8 + 16,
-            ObfsMode::Plain => 8 + 16,
+            ObfsMode::Tls => 5 + inner_hdr + TAG_SIZE,
+            ObfsMode::Plain => inner_hdr + TAG_SIZE,
         },
     }
+}
+
+fn path_join_timeout_for(srtt_ms: u64) -> Duration {
+    Duration::from_millis(MIN_PATH_JOIN_TIMEOUT_MS.max(srtt_ms.saturating_mul(3)))
+}
+
+fn draw_session_hop_delay_ms() -> u64 {
+    // 15 ± 5 minutes (600,000..=1,200,000 ms)
+    let mut b = [0u8; 8];
+    rand::rng().fill_bytes(&mut b);
+    600_000 + (u64::from_le_bytes(b) % 600_001)
+}
+
+fn encode_quic_post_hs_client_settings(tx_overhead: usize) -> Vec<u8> {
+    let plain_len = QUIC_POST_HS_CLIENT_SETTINGS_WIRE_LEN
+        .saturating_sub(tx_overhead)
+        .max(1);
+    let mut frame = vec![0u8; plain_len];
+    frame[0] = TYPE_KEEPALIVE;
+    if plain_len > 1 {
+        rand::rng().fill_bytes(&mut frame[1..]);
+    }
+    frame
+}
+
+fn encode_quic_post_hs_server_ticket(tx_overhead: usize) -> Vec<u8> {
+    let mut b = [0u8; 4];
+    rand::rng().fill_bytes(&mut b);
+    let span = QUIC_POST_HS_SERVER_TICKET_MAX_WIRE_LEN - QUIC_POST_HS_SERVER_TICKET_MIN_WIRE_LEN + 1;
+    let target_wire =
+        QUIC_POST_HS_SERVER_TICKET_MIN_WIRE_LEN + (u32::from_le_bytes(b) as usize % span);
+    let plain_len = target_wire.saturating_sub(tx_overhead).max(1);
+    let mut frame = vec![0u8; plain_len];
+    frame[0] = TYPE_KEEPALIVE;
+    if plain_len > 1 {
+        rand::rng().fill_bytes(&mut frame[1..]);
+    }
+    frame
 }
 
 fn make_udp_socket(sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
@@ -223,9 +280,10 @@ enum WireCodec {
 
 impl WireCodec {
     fn new(psk: &[u8; PSK_SIZE], is_quic: bool, mode: ObfsMode, is_client: bool) -> Self {
+        let short_hdr = BASE_CAPS.contains(Caps::CAP_312);
         if is_quic {
             Self::Quic {
-                shaper: Arc::new(QuicDataShaper::new(psk, is_client, true)),
+                shaper: Arc::new(QuicDataShaper::new(psk, is_client, short_hdr)),
             }
         } else {
             Self::Obfs {
@@ -235,6 +293,13 @@ impl WireCodec {
         }
     }
 
+    fn set_quic_path_cid(&self, path: u8, cid: [u8; 8]) {
+        if let Self::Quic { shaper } = self {
+            shaper.set_path_cid(path, cid);
+        }
+    }
+
+    #[cfg(test)]
     fn wrap_data(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         match self {
             Self::Obfs { short, .. } => short.wrap(pkt),
@@ -242,11 +307,40 @@ impl WireCodec {
         }
     }
 
-    fn unwrap_data(&self, dgram: &[u8]) -> Option<Vec<u8>> {
-        match self {
-            Self::Obfs { short, .. } => short.unwrap(dgram),
-            Self::Quic { shaper } => shaper.unwrap(dgram),
-        }
+    /// Single-allocation TX path: seals `frame` with `prefix` headroom and masks outer wire header in-place.
+    fn seal_and_wrap(
+        &self,
+        session: &Session,
+        path: u8,
+        initial: bool,
+        frame: &[u8],
+    ) -> Option<(Vec<u8>, u64)> {
+        let prefix = match self {
+            Self::Obfs { short, .. } => short.prefix_len(),
+            Self::Quic { shaper } => shaper.overhead(),
+        };
+        let (mut buf, ctr) = session.seal_path_into(path, initial, frame, prefix);
+        let ok = match self {
+            Self::Obfs { short, .. } => short.wrap_in_place(&mut buf),
+            Self::Quic { shaper } => shaper.wrap_in_place(&mut buf),
+        };
+        ok.then_some((buf, ctr))
+    }
+
+    /// Zero-extra-copy RX path: unmasks header on stack and opens AEAD directly from `dgram` slice.
+    fn unwrap_and_open(
+        &self,
+        session: &Session,
+        dgram: &[u8],
+    ) -> Option<(Vec<u8>, super::crypto::PacketMeta)> {
+        let mut hdr_buf = [0u8; HEADER_SIZE];
+        let (ct_slice, hlen) = match self {
+            Self::Obfs { short, .. } => {
+                short.unwrap_split(dgram, session.header_len(), &mut hdr_buf)?
+            }
+            Self::Quic { shaper } => shaper.unwrap_split(dgram, &mut hdr_buf)?,
+        };
+        session.open_packet_parts(&hdr_buf[..hlen], ct_slice).ok()
     }
 
     fn peek_sid(&self, dgram: &[u8]) -> Option<u32> {
@@ -332,11 +426,12 @@ struct ServerPathRoute {
 }
 
 struct SessionShared {
-    crypto: Mutex<Session>,
+    crypto: Session,
     scheduler: Mutex<PathScheduler>,
     shaper: Mutex<SizeAutoShaper>,
     reasm: Mutex<FragReassembler>,
     closed: AtomicBool,
+    sent_quic_ticket: [AtomicBool; MAX_PATHS],
     max_payload: AtomicUsize,
     fec_enabled: bool,
     tx_overhead: usize,
@@ -391,6 +486,7 @@ impl SessionShared {
         src_budget.saturating_sub(1).max(16)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_plaintext(
         &self,
         plain: &[u8],
@@ -402,10 +498,28 @@ impl SessionShared {
         ctrl_tx: &mpsc::Sender<CtrlPacket>,
     ) -> bool {
         self.last_data_ms.store(now_ms, Ordering::Relaxed);
-        let is_latest = self.scheduler.lock().record_rx(path, num, wire_len, now_ms);
+        if let Some(flag) = self.sent_quic_ticket.get(path as usize) {
+            if !flag.swap(true, Ordering::AcqRel) {
+                let ticket = encode_quic_post_hs_server_ticket(self.tx_overhead);
+                let _ = ctrl_tx.try_send(CtrlPacket {
+                    target_path: Some(path),
+                    frame: ticket,
+                });
+            }
+        }
         let Some((fields, body)) = decode_and_strip_fields(plain) else {
-            return is_latest;
+            return self
+                .scheduler
+                .lock()
+                .record_rx_frame(path, num, wire_len, false, now_ms);
         };
+        let is_data = body
+            .first()
+            .is_some_and(|&b| (b & FRAME_TYPE_MASK) != TYPE_KEEPALIVE);
+        let is_latest = self
+            .scheduler
+            .lock()
+            .record_rx_frame(path, num, wire_len, is_data, now_ms);
         if !fields.reports.is_empty() {
             let mut sched = self.scheduler.lock();
             for rep in &fields.reports {
@@ -489,6 +603,9 @@ fn classify_fallback_spec(
 
 struct PendingObfsSession {
     created_at: Instant,
+    eph_c: [u8; 32],
+    wire_resp: Vec<u8>,
+    last_resp_send_ms: AtomicU64,
     binding: Binding,
     codec: WireCodec,
     crypto: Mutex<Option<Session>>,
@@ -643,6 +760,7 @@ struct ServerEndpointState {
     spare_ports: Vec<u16>,
     bindings_ref: Arc<RwLock<Vec<Binding>>>,
     keyring: RwLock<Arc<KeyringState>>,
+    learned_flight_profile: RwLock<Option<Vec<usize>>>,
     keyring_ready: AtomicBool,
     keyring_ready_notify: Notify,
     pending_obfs: Mutex<PendingObfsMap>,
@@ -705,6 +823,7 @@ impl ServerEndpointState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_authenticated_packet(
         &self,
         sess: &Arc<ServerSessionInner>,
@@ -716,21 +835,32 @@ impl ServerEndpointState {
         dgram_len: usize,
     ) {
         let now = mono_now_ms();
-        {
+        let (active_cnt, will_advance) = {
             let mut sched = sess.shared.scheduler.lock();
             if !sched.is_path_active(meta_path) {
                 sched.activate_path(meta_path, self.spare_ports[sock_idx], now);
             }
-        }
+            (
+                sched.active_paths().len(),
+                sched.will_advance_rx(meta_path, meta_num),
+            )
+        };
+        sess.mux.set_active_paths(active_cnt);
         let route = ServerPathRoute {
             sock_idx,
             peer_addr,
         };
-        let route_was_missing = sess.route_for_path(meta_path).is_none();
-        if route_was_missing {
+        let prev_route = sess.route_for_path(meta_path);
+        let peer_changed = prev_route.is_some_and(|prev| prev.peer_addr != peer_addr);
+        if prev_route.is_none() || will_advance {
+            if self.is_quic && (prev_route.is_none() || peer_changed) {
+                if let Some(flag) = sess.shared.sent_quic_ticket.get(meta_path as usize) {
+                    flag.store(false, Ordering::Release);
+                }
+            }
             sess.set_route(meta_path, route);
         }
-        let is_latest = sess.shared.ingest_plaintext(
+        let _ = sess.shared.ingest_plaintext(
             plain,
             meta_path,
             meta_num,
@@ -739,9 +869,6 @@ impl ServerEndpointState {
             &sess.mux,
             &sess.ctrl_tx,
         );
-        if is_latest && !route_was_missing {
-            sess.set_route(meta_path, route);
-        }
     }
 
     fn spawn_server_session(
@@ -755,22 +882,30 @@ impl ServerEndpointState {
         let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(DATA_CHAN_CAP);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlPacket>(CTRL_CHAN_CAP);
         let now_ms = mono_now_ms();
-        let initial_shape = ShapeState::default_mtu();
-        let initial_max_payload = initial_shape.safe_plain_budget(self.tx_overhead, self.fec_enabled);
-        let mux = TsubasaStreamMux::new_with_fec(false, pkt_tx, initial_max_payload, self.fec_enabled);
+        let default_max_wire = default_max_wire_for(&self.local);
+        let initial_shape = ShapeState::with_ceiling(default_max_wire);
+        let initial_max_payload =
+            initial_shape.safe_plain_budget(self.tx_overhead, self.fec_enabled);
+        let mux =
+            TsubasaStreamMux::new_with_fec(false, pkt_tx, initial_max_payload, self.fec_enabled);
+        mux.enable_wall_clock();
         let last_data_ms = Arc::new(AtomicU64::new(0));
         let active_streams = Arc::new(AtomicUsize::new(0));
         let shared = Arc::new(SessionShared {
-            crypto: Mutex::new(session),
+            crypto: session,
             scheduler: Mutex::new(PathScheduler::new_at(
                 self.spare_ports.clone(),
                 1,
                 self.rate_bps,
                 now_ms,
             )),
-            shaper: Mutex::new(SizeAutoShaper::new(self.tx_overhead)),
+            shaper: Mutex::new(SizeAutoShaper::new_with_ceiling(
+                self.tx_overhead,
+                default_max_wire,
+            )),
             reasm: Mutex::new(FragReassembler::new()),
             closed: AtomicBool::new(false),
+            sent_quic_ticket: std::array::from_fn(|_| AtomicBool::new(!self.is_quic)),
             max_payload: AtomicUsize::new(initial_max_payload),
             fec_enabled: self.fec_enabled,
             tx_overhead: self.tx_overhead,
@@ -834,12 +969,20 @@ impl ServerEndpointState {
                     let Some(route) = routes_snap.get(chosen_path as usize).copied().flatten() else {
                         continue;
                     };
-                    let (sealed, ctr) = inner_tx.shared.crypto.lock().seal_path(chosen_path, false, &f);
-                    let num = ctr & ((1u64 << 56) - 1);
-                    let Some(wire) = inner_tx.codec.wrap_data(&sealed) else {
+                    let Some((wire, ctr)) =
+                        inner_tx.codec.seal_and_wrap(&inner_tx.shared.crypto, chosen_path, false, &f)
+                    else {
                         continue;
                     };
-                    inner_tx.shared.scheduler.lock().record_tx(chosen_path, num, now);
+                    let num = ctr & ((1u64 << 56) - 1);
+                    let solicits_reply = f
+                        .first()
+                        .is_some_and(|&b| (b & FRAME_TYPE_MASK) != TYPE_KEEPALIVE);
+                    inner_tx
+                        .shared
+                        .scheduler
+                        .lock()
+                        .record_tx_frame(chosen_path, num, solicits_reply, now);
                     packets.push((route, wire));
                 }
                 packets
@@ -866,13 +1009,13 @@ impl ServerEndpointState {
                                 })
                                 .unwrap_or(0);
                             if let Some(route) = routes_snap.get(chosen as usize).copied().flatten() {
-                                let (sealed, ctr) = inner_tx
-                                    .shared
-                                    .crypto
-                                    .lock()
-                                    .seal_path(chosen, false, &ctrl.frame);
-                                let num = ctr & ((1u64 << 56) - 1);
-                                if let Some(wire) = inner_tx.codec.wrap_data(&sealed) {
+                                if let Some((wire, ctr)) = inner_tx.codec.seal_and_wrap(
+                                    &inner_tx.shared.crypto,
+                                    chosen,
+                                    false,
+                                    &ctrl.frame,
+                                ) {
+                                    let num = ctr & ((1u64 << 56) - 1);
                                     inner_tx.shared.scheduler.lock().record_tx(chosen, num, now);
                                     vec![(route, wire)]
                                 } else {
@@ -914,16 +1057,7 @@ impl ServerEndpointState {
         let tick_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(MUX_TICK_MS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Fire initial probe sweep immediately on session creation.
             let init_now = mono_now_ms();
-            let init_probes = inner_tick.shared.shaper.lock().start_sweep(init_now);
-            for (pid, sz) in init_probes {
-                let frame = encode_probe_req(pid, sz, tx_overhead);
-                let _ = ctrl_tx_tick.try_send(CtrlPacket {
-                    target_path: None,
-                    frame,
-                });
-            }
             loop {
                 interval.tick().await;
                 if inner_tick.shared.closed.load(Ordering::Acquire) || inner_tick.mux.is_closed() {
@@ -937,8 +1071,30 @@ impl ServerEndpointState {
                     break;
                 }
                 inner_tick.mux.tick(now);
+                let srtt = inner_tick.mux.srtt_ms();
 
-                let (probes, shape_changed) = inner_tick.shared.shaper.lock().tick(now);
+                // On-demand blackhole probing ONLY when outbound data packets actually stall/drop.
+                let cur_max_wire = inner_tick
+                    .shared
+                    .shaper
+                    .lock()
+                    .state()
+                    .safe_ceiling()
+                    .min(u16::MAX as usize) as u16;
+                let need_mtu_probe = inner_tick.mux.take_mtu_probe_trigger()
+                    || inner_tick
+                        .shared
+                        .scheduler
+                        .lock()
+                        .should_probe_mtu(now, srtt, cur_max_wire);
+                let mut probes = if need_mtu_probe {
+                    inner_tick.shared.shaper.lock().trigger_on_demand(now)
+                } else {
+                    Vec::new()
+                };
+                let (retry_probes, shape_changed) =
+                    inner_tick.shared.shaper.lock().tick_with_rtt(now, srtt);
+                probes.extend(retry_probes);
                 if shape_changed {
                     inner_tick.shared.update_mux_budget(&inner_tick.mux);
                 }
@@ -950,28 +1106,25 @@ impl ServerEndpointState {
                     });
                 }
 
-                let (send_ka, reports) = {
+                // Server sends ZERO unsolicited idle keepalives — only emits receiver reports when
+                // data packets were actually received (>=250ms or >=3200B, PROTOCOL §5.3) or shape updated.
+                let reports = {
                     let mut sched = inner_tick.shared.scheduler.lock();
-                    let _ = sched.tick_score(now);
-                    if sched.should_send_keepalive(now) {
-                        (true, sched.collect_reports(now))
-                    } else {
-                        (false, Vec::new())
-                    }
+                    let _ = sched.tick_score_with_rtt(now, srtt);
+                    sched.collect_due_reports(now)
                 };
                 let peer_shape = inner_tick.shared.shaper.lock().take_peer_update();
-                if send_ka || peer_shape.is_some() {
+                if !reports.is_empty() || peer_shape.is_some() {
                     let ka = encode_keepalive_with_fields(TYPE_KEEPALIVE, &reports, peer_shape);
                     let routes_snap = *inner_tick.path_routes.read();
                     if !reports.is_empty() {
-                        // Send each path's report back along a healthy path (preferring own path
-                        // unless it has gone silent).
                         let _ = ctrl_tx_tick.try_send(CtrlPacket {
                             target_path: None,
                             frame: ka,
                         });
                     } else {
-                        let first_active = routes_snap.iter().position(|r| r.is_some()).map(|i| i as u8);
+                        let first_active =
+                            routes_snap.iter().position(|r| r.is_some()).map(|i| i as u8);
                         let _ = ctrl_tx_tick.try_send(CtrlPacket {
                             target_path: first_active,
                             frame: ka,
@@ -1039,7 +1192,7 @@ impl ServerEndpointState {
         if kr.entries.is_empty() {
             if self.keyring_is_current(&kr) {
                 if let Some(pr) = probe_relay {
-                    if self.allow_unauth_handshake(peer_addr.ip()) {
+                    if pr.has_peer(peer_addr) || self.allow_unauth_handshake(peer_addr.ip()) {
                         pr.forward_with_sock(peer_addr, dgram, &self.sockets[sock_idx])
                             .await;
                     }
@@ -1060,23 +1213,22 @@ impl ServerEndpointState {
                     .cloned();
                 if let Some(sess) = sess_opt {
                     if !sess.shared.closed.load(Ordering::Acquire) {
-                        if let Some(unwrapped) = sess.codec.unwrap_data(dgram) {
-                            let opened = sess.shared.crypto.lock().open_packet(&unwrapped);
-                            if let Ok((plain, meta)) = opened {
-                                if meta.upgraded {
-                                    #[cfg(test)]
-                                    self.peer_hint_hits.fetch_add(1, Ordering::Relaxed);
-                                    self.ingest_authenticated_packet(
-                                        &sess,
-                                        sock_idx,
-                                        peer_addr,
-                                        &plain,
-                                        meta.path,
-                                        meta.num,
-                                        dgram.len(),
-                                    );
-                                    return;
-                                }
+                        if let Some((plain, meta)) =
+                            sess.codec.unwrap_and_open(&sess.shared.crypto, dgram)
+                        {
+                            if meta.upgraded {
+                                #[cfg(test)]
+                                self.peer_hint_hits.fetch_add(1, Ordering::Relaxed);
+                                self.ingest_authenticated_packet(
+                                    &sess,
+                                    sock_idx,
+                                    peer_addr,
+                                    &plain,
+                                    meta.path,
+                                    meta.num,
+                                    dgram.len(),
+                                );
+                                return;
                             }
                         }
                     }
@@ -1106,40 +1258,38 @@ impl ServerEndpointState {
             out
         };
         for (sess, codec) in candidates {
-            if let Some(unwrapped) = codec.unwrap_data(dgram) {
-                let opened = sess.shared.crypto.lock().open_packet(&unwrapped);
-                if let Ok((plain, meta)) = opened {
-                    if meta.upgraded {
-                        self.record_peer_hint(peer_addr, sess.binding_id_arc.clone(), sess.sid);
-                        self.ingest_authenticated_packet(
-                            &sess,
-                            sock_idx,
-                            peer_addr,
-                            &plain,
-                            meta.path,
-                            meta.num,
-                            dgram.len(),
-                        );
-                        return;
-                    }
+            if let Some((plain, meta)) = codec.unwrap_and_open(&sess.shared.crypto, dgram) {
+                if meta.upgraded {
+                    self.record_peer_hint(peer_addr, sess.binding_id_arc.clone(), sess.sid);
+                    self.ingest_authenticated_packet(
+                        &sess,
+                        sock_idx,
+                        peer_addr,
+                        &plain,
+                        meta.path,
+                        meta.num,
+                        dgram.len(),
+                    );
+                    return;
                 }
             }
         }
 
         // Absorb authenticated QUIC clients' closing flights (Initial ACK + Handshake ACK/Finished)
         // before unauthenticated rate-limiting so multi-path bursts never consume unauth budget.
-        if self.is_quic {
-            if kr
+        if self.is_quic
+            && kr
                 .quic_acceptor
                 .as_ref()
                 .is_some_and(|acc| acc.is_issued_long_header(dgram))
-            {
-                return;
-            }
+        {
+            return;
         }
 
-        // Bound unauthenticated handshake/probe processing rate per source IP.
-        if !self.allow_unauth_handshake(peer_addr.ip()) {
+        // Bound unauthenticated handshake/probe processing rate per source IP, bypassing the
+        // 128 pps unauth limiter for peers that already have an active ProbeRelay flow.
+        let has_active_probe_flow = probe_relay.is_some_and(|pr| pr.has_peer(peer_addr));
+        if !has_active_probe_flow && !self.allow_unauth_handshake(peer_addr.ip()) {
             return;
         }
 
@@ -1227,12 +1377,13 @@ impl ServerEndpointState {
             out
         };
         for (pend, codec) in pending_candidates {
-            if let Some(unwrapped) = codec.unwrap_data(dgram) {
-                let opened = {
-                    let mut g = pend.crypto.lock();
-                    g.as_mut().and_then(|s| s.open_packet(&unwrapped).ok())
-                };
-                if let Some((plain, meta)) = opened {
+            let opened = {
+                let g = pend.crypto.lock();
+                g.as_ref()
+                    .and_then(|s| codec.unwrap_and_open(s, dgram))
+            };
+            if let Some((plain, meta)) = opened {
+                {
                     if meta.upgraded {
                         // First valid Phase 1 packet promotes session and destroys Phase 0!
                         let removed = {
@@ -1307,15 +1458,13 @@ impl ServerEndpointState {
                                         .store(mono_now_ms(), Ordering::Relaxed);
                                     if let Some(sock) = self.sockets.get(sock_idx) {
                                         for f in frames {
-                                            let sealed_opt = pend
+                                            let wire_opt = pend
                                                 .crypto
                                                 .lock()
                                                 .as_ref()
-                                                .map(|s| s.seal_path(0, true, &f));
-                                            if let Some((sealed, _)) = sealed_opt {
-                                                if let Some(wire) = pend.codec.wrap_data(&sealed) {
-                                                    let _ = sock.send_to(&wire, peer_addr).await;
-                                                }
+                                                .and_then(|s| pend.codec.seal_and_wrap(s, 0, true, &f));
+                                            if let Some((wire, _)) = wire_opt {
+                                                let _ = sock.send_to(&wire, peer_addr).await;
                                             }
                                         }
                                     }
@@ -1340,15 +1489,13 @@ impl ServerEndpointState {
                                     (maybe_resend, self.sockets.get(sock_idx))
                                 {
                                     for f in frames {
-                                        let sealed_opt = pend
+                                        let wire_opt = pend
                                             .crypto
                                             .lock()
                                             .as_ref()
-                                            .map(|s| s.seal_path(0, true, &f));
-                                        if let Some((sealed, _)) = sealed_opt {
-                                            if let Some(wire) = pend.codec.wrap_data(&sealed) {
-                                                let _ = sock.send_to(&wire, peer_addr).await;
-                                            }
+                                            .and_then(|s| pend.codec.seal_and_wrap(s, 0, true, &f));
+                                        if let Some((wire, _)) = wire_opt {
+                                            let _ = sock.send_to(&wire, peer_addr).await;
                                         }
                                     }
                                 }
@@ -1372,8 +1519,41 @@ impl ServerEndpointState {
             let Some(raw_init) = full.unwrap(dgram) else {
                 continue;
             };
-            if raw_init.len() < 4 || raw_init[..4] != [0, 0, 0, 0] {
+            if raw_init.len() < 36 || raw_init[..4] != [0, 0, 0, 0] {
                 continue;
+            }
+            let eph_c: [u8; 32] = raw_init[4..36].try_into().unwrap();
+            // If client retransmitted the same obfs hello after a dropped server response,
+            // re-emit the cached `wire_resp` without failing EphReplayCache.
+            let cached_resp = {
+                let guard = self.pending_obfs.lock();
+                guard
+                    .get(entry.binding.id.as_str())
+                    .and_then(|bucket| {
+                        bucket.values().find(|p| {
+                            !p.closed.load(Ordering::Acquire)
+                                && p.created_at.elapsed() < PENDING_OBFS_TTL
+                                && p.eph_c == eph_c
+                        })
+                    })
+                    .map(|p| {
+                        let now = mono_now_ms();
+                        let last = p.last_resp_send_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(last) >= OBFS_RESP_RESEND_MS {
+                            p.last_resp_send_ms.store(now, Ordering::Relaxed);
+                            p.wire_resp.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+            };
+            if let Some(resp_pkt) = cached_resp {
+                if !resp_pkt.is_empty() {
+                    if let Some(sock) = self.sockets.get(sock_idx) {
+                        let _ = sock.send_to(&resp_pkt, peer_addr).await;
+                    }
+                }
+                return;
             }
             if let Ok((bid, session, resp)) = responder.respond(&raw_init) {
                 let Some(&idx) = kr.by_binding.get(&bid) else {
@@ -1386,9 +1566,13 @@ impl ServerEndpointState {
                 else {
                     return;
                 };
+                let wire_resp = matched_full.wrap(&resp);
                 let sid = session.id();
                 let pend = Arc::new(PendingObfsSession {
                     created_at: Instant::now(),
+                    eph_c,
+                    wire_resp: wire_resp.clone(),
+                    last_resp_send_ms: AtomicU64::new(mono_now_ms()),
                     binding: matched_entry.binding.clone(),
                     codec: matched_entry.codec.clone(),
                     crypto: Mutex::new(Some(session)),
@@ -1432,7 +1616,6 @@ impl ServerEndpointState {
                     }
                     guard.entry(bid).or_default().insert(sid, pend);
                 }
-                let wire_resp = matched_full.wrap(&resp);
                 if let Some(sock) = self.sockets.get(sock_idx) {
                     let _ = sock.send_to(&wire_resp, peer_addr).await;
                 }
@@ -1518,6 +1701,7 @@ impl TsubasaServerEndpoint {
             spare_ports,
             bindings_ref,
             keyring: RwLock::new(Arc::new(KeyringState::empty())),
+            learned_flight_profile: RwLock::new(None),
             keyring_ready: AtomicBool::new(initial_keyring_ready),
             keyring_ready_notify: Notify::new(),
             pending_obfs: Mutex::new(HashMap::new()),
@@ -1596,6 +1780,13 @@ impl TsubasaServerEndpoint {
                                 *sup_state.keyring.write() = Arc::new(KeyringState::empty());
                             } else if let Ok(next_kr) = rebuild_keyring(&sup_state.local, &snap).await
                             {
+                                if let Some(prof) =
+                                    sup_state.learned_flight_profile.read().clone()
+                                {
+                                    if let Some(ref acc) = next_kr.quic_acceptor {
+                                        acc.set_flight_profile(prof);
+                                    }
+                                }
                                 *sup_state.keyring.write() = Arc::new(next_kr);
                             }
                         } else {
@@ -1651,6 +1842,33 @@ impl TsubasaServerEndpoint {
                 })
                 .abort_handle(),
         );
+
+        // Non-blocking background origin QUIC flight sizing learner (6h TTL cache; safe fallback offline).
+        if is_quic && !local.tsubasa.look_domain.trim().is_empty() {
+            let look_domain = local.tsubasa.look_domain.trim().to_string();
+            let learn_state = state.clone();
+            let mut learn_stop = stop_rx.clone();
+            aborts.push(
+                handle
+                    .spawn(async move {
+                        loop {
+                            if let Some(prof) =
+                                probe_origin_quic_flight_cached(&look_domain, 443).await
+                            {
+                                *learn_state.learned_flight_profile.write() = Some(prof.clone());
+                                if let Some(ref acc) = learn_state.keyring.read().quic_acceptor {
+                                    acc.set_flight_profile(prof);
+                                }
+                            }
+                            tokio::select! {
+                                _ = learn_stop.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(ORIGIN_FLIGHT_REFRESH_SECS)) => {}
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            );
+        }
 
         // Single endpoint-wide ProbeRelay shared across all 1..=16 bound UDP ports.
         let (initial_fallback, dns_fallback_spec) = if is_quic {
@@ -1908,38 +2126,46 @@ async fn connect_obfs_handshake(
     sock: &Arc<UdpSocket>,
     binding_psk: [u8; PSK_SIZE],
     mode: ObfsMode,
-) -> Result<(Session, WireCodec), String> {
+) -> Result<(Session, WireCodec, Option<u64>), String> {
     let full = Arc::new(Obfuscator::new(&binding_psk, mode));
     let short = Arc::new(ShortObfuscator::new(&binding_psk, mode));
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut buf = vec![0u8; 4096];
 
-    let mut session = 'outer: loop {
-        let (initiator, init_msg) = Initiator::start(binding_psk, BASE_CAPS)
-            .map_err(|e| format!("tsubasa initiator start: {e}"))?;
-        let wire_init = full.wrap(&init_msg);
-        let _ = sock.send(&wire_init).await;
+    // Retransmit the SAME obfs hello at 250 -> 500 -> 1000 -> 2000ms exponential backoff.
+    let (initiator, init_msg) = Initiator::start(binding_psk, BASE_CAPS)
+        .map_err(|e| format!("tsubasa initiator start: {e}"))?;
+    let wire_init = full.wrap(&init_msg);
+    let hs_start = tokio::time::Instant::now();
+    let mut attempt_idx: usize = 0;
+    let mut hs_rtt_ms: Option<u64> = None;
 
-        let retry_at = tokio::time::Instant::now() + Duration::from_millis(OBFS_RETRY_MS);
-        while tokio::time::Instant::now() < retry_at.min(deadline) {
-            let wait = retry_at
-                .min(deadline)
-                .saturating_duration_since(tokio::time::Instant::now());
+    let mut session = 'outer: loop {
+        let _ = sock.send(&wire_init).await;
+        let step_ms = OBFS_RETRY_SCHEDULE_MS[attempt_idx.min(OBFS_RETRY_SCHEDULE_MS.len() - 1)];
+        let retry_at = (tokio::time::Instant::now() + Duration::from_millis(step_ms)).min(deadline);
+        while tokio::time::Instant::now() < retry_at {
+            let wait = retry_at.saturating_duration_since(tokio::time::Instant::now());
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut buf)).await {
                 if let Some(raw_resp) = full.unwrap(&buf[..n]) {
                     if let Ok(s) = initiator.finish(&raw_resp) {
+                        if attempt_idx == 0 {
+                            hs_rtt_ms = Some(hs_start.elapsed().as_millis().max(1) as u64);
+                        }
                         break 'outer s;
                     }
                 }
             }
         }
+        attempt_idx = attempt_idx.saturating_add(1);
         if tokio::time::Instant::now() >= deadline {
             return Err("tsubasa obfs handshake timeout".to_string());
         }
     };
 
-    // 1-flight ML-KEM-768 Phase 0 -> Phase 1 upgrade.
+    // 1-flight ML-KEM-768 Phase 0 -> Phase 1 upgrade (250 -> 500 -> 1000 -> 2000ms backoff).
     let (mut kem, ek_frames) = KemUpgradeExchange::new_initiator();
+    let mut kem_attempt: usize = 0;
     loop {
         for f in &ek_frames {
             let (sealed, _) = session.seal_path(0, true, f);
@@ -1947,11 +2173,10 @@ async fn connect_obfs_handshake(
                 let _ = sock.send(&wire).await;
             }
         }
-        let retry_at = tokio::time::Instant::now() + Duration::from_millis(OBFS_RETRY_MS);
-        while tokio::time::Instant::now() < retry_at.min(deadline) {
-            let wait = retry_at
-                .min(deadline)
-                .saturating_duration_since(tokio::time::Instant::now());
+        let step_ms = OBFS_RETRY_SCHEDULE_MS[kem_attempt.min(OBFS_RETRY_SCHEDULE_MS.len() - 1)];
+        let retry_at = (tokio::time::Instant::now() + Duration::from_millis(step_ms)).min(deadline);
+        while tokio::time::Instant::now() < retry_at {
+            let wait = retry_at.saturating_duration_since(tokio::time::Instant::now());
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut buf)).await {
                 if let Some(unwrapped) = short.unwrap(&buf[..n]) {
                     if let Ok((plain, meta)) = session.open_packet(&unwrapped) {
@@ -1964,13 +2189,14 @@ async fn connect_obfs_handshake(
                                     .upgrade(&shared, &transcript)
                                     .map_err(|e| format!("tsubasa kem upgrade: {e}"))?;
                                 session.destroy_phase0();
-                                return Ok((session, WireCodec::Obfs { full, short }));
+                                return Ok((session, WireCodec::Obfs { full, short }, hs_rtt_ms));
                             }
                         }
                     }
                 }
             }
         }
+        kem_attempt = kem_attempt.saturating_add(1);
         if tokio::time::Instant::now() >= deadline {
             return Err("tsubasa obfs KEM upgrade timeout".to_string());
         }
@@ -1983,62 +2209,61 @@ async fn connect_quic_handshake(
     server_name: &str,
     path_join: Option<PathJoin>,
     timeout: Duration,
-) -> Result<(Session, WireCodec, ReplyMeta), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let attempt_span = Duration::from_millis(750);
-    let retry_step = Duration::from_millis(QUIC_RETRY_MS.min(timeout.as_millis() as u64 / 2 + 1));
-    let mut attempts: Vec<QuicClientHandshake> = Vec::with_capacity(2);
+) -> Result<(Session, WireCodec, ReplyMeta, Option<[u8; 8]>, Option<u64>), String> {
+    let hs_start = tokio::time::Instant::now();
+    let deadline = hs_start + timeout;
+    let (mut hs, initial_flight) = QuicClientHandshake::new(binding_psk, server_name, path_join)?;
     let mut buf = vec![0u8; 4096];
 
+    // Retransmit the SAME QUIC Initial hello flight (same DCID & random, incremented PNs) at
+    // 300ms -> 600ms -> 1200ms -> 2400ms exponential backoff instead of minting new DCIDs!
+    let mut attempt_idx: usize = 0;
     loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return Err("tsubasa quic handshake timeout".to_string());
         }
-        let (hs, flight) =
-            QuicClientHandshake::new(binding_psk, server_name, path_join.clone())?;
+        let flight = if attempt_idx == 0 {
+            initial_flight.clone()
+        } else {
+            hs.resend()?
+        };
         for dg in &flight {
             let _ = sock.send(dg).await;
         }
-        if attempts.len() >= 2 {
-            attempts.remove(0);
-        }
-        attempts.push(hs);
 
-        let attempt_end = (now + attempt_span).min(deadline);
-        let mut next_resend = (now + retry_step).min(attempt_end);
-        let mut resent = false;
-        while tokio::time::Instant::now() < attempt_end {
-            let cur = tokio::time::Instant::now();
-            if !resent && cur >= next_resend && cur < attempt_end {
-                resent = true;
-                if let Some(last_hs) = attempts.last_mut() {
-                    if let Ok(flight2) = last_hs.resend() {
-                        for dg in &flight2 {
-                            let _ = sock.send(dg).await;
-                        }
-                    }
-                }
-                next_resend = attempt_end;
-            }
-            let wait = next_resend.min(attempt_end).saturating_duration_since(cur);
+        let step_ms = QUIC_RETRY_SCHEDULE_MS[attempt_idx.min(QUIC_RETRY_SCHEDULE_MS.len() - 1)];
+        let retry_at = (tokio::time::Instant::now() + Duration::from_millis(step_ms)).min(deadline);
+        while tokio::time::Instant::now() < retry_at {
+            let wait = retry_at.saturating_duration_since(tokio::time::Instant::now());
             if wait.is_zero() {
                 break;
             }
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut buf)).await {
-                for hs_cand in attempts.iter_mut().rev() {
-                    if let Ok(Some((session, meta))) = hs_cand.receive_with_meta(&buf[..n]) {
-                        if let Ok(closing) = hs_cand.closing_flight() {
-                            for dg in &closing {
-                                let _ = sock.send(dg).await;
-                            }
+                if let Ok(Some((session, meta))) = hs.receive_with_meta(&buf[..n]) {
+                    let hs_rtt_ms = if attempt_idx == 0 {
+                        Some(hs_start.elapsed().as_millis().max(1) as u64)
+                    } else {
+                        None
+                    };
+                    if let Ok(closing) = hs.closing_flight() {
+                        for dg in &closing {
+                            let _ = sock.send(dg).await;
                         }
-                        let shaper = Arc::new(QuicDataShaper::new(&binding_psk, true, true));
-                        return Ok((session, WireCodec::Quic { shaper }, meta));
                     }
+                    let server_scid = hs.server_scid();
+                    let short_hdr = session.has(Caps::CAP_312);
+                    let shaper = Arc::new(QuicDataShaper::new(&binding_psk, true, short_hdr));
+                    return Ok((
+                        session,
+                        WireCodec::Quic { shaper },
+                        meta,
+                        server_scid,
+                        hs_rtt_ms,
+                    ));
                 }
             }
         }
+        attempt_idx = attempt_idx.saturating_add(1);
     }
 }
 
@@ -2080,11 +2305,7 @@ fn spawn_client_path_reader(
                     }
                 }
             };
-            let Some(unwrapped) = codec.unwrap_data(&buf[..n]) else {
-                continue;
-            };
-            let opened = shared.crypto.lock().open_packet(&unwrapped);
-            if let Ok((plain, meta)) = opened {
+            if let Some((plain, meta)) = codec.unwrap_and_open(&shared.crypto, &buf[..n]) {
                 if meta.upgraded {
                     let now = mono_now_ms();
                     shared.ingest_plaintext(&plain, path, meta.num, n, now, &mux, &ctrl_tx);
@@ -2119,11 +2340,14 @@ pub async fn tsubasa_connect_session(
 
     let sock0 = make_client_udp_socket(target_addrs[0])
         .map_err(|e| format!("create client udp socket: {e}"))?;
-    let (session, codec) = if is_quic {
-        let (s, c, _) =
+    let (session, codec, hs_rtt_ms) = if is_quic {
+        let (s, c, _, scid0, rtt) =
             connect_quic_handshake(&sock0, binding_psk, server_name, None, HANDSHAKE_TIMEOUT)
                 .await?;
-        (s, c)
+        if let Some(cid) = scid0 {
+            c.set_quic_path_cid(0, cid);
+        }
+        (s, c, rtt)
     } else {
         connect_obfs_handshake(&sock0, binding_psk, mode).await?
     };
@@ -2133,22 +2357,32 @@ pub async fn tsubasa_connect_session(
     let eff_fec = client_cfg.tsubasa.effective_fec();
     let rate_bps = bandwidth_bytes(&client_cfg.tsubasa.max_rate).unwrap_or(0) as u64;
     let tx_overhead = tx_overhead_for(client_cfg, true);
+    let default_max_wire = default_max_wire_for(client_cfg);
     let now_ms = mono_now_ms();
-    let initial_max_payload = ShapeState::default_mtu().safe_plain_budget(tx_overhead, eff_fec);
+    let initial_max_payload =
+        ShapeState::with_ceiling(default_max_wire).safe_plain_budget(tx_overhead, eff_fec);
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(DATA_CHAN_CAP);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlPacket>(CTRL_CHAN_CAP);
     let mux = TsubasaStreamMux::new_with_fec(true, pkt_tx, initial_max_payload, eff_fec);
+    mux.enable_wall_clock();
+    if let Some(rtt) = hs_rtt_ms {
+        mux.seed_rtt_ms(rtt);
+    }
     let ports: Vec<u16> = target_addrs.iter().map(|sa| sa.port()).collect();
     let port_to_addr: HashMap<u16, SocketAddr> =
         target_addrs.iter().map(|&sa| (sa.port(), sa)).collect();
 
     let shared = Arc::new(SessionShared {
-        crypto: Mutex::new(session),
+        crypto: session,
         scheduler: Mutex::new(PathScheduler::new_at(ports.clone(), 1, rate_bps, now_ms)),
-        shaper: Mutex::new(SizeAutoShaper::new(tx_overhead)),
+        shaper: Mutex::new(SizeAutoShaper::new_with_ceiling(
+            tx_overhead,
+            default_max_wire,
+        )),
         reasm: Mutex::new(FragReassembler::new()),
         closed: AtomicBool::new(false),
+        sent_quic_ticket: std::array::from_fn(|_| AtomicBool::new(true)),
         max_payload: AtomicUsize::new(initial_max_payload),
         fec_enabled: eff_fec,
         tx_overhead,
@@ -2179,10 +2413,18 @@ pub async fn tsubasa_connect_session(
         retire0,
     ));
 
-    // Immediately emit initial Phase 1 keepalive so server destroys Phase 0 promptly in obfs mode.
+    // Post-handshake first-flight mimicry:
+    // - In `quic` mode, emit a single 73B 1-RTT packet mimicking Chrome H3 SETTINGS + control stream
+    //   (prompting server's 250..500B NewSessionTicket 1-RTT reply), with ZERO startup size probes.
+    // - In `obfs` mode, emit initial Phase 1 keepalive so server destroys Phase 0 promptly.
+    let initial_p0_frame = if is_quic {
+        encode_quic_post_hs_client_settings(tx_overhead)
+    } else {
+        vec![TYPE_KEEPALIVE]
+    };
     let _ = ctrl_tx.try_send(CtrlPacket {
         target_path: Some(0),
-        frame: vec![TYPE_KEEPALIVE],
+        frame: initial_p0_frame,
     });
 
     // Establish secondary paths 1..eff_paths in background so path 0 traffic starts at 0 extra RTT.
@@ -2208,20 +2450,25 @@ pub async fn tsubasa_connect_session(
                         path: p as u8,
                         back: false,
                     };
+                    let join_timeout = path_join_timeout_for(mx_p.srtt_ms());
                     match connect_quic_handshake(
                         &sock,
                         binding_psk,
                         &sn_p,
                         Some(pj),
-                        PATH_JOIN_TIMEOUT,
+                        join_timeout,
                     )
                     .await
                     {
-                        Ok((_, _, meta)) if !meta.here => {
+                        Ok((_, _, meta, _, _)) if !meta.here => {
                             sh_p.close_and_abort(&mx_p);
                             return;
                         }
-                        Ok(_) => {}
+                        Ok((_, _, _, scid_opt, _)) => {
+                            if let Some(cid) = scid_opt {
+                                cd_p.set_quic_path_cid(p as u8, cid);
+                            }
+                        }
                         Err(_) => {
                             sh_p.scheduler
                                 .lock()
@@ -2236,9 +2483,12 @@ pub async fn tsubasa_connect_session(
                 let retire = Arc::new(Notify::new());
                 ps_p.write()[p] = Some(sock.clone());
                 pr_p.write()[p] = Some(retire.clone());
-                sh_p.scheduler
-                    .lock()
-                    .activate_path(p as u8, target.port(), mono_now_ms());
+                let active_cnt = {
+                    let mut sched = sh_p.scheduler.lock();
+                    sched.activate_path(p as u8, target.port(), mono_now_ms());
+                    sched.active_paths().len()
+                };
+                mx_p.set_active_paths(active_cnt);
                 let reader_handle = spawn_client_path_reader(
                     p as u8,
                     sock,
@@ -2249,9 +2499,14 @@ pub async fn tsubasa_connect_session(
                     retire,
                 );
                 sh_p.track_abort(reader_handle);
+                let p_frame = if is_quic {
+                    encode_quic_post_hs_client_settings(tx_overhead)
+                } else {
+                    vec![TYPE_KEEPALIVE]
+                };
                 let _ = ct_p.try_send(CtrlPacket {
                     target_path: Some(p as u8),
-                    frame: vec![TYPE_KEEPALIVE],
+                    frame: p_frame,
                 });
             })
             .abort_handle(),
@@ -2289,12 +2544,19 @@ pub async fn tsubasa_connect_session(
                     let Some(sock) = socks_snap.get(chosen as usize).and_then(|x| x.clone()) else {
                         continue;
                     };
-                    let (sealed, ctr) = sh_tx.crypto.lock().seal_path(chosen, false, &f);
-                    let num = ctr & ((1u64 << 56) - 1);
-                    let Some(wire) = cd_tx.wrap_data(&sealed) else {
+                    let Some((wire, ctr)) =
+                        cd_tx.seal_and_wrap(&sh_tx.crypto, chosen, false, &f)
+                    else {
                         continue;
                     };
-                    sh_tx.scheduler.lock().record_tx(chosen, num, now);
+                    let num = ctr & ((1u64 << 56) - 1);
+                    let solicits_reply = f
+                        .first()
+                        .is_some_and(|&b| (b & FRAME_TYPE_MASK) != TYPE_KEEPALIVE);
+                    sh_tx
+                        .scheduler
+                        .lock()
+                        .record_tx_frame(chosen, num, solicits_reply, now);
                     out.push((sock, wire));
                 }
                 out
@@ -2336,7 +2598,8 @@ pub async fn tsubasa_connect_session(
         .abort_handle(),
     );
 
-    // Tick task: drives mux RTO/NACK, SizeAutoShaper probes, FieldReport keepalives, and dead-path rotation.
+    // Tick task: drives mux RTO/NACK, on-demand jittered SizeAutoShaper probes, due FieldReports,
+    // stealth 27s/15..25s NAT keepalive, dead-path rotation, and 15±5m non-disruptive session hops.
     let sh_tick = shared.clone();
     let mx_tick = mux.clone();
     let ct_tick = ctrl_tx.clone();
@@ -2350,14 +2613,8 @@ pub async fn tsubasa_connect_session(
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let init_now = mono_now_ms();
-            let init_probes = sh_tick.shaper.lock().start_sweep(init_now);
-            for (pid, sz) in init_probes {
-                let frame = encode_probe_req(pid, sz, tx_overhead);
-                let _ = ct_tick.try_send(CtrlPacket {
-                    target_path: None,
-                    frame,
-                });
-            }
+            let mut next_session_hop_ms = init_now.saturating_add(draw_session_hop_delay_ms());
+            let mut hop_rr: usize = 0;
 
             loop {
                 interval.tick().await;
@@ -2366,8 +2623,27 @@ pub async fn tsubasa_connect_session(
                 }
                 let now = mono_now_ms();
                 mx_tick.tick(now);
+                let srtt = mx_tick.srtt_ms();
 
-                let (probes, shape_changed) = sh_tick.shaper.lock().tick(now);
+                let cur_max_wire = sh_tick
+                    .shaper
+                    .lock()
+                    .state()
+                    .safe_ceiling()
+                    .min(u16::MAX as usize) as u16;
+                let need_mtu_probe = mx_tick.take_mtu_probe_trigger()
+                    || sh_tick
+                        .scheduler
+                        .lock()
+                        .should_probe_mtu(now, srtt, cur_max_wire);
+                let mut probes = if need_mtu_probe {
+                    sh_tick.shaper.lock().trigger_on_demand(now)
+                } else {
+                    Vec::new()
+                };
+                let (retry_probes, shape_changed) =
+                    sh_tick.shaper.lock().tick_with_rtt(now, srtt);
+                probes.extend(retry_probes);
                 if shape_changed {
                     sh_tick.update_mux_budget(&mx_tick);
                 }
@@ -2379,20 +2655,39 @@ pub async fn tsubasa_connect_session(
                     });
                 }
 
-                let (dead_paths, send_ka, reports, active_paths) = {
+                let (dead_paths, send_nat_ka, reports, active_paths) = {
                     let mut sched = sh_tick.scheduler.lock();
-                    let dead = sched.tick_score(now);
+                    let dead = sched.tick_score_with_rtt(now, srtt);
                     let active = sched.active_paths();
-                    if sched.should_send_keepalive(now) {
-                        (dead, true, sched.collect_reports(now), active)
-                    } else {
-                        (dead, false, Vec::new(), active)
-                    }
+                    let due_reports = sched.collect_due_reports(now);
+                    let nat_ka = due_reports.is_empty()
+                        && sched.should_send_client_nat_keepalive(is_quic, now);
+                    (dead, nat_ka, due_reports, active)
                 };
+                mx_tick.set_active_paths(active_paths.len());
+
+                let mut rotations: Vec<(u8, bool)> =
+                    dead_paths.into_iter().map(|p| (p, true)).collect();
+                if now >= next_session_hop_ms {
+                    next_session_hop_ms = now.saturating_add(draw_session_hop_delay_ms());
+                    if !active_paths.is_empty() {
+                        let hop_p = active_paths[hop_rr % active_paths.len()];
+                        hop_rr = hop_rr.wrapping_add(1);
+                        if !rotations.iter().any(|&(p, _)| p == hop_p) {
+                            rotations.push((hop_p, false));
+                        }
+                    }
+                }
 
                 let peer_shape = sh_tick.shaper.lock().take_peer_update();
-                if send_ka || peer_shape.is_some() {
+                if !reports.is_empty() || peer_shape.is_some() {
                     let ka = encode_keepalive_with_fields(TYPE_KEEPALIVE, &reports, peer_shape);
+                    let _ = ct_tick.try_send(CtrlPacket {
+                        target_path: None,
+                        frame: ka,
+                    });
+                } else if send_nat_ka {
+                    let ka = vec![TYPE_KEEPALIVE];
                     if active_paths.len() > 1 {
                         for p in active_paths {
                             let _ = ct_tick.try_send(CtrlPacket {
@@ -2408,7 +2703,7 @@ pub async fn tsubasa_connect_session(
                     }
                 }
 
-                for dead_p in dead_paths {
+                for (dead_p, is_dead_failure) in rotations {
                     let already = {
                         let mut g = rot_tick.lock();
                         if g[dead_p as usize] {
@@ -2421,7 +2716,11 @@ pub async fn tsubasa_connect_session(
                     if already {
                         continue;
                     }
-                    let next_port = sh_tick.scheduler.lock().pick_rotation_port(dead_p, now);
+                    let next_port = if is_dead_failure {
+                        sh_tick.scheduler.lock().pick_rotation_port(dead_p, now)
+                    } else {
+                        sh_tick.scheduler.lock().pick_hop_port(dead_p, now)
+                    };
                     let Some(&next_addr) = port_to_addr.get(&next_port) else {
                         rot_tick.lock()[dead_p as usize] = false;
                         continue;
@@ -2435,8 +2734,10 @@ pub async fn tsubasa_connect_session(
                     let rot_r = rot_tick.clone();
                     let sn_r = server_name_owned.clone();
                     let sh_rot_track = sh_tick.clone();
+                    let join_timeout = path_join_timeout_for(srtt);
                     let rot_handle = tokio::spawn(async move {
                         let mut session_gone = false;
+                        let mut joined_scid = None;
                         let res = async {
                             let new_sock = make_client_udp_socket(next_addr)
                                 .map_err(|e| e.to_string())?;
@@ -2444,20 +2745,21 @@ pub async fn tsubasa_connect_session(
                                 let pj = PathJoin {
                                     sid,
                                     path: dead_p,
-                                    back: true,
+                                    back: false,
                                 };
-                                let (_, _, meta) = connect_quic_handshake(
+                                let (_, _, meta, scid_opt, _) = connect_quic_handshake(
                                     &new_sock,
                                     binding_psk,
                                     &sn_r,
                                     Some(pj),
-                                    PATH_JOIN_TIMEOUT,
+                                    join_timeout,
                                 )
                                 .await?;
                                 if !meta.here {
                                     session_gone = true;
                                     return Err("server session sid no longer present".to_string());
                                 }
+                                joined_scid = scid_opt;
                             }
                             Ok::<Arc<UdpSocket>, String>(new_sock)
                         }
@@ -2469,6 +2771,9 @@ pub async fn tsubasa_connect_session(
                         }
                         match res {
                             Ok(new_sock) if !sh_r.closed.load(Ordering::Acquire) => {
+                                if let Some(cid) = joined_scid {
+                                    cd_r.set_quic_path_cid(dead_p, cid);
+                                }
                                 let old_retire = pr_r.read()[dead_p as usize].clone();
                                 let new_retire = Arc::new(Notify::new());
                                 ps_r.write()[dead_p as usize] = Some(new_sock.clone());
@@ -2492,15 +2797,22 @@ pub async fn tsubasa_connect_session(
                                 if let Some(old) = old_retire {
                                     old.notify_waiters();
                                 }
+                                let rot_frame = if is_quic {
+                                    encode_quic_post_hs_client_settings(tx_overhead)
+                                } else {
+                                    vec![TYPE_KEEPALIVE]
+                                };
                                 let _ = ct_r.try_send(CtrlPacket {
                                     target_path: Some(dead_p),
-                                    frame: vec![TYPE_KEEPALIVE],
+                                    frame: rot_frame,
                                 });
                             }
                             _ => {
-                                sh_r.scheduler
-                                    .lock()
-                                    .mark_port_penalized(next_port, mono_now_ms());
+                                if is_dead_failure {
+                                    sh_r.scheduler
+                                        .lock()
+                                        .mark_port_penalized(next_port, mono_now_ms());
+                                }
                             }
                         }
                         rot_r.lock()[dead_p as usize] = false;
@@ -2563,21 +2875,58 @@ mod tests {
         }
     }
 
+    fn claim_test_ports(base: u16, count: u16) -> bool {
+        static CLAIMED: std::sync::OnceLock<Mutex< std::collections::HashSet<u16> >> =
+            std::sync::OnceLock::new();
+        let set = CLAIMED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let mut g = set.lock();
+        for off in 0..count {
+            let Some(p) = base.checked_add(off) else {
+                return false;
+            };
+            if g.contains(&p) {
+                return false;
+            }
+        }
+        for off in 0..count {
+            g.insert(base + off);
+        }
+        true
+    }
+
     fn reserve_tcp() -> i64 {
-        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        ln.local_addr().unwrap().port() as i64
+        let mut held = Vec::new();
+        for _ in 0..256 {
+            let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = ln.local_addr().unwrap().port();
+            if claim_test_ports(p, 1) {
+                return p as i64;
+            }
+            held.push(ln);
+        }
+        panic!("could not reserve unique TCP port");
     }
 
     fn reserve_udp() -> i64 {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port() as i64
+        let mut held = Vec::new();
+        for _ in 0..256 {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let p = s.local_addr().unwrap().port();
+            if claim_test_ports(p, 1) {
+                return p as i64;
+            }
+            held.push(s);
+        }
+        panic!("could not reserve unique UDP port");
     }
 
     fn reserve_udp_range(count: u16) -> i64 {
-        for _ in 0..200 {
+        let mut skipped = Vec::new();
+        for _ in 0..256 {
             let base_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let base = base_sock.local_addr().unwrap().port();
             if base > 65535u16.saturating_sub(count) {
+                skipped.push(base_sock);
                 continue;
             }
             let mut held = vec![base_sock];
@@ -2591,19 +2940,53 @@ mod tests {
                     }
                 }
             }
-            if ok {
+            if ok && claim_test_ports(base, count) {
                 drop(held);
                 return base as i64;
             }
+            skipped.extend(held);
         }
         panic!("could not reserve contiguous UDP port range of length {count}");
     }
 
     fn reserve_tcp_udp_shared_range(udp_count: u16) -> i64 {
-        for _ in 0..200 {
-            let base_udp = reserve_udp_range(udp_count);
-            if std::net::TcpListener::bind(format!("127.0.0.1:{base_udp}")).is_ok() {
-                return base_udp;
+        let mut skipped_udp = Vec::new();
+        let mut skipped_tcp = Vec::new();
+        for _ in 0..256 {
+            let base_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let base = base_sock.local_addr().unwrap().port();
+            if base > 65535u16.saturating_sub(udp_count) {
+                skipped_udp.push(base_sock);
+                continue;
+            }
+            let mut held_udp = vec![base_sock];
+            let mut ok = true;
+            for offset in 1..udp_count {
+                match std::net::UdpSocket::bind(format!("127.0.0.1:{}", base + offset)) {
+                    Ok(s) => held_udp.push(s),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                skipped_udp.extend(held_udp);
+                continue;
+            }
+            match std::net::TcpListener::bind(format!("127.0.0.1:{base}")) {
+                Ok(ln) => {
+                    if claim_test_ports(base, udp_count) {
+                        drop(ln);
+                        drop(held_udp);
+                        return base as i64;
+                    }
+                    skipped_tcp.push(ln);
+                    skipped_udp.extend(held_udp);
+                }
+                Err(_) => {
+                    skipped_udp.extend(held_udp);
+                }
             }
         }
         panic!("could not reserve shared TCP+UDP port range");
@@ -3671,13 +4054,17 @@ mod tests {
         blackholes[0].store(true, Ordering::Relaxed);
         let mut rotated = false;
         let expected_port = proxy.listen_base_port + 1;
-        for _ in 0..80 {
+        for _ in 0..90 {
+            // Drive active traffic since stealth sessions emit zero 120ms idle keepalives.
+            for _ in 0..4 {
+                let _ = cli.send_datagram(b"active-failover-probe".to_vec()).await;
+            }
             let stats = cli.scheduler_stats();
             if stats.iter().any(|s| s.path == 0 && s.target_port == expected_port) {
                 rotated = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
         assert!(rotated, "expected dead path 0 to rotate onto healthy port");
 
@@ -3909,6 +4296,7 @@ mod tests {
             spare_ports: vec![srv_port as u16],
             bindings_ref: Arc::new(parking_lot::RwLock::new(vec![binding.clone()])),
             keyring: parking_lot::RwLock::new(Arc::new(super::KeyringState::empty())),
+            learned_flight_profile: parking_lot::RwLock::new(None),
             keyring_ready: std::sync::atomic::AtomicBool::new(true),
             keyring_ready_notify: tokio::sync::Notify::new(),
             pending_obfs: parking_lot::Mutex::new(HashMap::new()),
@@ -4318,15 +4706,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Blackhole port 0 so client dead-path rotation performs a QUIC PathJoin to port 1 on ep2.
-        // ep2 does not have old `sid`, so it replies with `ReplyMeta { here: false, .. }`.
+        // Blackhole port 0 and drive active traffic so client dead-path rotation performs a
+        // QUIC PathJoin to port 1 on ep2 (`ep2` lacks old `sid` -> `ReplyMeta.here == false`).
         blackholes[0].store(true, Ordering::Relaxed);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline {
             if cli.is_closed() {
                 break;
             }
+            let _ = cli.send_datagram(b"active-tx-for-failover".to_vec()).await;
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
@@ -4435,5 +4824,1123 @@ mod tests {
         srv_sess.close();
         let _ = stop_tx.send(true);
         ep.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_tsubasa_session_emits_zero_120ms_keepalives_and_zero_15s_size_probes() {
+        let srv_port = reserve_udp_range(1);
+        let proxy_port = reserve_udp_range(1) as u16;
+        let srv_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+
+        #[derive(Clone, Debug)]
+        struct RecordedPkt {
+            c2s: bool,
+            len: usize,
+            first_byte: u8,
+        }
+
+        let recorded: Arc<Mutex<Vec<RecordedPkt>>> = Arc::new(Mutex::new(Vec::new()));
+        let front = Arc::new(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                UdpSocket::bind(format!("127.0.0.1:{proxy_port}")),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let back = Arc::new(
+            tokio::time::timeout(Duration::from_secs(5), UdpSocket::bind("127.0.0.1:0"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), back.connect(srv_addr))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cli_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let rec_c2s = recorded.clone();
+        let front_c2s = front.clone();
+        let back_c2s = back.clone();
+        let cli_peer_c2s = cli_peer.clone();
+        let c2s_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = front_c2s.recv_from(&mut buf).await {
+                *cli_peer_c2s.lock() = Some(peer);
+                rec_c2s.lock().push(RecordedPkt {
+                    c2s: true,
+                    len: n,
+                    first_byte: buf[0],
+                });
+                let _ = back_c2s.send(&buf[..n]).await;
+            }
+        });
+        let rec_s2c = recorded.clone();
+        let front_s2c = front.clone();
+        let back_s2c = back.clone();
+        let cli_peer_s2c = cli_peer.clone();
+        let s2c_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok(n) = back_s2c.recv(&mut buf).await {
+                rec_s2c.lock().push(RecordedPkt {
+                    c2s: false,
+                    len: n,
+                    first_byte: buf[0],
+                });
+                let dst = *cli_peer_s2c.lock();
+                if let Some(peer) = dst {
+                    let _ = front_s2c.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Pre-warm Argon2id PSK cache so parallel debug-mode test runs don't queue behind argon2_semaphore.
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .expect("argon2 prewarm failed");
+        let binding = make_test_binding("b-idle", "10101010-2020-3030-4040-505050505050");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 1)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect failed");
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+
+        // Let initial post-handshake 73B settings -> 250..500B ticket exchange settle.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+
+        let startup_pkts = recorded.lock().clone();
+        let short_c2s: Vec<usize> = startup_pkts
+            .iter()
+            .filter(|p| p.c2s && (p.first_byte & 0xc0) == 0x40)
+            .map(|p| p.len)
+            .collect();
+        let short_s2c: Vec<usize> = startup_pkts
+            .iter()
+            .filter(|p| !p.c2s && (p.first_byte & 0xc0) == 0x40)
+            .map(|p| p.len)
+            .collect();
+        assert_eq!(
+            short_c2s,
+            vec![73],
+            "expected single 73B client post-handshake H3 SETTINGS 1-RTT packet (zero startup size probes), got {short_c2s:?}"
+        );
+        assert_eq!(
+            short_s2c.len(),
+            1,
+            "expected single 250..500B server post-handshake NewSessionTicket 1-RTT reply (zero startup size probes), got {short_s2c:?}"
+        );
+        assert!(
+            (250..=500).contains(&short_s2c[0]),
+            "expected server post-handshake 1-RTT reply in 250..=500B, got {}",
+            short_s2c[0]
+        );
+
+        let before_idle_len = startup_pkts.len();
+        // Observe 1.5s of complete idle.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(1500)),
+        )
+        .await
+        .unwrap();
+
+        let idle_pkts: Vec<RecordedPkt> = recorded
+            .lock()
+            .iter()
+            .skip(before_idle_len)
+            .cloned()
+            .collect();
+        assert!(
+            idle_pkts.is_empty(),
+            "expected ZERO keepalive and ZERO size-probe packets during 1.5s idle, got {} packets: {idle_pkts:?}",
+            idle_pkts.len()
+        );
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        c2s_task.abort();
+        s2c_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_blackhole_dodge_still_recovers_when_large_udp_packets_dropped() {
+        let srv_port = reserve_udp_range(1);
+        let mut policy = FaultPolicy::new(1);
+        // Enable >= 700B UDP filter dynamically right after QUIC 1250B Initial handshake completes,
+        // BEFORE any stream data is sent — so ONLY on-demand probing can detect and recover!
+        let arm_drop = Arc::new(AtomicBool::new(false));
+        policy.drop_ge = Some(700);
+
+        let proxy_port = reserve_udp_range(1) as u16;
+        let srv_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+        let front = Arc::new(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                UdpSocket::bind(format!("127.0.0.1:{proxy_port}")),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let back = Arc::new(
+            tokio::time::timeout(Duration::from_secs(5), UdpSocket::bind("127.0.0.1:0"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), back.connect(srv_addr))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cli_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let dropped_ge_700 = Arc::new(AtomicU64::new(0));
+        let arm_c2s = arm_drop.clone();
+        let drop_cnt_c2s = dropped_ge_700.clone();
+        let front_c2s = front.clone();
+        let back_c2s = back.clone();
+        let cli_peer_c2s = cli_peer.clone();
+        let c2s_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = front_c2s.recv_from(&mut buf).await {
+                *cli_peer_c2s.lock() = Some(peer);
+                if arm_c2s.load(Ordering::Acquire) && n >= 700 {
+                    drop_cnt_c2s.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let _ = back_c2s.send(&buf[..n]).await;
+            }
+        });
+        let arm_s2c = arm_drop.clone();
+        let drop_cnt_s2c = dropped_ge_700.clone();
+        let front_s2c = front.clone();
+        let back_s2c = back.clone();
+        let cli_peer_s2c = cli_peer.clone();
+        let s2c_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok(n) = back_s2c.recv(&mut buf).await {
+                if arm_s2c.load(Ordering::Acquire) && n >= 700 {
+                    drop_cnt_s2c.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let dst = *cli_peer_s2c.lock();
+                if let Some(peer) = dst {
+                    let _ = front_s2c.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+        let _ = policy;
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .expect("argon2 prewarm failed");
+        let binding = make_test_binding("b-bh700", "22222222-3333-4444-5555-666666666666");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 1)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect failed");
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+
+        // Wait briefly past startup, then arm >= 700B drop filter so only on-demand probing can save it.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(120)),
+        )
+        .await
+        .unwrap();
+        arm_drop.store(true, Ordering::Release);
+
+        let payload = make_pattern(256 * 1024, 0x700B_BEEF);
+        let payload_send = payload.clone();
+        let mut c_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            cli.open_stream("127.0.0.1:9000"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let writer = tokio::spawn(async move {
+            c_stream.write_all(&payload_send).await.unwrap();
+            c_stream.shutdown().await.unwrap();
+        });
+
+        let (mut s_stream, _) =
+            tokio::time::timeout(Duration::from_secs(5), srv_sess.accept_stream())
+                .await
+                .expect("accept_stream timed out under >=700B blackhole")
+                .unwrap();
+        let mut got = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(5), s_stream.read_to_end(&mut got))
+            .await
+            .expect("256 KiB transfer timed out — on-demand blackhole dodge did not recover within 5s")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
+        assert!(
+            dropped_ge_700.load(Ordering::Relaxed) > 0,
+            "expected >=700B filter to drop initial full-MTU packets before on-demand adaptation"
+        );
+        assert!(
+            cli.shaper_snapshot().safe_ceiling() < 700,
+            "expected on-demand shaper ceiling < 700B, got {}",
+            cli.shaper_snapshot().safe_ceiling()
+        );
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        c2s_task.abort();
+        s2c_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adaptive_rto_prevents_retransmit_storm_on_300ms_rtt_link() {
+        let srv_port = reserve_udp_range(1);
+        let proxy_port = reserve_udp_range(1) as u16;
+        let srv_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+        let one_way_delay = Duration::from_millis(150); // 300ms RTT
+
+        let front = Arc::new(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                UdpSocket::bind(format!("127.0.0.1:{proxy_port}")),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let back = Arc::new(
+            tokio::time::timeout(Duration::from_secs(5), UdpSocket::bind("127.0.0.1:0"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), back.connect(srv_addr))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let counting_armed = Arc::new(AtomicBool::new(false));
+        let wire_bytes = Arc::new(AtomicU64::new(0));
+        let cli_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+
+        let (c2s_q_tx, mut c2s_q_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let (s2c_q_tx, mut s2c_q_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+
+        let front_rx = front.clone();
+        let cli_peer_w = cli_peer.clone();
+        let arm_c = counting_armed.clone();
+        let wb_c = wire_bytes.clone();
+        let t1 = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = front_rx.recv_from(&mut buf).await {
+                *cli_peer_w.lock() = Some(peer);
+                if arm_c.load(Ordering::Acquire) {
+                    wb_c.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                let _ = c2s_q_tx.send((tokio::time::Instant::now() + one_way_delay, buf[..n].to_vec()));
+            }
+        });
+        let back_tx = back.clone();
+        let t2 = tokio::spawn(async move {
+            while let Some((due, pkt)) = c2s_q_rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                let _ = back_tx.send(&pkt).await;
+            }
+        });
+        let back_rx = back.clone();
+        let arm_s = counting_armed.clone();
+        let wb_s = wire_bytes.clone();
+        let t3 = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok(n) = back_rx.recv(&mut buf).await {
+                if arm_s.load(Ordering::Acquire) {
+                    wb_s.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                let _ = s2c_q_tx.send((tokio::time::Instant::now() + one_way_delay, buf[..n].to_vec()));
+            }
+        });
+        let front_tx = front.clone();
+        let cli_peer_r = cli_peer.clone();
+        let t4 = tokio::spawn(async move {
+            while let Some((due, pkt)) = s2c_q_rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                let dst = *cli_peer_r.lock();
+                if let Some(peer) = dst {
+                    let _ = front_tx.send_to(&pkt, peer).await;
+                }
+            }
+        });
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .expect("argon2 prewarm failed");
+        let binding = make_test_binding("b-rto300", "33333333-4444-5555-6666-777777777777");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 1)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .expect("connect timeout on 300ms link")
+        .expect("connect failed");
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+
+        // Let handshake closing/ticket packets drain across the 300ms pipe before measuring transfer overhead.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(450)),
+        )
+        .await
+        .unwrap();
+        wire_bytes.store(0, Ordering::Release);
+        counting_armed.store(true, Ordering::Release);
+
+        let payload = make_pattern(128 * 1024, 0x3000_0300);
+        let payload_send = payload.clone();
+        let mut c_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            cli.open_stream("127.0.0.1:8080"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let writer = tokio::spawn(async move {
+            c_stream.write_all(&payload_send).await.unwrap();
+            c_stream.shutdown().await.unwrap();
+        });
+        let (mut s_stream, _) =
+            tokio::time::timeout(Duration::from_secs(5), srv_sess.accept_stream())
+                .await
+                .expect("accept_stream timeout")
+                .unwrap();
+        let mut got = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(5), s_stream.read_to_end(&mut got))
+            .await
+            .expect("read_to_end timeout")
+            .unwrap();
+        counting_armed.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(got, payload);
+        let total_wire = wire_bytes.load(Ordering::Acquire);
+        let ratio = (total_wire as f64) / (payload.len() as f64);
+        assert!(
+            ratio < 1.25,
+            "expected wire/payload overhead < 1.25x on 300ms RTT 0%-loss link (no premature 70ms RTO storm), got {ratio:.3}x ({total_wire} wire bytes for {} payload bytes)",
+            payload.len()
+        );
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        t1.abort();
+        t2.abort();
+        t3.abort();
+        t4.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn path_join_derives_distinct_unlinkable_wire_cids_per_path() {
+        let srv_base = reserve_udp_range(4) as u16;
+        let proxy_base = reserve_udp_range(4) as u16;
+
+        // Track 8-byte short-header DCID observed on every distinct client UDP 5-tuple (cli_addr, port_idx),
+        // plus every 5-tuple that receives a 250..=500B S2C 1-RTT ticket reply.
+        let seen_flow_cids: Arc<Mutex<HashMap<(SocketAddr, usize), [u8; 8]>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let seen_s2c_tickets: Arc<Mutex<std::collections::HashSet<(SocketAddr, usize)>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let blackhole_port0 = Arc::new(AtomicBool::new(false));
+        let mut proxy_aborts = Vec::new();
+
+        for idx in 0..4usize {
+            let front = Arc::new(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    UdpSocket::bind(format!("127.0.0.1:{}", proxy_base + idx as u16)),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+            let srv_addr: SocketAddr =
+                format!("127.0.0.1:{}", srv_base + idx as u16).parse().unwrap();
+            let peers: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let seen_c = seen_flow_cids.clone();
+            let seen_t = seen_s2c_tickets.clone();
+            let bh0 = blackhole_port0.clone();
+            let task = tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok((n, cli_addr)) = front.recv_from(&mut buf).await {
+                    if idx == 0 && bh0.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if n >= 9 && (buf[0] & 0xc0) == 0x40 {
+                        let mut cid = [0u8; 8];
+                        cid.copy_from_slice(&buf[1..9]);
+                        seen_c.lock().entry((cli_addr, idx)).or_insert(cid);
+                    }
+                    let back = {
+                        let existing = peers.lock().get(&cli_addr).cloned();
+                        match existing {
+                            Some(s) => s,
+                            None => {
+                                let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                                s.connect(srv_addr).await.unwrap();
+                                peers.lock().insert(cli_addr, s.clone());
+                                let s_rx = s.clone();
+                                let f_tx = front.clone();
+                                let bh0_rx = bh0.clone();
+                                let seen_t_rx = seen_t.clone();
+                                tokio::spawn(async move {
+                                    let mut rbuf = vec![0u8; 4096];
+                                    while let Ok(rn) = s_rx.recv(&mut rbuf).await {
+                                        if idx == 0 && bh0_rx.load(Ordering::Acquire) {
+                                            continue;
+                                        }
+                                        if (rbuf[0] & 0x80) == 0 && (250..=500).contains(&rn) {
+                                            seen_t_rx.lock().insert((cli_addr, idx));
+                                        }
+                                        let _ = f_tx.send_to(&rbuf[..rn], cli_addr).await;
+                                    }
+                                });
+                                s
+                            }
+                        }
+                    };
+                    let _ = back.send(&buf[..n]).await;
+                }
+            });
+            proxy_aborts.push(task.abort_handle());
+        }
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_base as i64,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 4,
+                paths: 4,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .expect("argon2 prewarm failed");
+        let binding = make_test_binding("b-cid4", "44444444-5555-6666-7777-888888888888");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_base}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 4)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("connect failed");
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .expect("accept timeout")
+            .expect("accept none");
+
+        // Wait until all 4 paths join.
+        for _ in 0..80 {
+            if cli.scheduler_stats().len() == 4 {
+                break;
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::time::sleep(Duration::from_millis(25)),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(cli.scheduler_stats().len(), 4, "expected 4 active paths");
+
+        // Send enough datagrams to traverse all 4 paths (exceeding micro-burst size per path).
+        for i in 0..160u32 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cli.send_datagram(i.to_be_bytes().to_vec()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+
+        let snap4: Vec<((SocketAddr, usize), [u8; 8])> =
+            seen_flow_cids.lock().iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(
+            snap4.len(),
+            4,
+            "expected 1-RTT packets across all 4 UDP 5-tuples, got {}",
+            snap4.len()
+        );
+        let unique4: std::collections::HashSet<[u8; 8]> =
+            snap4.iter().map(|(_, cid)| *cid).collect();
+        assert_eq!(
+            unique4.len(),
+            4,
+            "all 4 paths must use distinct 8-byte wire DCIDs, got {snap4:?}"
+        );
+        assert_eq!(
+            seen_s2c_tickets.lock().len(),
+            4,
+            "every joined QUIC path 0..4 must receive its own 250..=500B S2C 1-RTT ticket reply"
+        );
+
+        // Now blackhole port 0 and drive active traffic so path 0 performs PathJoin onto a new 5-tuple;
+        // the newly joined 5-tuple for path 0 MUST ALSO derive a brand-new flow CID (5 unique CIDs across 5 5-tuples!).
+        blackhole_port0.store(true, Ordering::Release);
+        for _ in 0..60 {
+            for i in 0..8u32 {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    cli.send_datagram(i.to_be_bytes().to_vec()),
+                )
+                .await;
+            }
+            if cli
+                .scheduler_stats()
+                .iter()
+                .any(|s| s.path == 0 && s.target_port != proxy_base)
+            {
+                break;
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::time::sleep(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..160u32 {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                cli.send_datagram(i.to_be_bytes().to_vec()),
+            )
+            .await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+
+        let snap5: Vec<((SocketAddr, usize), [u8; 8])> =
+            seen_flow_cids.lock().iter().map(|(k, v)| (*k, *v)).collect();
+        assert!(
+            snap5.len() >= 5,
+            "expected rotated path 0 to establish a 5th UDP 5-tuple, got {}",
+            snap5.len()
+        );
+        let unique5: std::collections::HashSet<[u8; 8]> =
+            snap5.iter().map(|(_, cid)| *cid).collect();
+        assert_eq!(
+            unique5.len(),
+            snap5.len(),
+            "every joined UDP 5-tuple (including rotated path 0) must use a distinct unlinkable flow CID, got {snap5:?}"
+        );
+        assert_eq!(
+            seen_s2c_tickets.lock().len(),
+            snap5.len(),
+            "every rotated/joined QUIC 5-tuple must receive its own 250..=500B S2C 1-RTT ticket reply"
+        );
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        for h in proxy_aborts {
+            h.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_handshake_retries_same_dcid_at_300ms_exponential_cadence_and_4port_stream_overhead_is_clean() {
+        // Part A: Drop initial flights onto a mock UDP sink for ~1.1s (covering 0ms, 300ms, 900ms)
+        // and verify every Client Initial retransmission reuses the EXACT same 8-byte DCID.
+        let sink = Arc::new(
+            tokio::time::timeout(Duration::from_secs(5), UdpSocket::bind("127.0.0.1:0"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let sink_addr = sink.local_addr().unwrap();
+        let cli_sock = super::make_client_udp_socket(sink_addr).unwrap();
+        let psk = [0x6Bu8; super::PSK_SIZE];
+
+        let sink_rx = sink.clone();
+        let collector = tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            let mut seen_dcids: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(1250), sink_rx.recv_from(&mut buf)).await
+            {
+                if n >= 14 && (buf[0] & 0xc0) == 0xc0 {
+                    let dcid_len = buf[5] as usize;
+                    seen_dcids.push((
+                        start.elapsed().as_millis() as u64,
+                        buf[6..6 + dcid_len].to_vec(),
+                    ));
+                }
+            }
+            seen_dcids
+        });
+
+        let hs_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::connect_quic_handshake(
+                &cli_sock,
+                psk,
+                "cdn.example.com",
+                None,
+                Duration::from_millis(1100),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(hs_res.is_err());
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .unwrap()
+            .unwrap();
+        // Initial 2-packet flight at ~0ms + resend #1 at ~300ms + resend #2 at ~900ms = 6 packets!
+        assert!(
+            seen.len() >= 6,
+            "expected at least 3 2-packet flights (0ms, ~300ms, ~900ms), got {}",
+            seen.len()
+        );
+        let first_dcid = &seen[0].1;
+        for (at_ms, dcid) in &seen {
+            assert_eq!(
+                dcid, first_dcid,
+                "QUIC handshake retry at {at_ms}ms minted a new DCID instead of retransmitting same hello"
+            );
+        }
+
+        // Part B: 4-port (`port_count=4, paths=4, fec=true`) 512 KiB stream transfer on 0%-loss
+        // loopback must complete cleanly with < 1.15x wire/payload overhead (no reorder NACK/FEC collapse!).
+        let srv_base = reserve_udp_range(4) as u16;
+        let proxy_base = reserve_udp_range(4) as u16;
+        let wire_bytes = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut aborts = Vec::new();
+        for idx in 0..4u16 {
+            let front = Arc::new(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    UdpSocket::bind(format!("127.0.0.1:{}", proxy_base + idx)),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+            let srv_sa: SocketAddr = format!("127.0.0.1:{}", srv_base + idx).parse().unwrap();
+            let peers: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let wb = wire_bytes.clone();
+            let arm = armed.clone();
+            let t = tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok((n, cli_sa)) = front.recv_from(&mut buf).await {
+                    if arm.load(Ordering::Acquire) {
+                        wb.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    let back = {
+                        let ex = peers.lock().get(&cli_sa).cloned();
+                        match ex {
+                            Some(s) => s,
+                            None => {
+                                let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                                s.connect(srv_sa).await.unwrap();
+                                peers.lock().insert(cli_sa, s.clone());
+                                let s_rx = s.clone();
+                                let f_tx = front.clone();
+                                let wb2 = wb.clone();
+                                let arm2 = arm.clone();
+                                tokio::spawn(async move {
+                                    let mut rbuf = vec![0u8; 4096];
+                                    while let Ok(rn) = s_rx.recv(&mut rbuf).await {
+                                        if arm2.load(Ordering::Acquire) {
+                                            wb2.fetch_add(rn as u64, Ordering::Relaxed);
+                                        }
+                                        let _ = f_tx.send_to(&rbuf[..rn], cli_sa).await;
+                                    }
+                                });
+                                s
+                            }
+                        }
+                    };
+                    let _ = back.send(&buf[..n]).await;
+                }
+            });
+            aborts.push(t.abort_handle());
+        }
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_base as i64,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 4,
+                paths: 4,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .unwrap();
+        let binding = make_test_binding("b-p4perf", "55555555-6666-7777-8888-999999999999");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_base}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 4)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..80 {
+            if cli.scheduler_stats().len() == 4 {
+                break;
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::time::sleep(Duration::from_millis(20)),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap();
+
+        wire_bytes.store(0, Ordering::Release);
+        armed.store(true, Ordering::Release);
+
+        let payload = make_pattern(512 * 1024, 0x4444_0004);
+        let payload_send = payload.clone();
+        let mut c_s = tokio::time::timeout(Duration::from_secs(5), cli.open_stream("127.0.0.1:80"))
+            .await
+            .unwrap()
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            c_s.write_all(&payload_send).await.unwrap();
+            c_s.shutdown().await.unwrap();
+        });
+        let (mut s_s, _) = tokio::time::timeout(Duration::from_secs(5), srv_sess.accept_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(5), s_s.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        armed.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(got, payload);
+        let ratio = (wire_bytes.load(Ordering::Acquire) as f64) / (payload.len() as f64);
+        assert!(
+            ratio < 1.15,
+            "expected < 1.15x wire overhead on 4-port 0%-loss stream transfer, got {ratio:.3}x"
+        );
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        for h in aborts {
+            h.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_datagram_blackhole_autododges_without_streams() {
+        let srv_port = reserve_udp_range(1);
+        let proxy_port = reserve_udp_range(1);
+        let srv_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+
+        let front = Arc::new(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                UdpSocket::bind(format!("127.0.0.1:{proxy_port}")),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let back = Arc::new(
+            tokio::time::timeout(Duration::from_secs(5), UdpSocket::bind("127.0.0.1:0"))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), back.connect(srv_addr))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Allow QUIC Long-Header Initial/Handshake packets (`buf[0] & 0x80 != 0`),
+        // drop ALL 1-RTT UDP datagrams >= 700B in both directions.
+        let cli_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let front_rx = front.clone();
+        let back_tx = back.clone();
+        let cli_peer_w = cli_peer.clone();
+        let t1 = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = front_rx.recv_from(&mut buf).await {
+                *cli_peer_w.lock() = Some(peer);
+                let is_long_hdr = (buf[0] & 0x80) != 0;
+                if !is_long_hdr && n >= 700 {
+                    continue;
+                }
+                let _ = back_tx.send(&buf[..n]).await;
+            }
+        });
+        let back_rx = back.clone();
+        let front_tx = front.clone();
+        let cli_peer_r = cli_peer.clone();
+        let t2 = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok(n) = back_rx.recv(&mut buf).await {
+                let is_long_hdr = (buf[0] & 0x80) != 0;
+                if !is_long_hdr && n >= 700 {
+                    continue;
+                }
+                let dst = *cli_peer_r.lock();
+                if let Some(peer) = dst {
+                    let _ = front_tx.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+
+        let local = LocalTLS {
+            protocol: "tsubasa".to_string(),
+            listen_host: "127.0.0.1".to_string(),
+            listen_port: srv_port,
+            tsubasa: Tsubasa {
+                password: "task5-shared-cached-argon2-pw".to_string(),
+                look: "quic".to_string(),
+                look_domain: "cdn.example.com".to_string(),
+                fallback_site: "none".to_string(),
+                port_count: 1,
+                paths: 1,
+                fec: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = super::derive_base_psk_cached(&local.tsubasa.password)
+            .await
+            .unwrap();
+        let binding = make_test_binding("b-udp-bh", "66666666-7777-8888-9999-aaaaaaaaaaaa");
+        let bindings_ref = Arc::new(parking_lot::RwLock::new(vec![binding.clone()]));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ep = super::TsubasaServerEndpoint::bind(&local, bindings_ref, stop_rx).unwrap();
+
+        let proxy_sa: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
+        let cli = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::tsubasa_connect_session(&[(proxy_sa, 1)], &local, &binding, "127.0.0.1"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let srv_sess = tokio::time::timeout(Duration::from_secs(5), ep.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Let initial 73B settings -> 250..500B ticket exchange finish.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cli.shaper_snapshot().max_wire, 1250);
+
+        // Send 8 pure UDP datagrams of 900B (> 700B blackhole) with ZERO streams open.
+        for i in 0..8u8 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cli.send_datagram(vec![0x30 + i; 900]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        // Wait up to 3s for PathScheduler `tx_since_rx >= 6` to trigger on-demand probing
+        // and lower safe_ceiling() strictly below 700B.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if cli.shaper_snapshot().safe_ceiling() < 700 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pure UDP send_datagram blackhole must trigger on-demand size probing via tx_since_rx >= 6");
+
+        // Now send a datagram within the adapted max_datagram_size() and confirm delivery!
+        let adapted_len = cli.max_datagram_size().min(500);
+        let probe_dg = make_pattern(adapted_len, 0x7788);
+        tokio::time::timeout(Duration::from_secs(5), cli.send_datagram(probe_dg.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), srv_sess.recv_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, probe_dg);
+
+        drop(cli);
+        srv_sess.close();
+        let _ = stop_tx.send(true);
+        ep.close();
+        t1.abort();
+        t2.abort();
     }
 }

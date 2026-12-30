@@ -185,15 +185,27 @@ const MAX_STREAM_SUBS: usize = 64;
 pub struct StreamHub {
     tx: broadcast::Sender<StreamEvent>,
     active_subs: Mutex<usize>,
+    on_first_sub: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl StreamHub {
     pub fn new() -> Arc<Self> {
+        Self::with_first_sub_hook(None)
+    }
+
+    pub fn with_first_sub_hook(
+        on_first_sub: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             tx,
             active_subs: Mutex::new(0),
+            on_first_sub,
         })
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        *self.active_subs.lock() > 0
     }
 
     pub fn publish<T: Serialize>(&self, event_type: &str, data: &T) {
@@ -404,6 +416,12 @@ impl Api {
             }
         }
         let node_ring = ring.as_ref().map(|r| NodeRing::new((**r).clone()));
+        let weak_store = Arc::downgrade(&store);
+        let stream_hub = StreamHub::with_first_sub_hook(Some(Arc::new(move || {
+            if let Some(st) = weak_store.upgrade() {
+                st.wake_all_control_waiters();
+            }
+        })));
         Self {
             store,
             insecure: insecure_loopback,
@@ -412,7 +430,7 @@ impl Api {
             key_store,
             auth_store,
             web_manager,
-            stream_hub: StreamHub::new(),
+            stream_hub,
             token_store: StreamTokenStore::new(),
             web_persist,
             auth_fails: Arc::new(FailWindow::new(30, Duration::from_secs(60))),
@@ -1294,18 +1312,48 @@ impl Api {
                 }
             }
             PATH_PULL | "/api/v1/control/pull" => {
+                let peer_capable = request_is_peer_capable(&req, raw_query);
                 let body: PullRequest = match decode_json_body(req, 64 << 10).await {
                     Ok(v) => v,
                     Err(resp) => return resp,
                 };
-                match self.store.snapshot(&body.node_id, &body.credential) {
-                    Ok(snap) => json_response(StatusCode::OK, &snap, true),
+                match self
+                    .store
+                    .pull_snapshot(&body.node_id, &body.credential, peer_capable)
+                {
+                    Ok((snap, bumped_rev)) => {
+                        if let Some(new_rev) = bumped_rev {
+                            self.stream_hub.publish(
+                                "node",
+                                &serde_json::json!({
+                                    "id": body.node_id,
+                                    "node_id": body.node_id,
+                                    "desired_revision": new_rev,
+                                }),
+                            );
+                            self.stream_hub.publish(
+                                "tunnel",
+                                &serde_json::json!({ "node_id": body.node_id }),
+                            );
+                            self.stream_hub.publish(
+                                "stats",
+                                &serde_json::json!({ "node_id": body.node_id }),
+                            );
+                        }
+                        json_response(StatusCode::OK, &snap, true)
+                    }
                     Err(StoreError::Auth) => auth_rejected(&self.auth_fails, &ip),
                     Err(StoreError::Invalid(_)) => failure_response(StatusCode::BAD_REQUEST, true),
                     Err(_) => failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
                 }
             }
             PATH_EVENTS | "/api/v1/control/events" => {
+                let peer_capable = request_is_peer_capable(&req, raw_query);
+                let header_telemetry = req
+                    .headers()
+                    .get("X-Veilink-Telemetry")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "1");
                 let body: EventsRequest = match decode_json_body(req, 64 << 10).await {
                     Ok(v) => v,
                     Err(resp) => return resp,
@@ -1338,6 +1386,14 @@ impl Api {
                     }
                     Err(_) => return failure_response(StatusCode::INTERNAL_SERVER_ERROR, true),
                 };
+                let peer_bumped_rev = if peer_capable {
+                    self.store.mark_peer_capable(&body.node_id).ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(new_rev) = peer_bumped_rev {
+                    rev = new_rev;
+                }
 
                 let empty_links: &[String] = &[];
                 let link_slice: &[String] = body.links.as_ref().map_or(empty_links, |v| {
@@ -1410,7 +1466,7 @@ impl Api {
                         &serde_json::json!({ "source": "node", "node_id": body.node_id }),
                     );
                 }
-                if node_changed {
+                if node_changed || peer_bumped_rev.is_some() {
                     self.stream_hub.publish(
                         "node",
                         &serde_json::json!({
@@ -1420,33 +1476,73 @@ impl Api {
                         }),
                     );
                 }
-                if links_changed {
+                if links_changed || peer_bumped_rev.is_some() {
                     self.stream_hub.publish(
                         "tunnel",
                         &serde_json::json!({ "node_id": body.node_id }),
                     );
                 }
-                if links_changed || traffic_changed {
+                if links_changed || traffic_changed || peer_bumped_rev.is_some() {
                     self.stream_hub.publish(
                         "stats",
                         &serde_json::json!({ "node_id": body.node_id }),
                     );
                 }
+                let payload_telemetry =
+                    body.host_facts.is_some() || body.host_metrics.is_some();
+                if payload_telemetry {
+                    let peer_ip = ip.parse::<IpAddr>().ok();
+                    if let Some(view) = self.store.report_node_telemetry(
+                        &body.node_id,
+                        body.host_facts,
+                        body.host_metrics,
+                        peer_ip,
+                        false,
+                    ) {
+                        self.stream_hub.publish(
+                            "telemetry",
+                            &serde_json::json!({
+                                "node_id": body.node_id,
+                                "telemetry": view,
+                            }),
+                        );
+                    }
+                }
 
                 let params = parse_query(raw_query);
+                let query_telemetry = params.get("telemetry").is_some_and(|v| v == "1");
+                let node_supports_telemetry =
+                    header_telemetry || query_telemetry || payload_telemetry;
+
+                let mut wake_rx = self.store.subscribe_control_wake();
+                let live_viewers = self.stream_hub.has_subscribers();
+                let target_interval_ms: u64 = if live_viewers { 3_000 } else { 15_000 };
+
                 let wait_ms = params
                     .get("wait_ms")
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0)
                     .min(25_000);
+                let effective_wait_ms = if node_supports_telemetry {
+                    wait_ms.min(target_interval_ms)
+                } else {
+                    wait_ms
+                };
 
                 let mut refresh = self.store.take_pending_refresh(&body.node_id);
-                if !refresh && wait_ms > 0 && rev == body.applied_revision {
+                if peer_bumped_rev.is_some() {
+                    refresh = refresh || rev != body.applied_revision;
+                }
+                if !refresh && effective_wait_ms > 0 && rev == body.applied_revision {
                     let mut sub = self.store.subscribe(&body.node_id);
                     if self.store.take_pending_refresh(&body.node_id) {
                         refresh = true;
                     } else {
-                        match self.store.snapshot(&body.node_id, &body.credential) {
+                        match self.store.snapshot_for_pull(
+                            &body.node_id,
+                            &body.credential,
+                            peer_capable,
+                        ) {
                             Ok(snap) => {
                                 if snap.revision != rev {
                                     rev = snap.revision;
@@ -1464,39 +1560,62 @@ impl Api {
                             }
                         }
                     }
-                    if !refresh {
-                        if let Ok(Some(_)) =
-                            tokio::time::timeout(Duration::from_millis(wait_ms), sub.rx.recv())
-                                .await
-                        {
-                            let _ = self.store.take_pending_refresh(&body.node_id);
-                            match self.store.snapshot(&body.node_id, &body.credential) {
-                                Ok(snap) => {
-                                    rev = snap.revision;
-                                    refresh = true;
-                                }
-                                Err(StoreError::Auth) => {
-                                    return auth_rejected(&self.auth_fails, &ip)
-                                }
-                                Err(StoreError::Invalid(_)) => {
-                                    return failure_response(StatusCode::BAD_REQUEST, true)
-                                }
-                                Err(_) => {
-                                    return failure_response(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        true,
-                                    )
+                    let should_short_circuit = node_supports_telemetry
+                        && effective_wait_ms > 3_000
+                        && self.stream_hub.has_subscribers();
+                    if !refresh && !should_short_circuit {
+                        let sleep_fut =
+                            tokio::time::sleep(Duration::from_millis(effective_wait_ms));
+                        tokio::pin!(sleep_fut);
+                        tokio::select! {
+                            _ = &mut sleep_fut => {}
+                            msg = sub.rx.recv() => {
+                                if msg.is_some() {
+                                    let _ = self.store.take_pending_refresh(&body.node_id);
+                                    match self.store.snapshot_for_pull(
+                                        &body.node_id,
+                                        &body.credential,
+                                        peer_capable,
+                                    ) {
+                                        Ok(snap) => {
+                                            rev = snap.revision;
+                                            refresh = true;
+                                        }
+                                        Err(StoreError::Auth) => {
+                                            return auth_rejected(&self.auth_fails, &ip)
+                                        }
+                                        Err(StoreError::Invalid(_)) => {
+                                            return failure_response(StatusCode::BAD_REQUEST, true)
+                                        }
+                                        Err(_) => {
+                                            return failure_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                true,
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                            _ = wake_rx.changed(), if node_supports_telemetry && effective_wait_ms > 3_000 => {}
                         }
                     }
                 }
 
+                let report_interval_ms = if node_supports_telemetry {
+                    if self.stream_hub.has_subscribers() {
+                        3_000
+                    } else {
+                        15_000
+                    }
+                } else {
+                    0
+                };
                 json_response(
                     StatusCode::OK,
                     &EventsResponse {
                         revision: rev,
                         refresh,
+                        report_interval_ms,
                     },
                     true,
                 )
@@ -1506,7 +1625,7 @@ impl Api {
     }
 
     fn serve_sse(&self, raw_query: &str, version: axum::http::Version) -> Response<Body> {
-        {
+        let became_first = {
             let mut active = self.stream_hub.active_subs.lock();
             if *active >= MAX_STREAM_SUBS {
                 return Response::builder()
@@ -1515,10 +1634,16 @@ impl Api {
                     .unwrap();
             }
             *active += 1;
-        }
+            *active == 1
+        };
         let guard = SubGuard {
             hub: Arc::clone(&self.stream_hub),
         };
+        if became_first {
+            if let Some(ref hook) = self.stream_hub.on_first_sub {
+                hook();
+            }
+        }
         let params = parse_query(raw_query);
         let filter_types: Option< Vec<String> > = params.get("types").and_then(|s| {
             let v: Vec<String> = s
@@ -1712,6 +1837,20 @@ impl Api {
                         Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
                     };
                 }
+                if *method == Method::GET && p.len() == 2 {
+                    return match self.store.reported_nodes() {
+                        Ok(nodes) => match nodes.into_iter().find(|n| n.node.id == id) {
+                            Some(mut node) => {
+                                if role != ROLE_ADMIN {
+                                    node = redact_reported(node);
+                                }
+                                json_response(StatusCode::OK, &node, true)
+                            }
+                            None => failure_response(StatusCode::NOT_FOUND, true),
+                        },
+                        Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
+                    };
+                }
                 if (*method == Method::POST && p.len() == 1)
                     || (*method == Method::PUT && p.len() == 2)
                 {
@@ -1760,6 +1899,11 @@ impl Api {
                             self.log_mgmt("nodes", method.as_str(), &latest.node.id);
                             json_response(StatusCode::OK, &latest, true)
                         }
+                        Err(StoreError::Invalid(msg)) if !msg.is_empty() => json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": msg }),
+                            true,
+                        ),
                         Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
                     };
                 }
@@ -1855,7 +1999,7 @@ impl Api {
                     return self.serve_join(req, id).await;
                 }
                 if *method == Method::POST && p.len() == 3 && p[2] == "offline" {
-                    return self.serve_offline_export(req, id).await;
+                    return self.serve_offline_export(req, raw_query, id).await;
                 }
                 if *method == Method::DELETE && p.len() == 3 && p[2] == "enroll" {
                     return match self.store.revoke_enroll_token(id) {
@@ -1926,26 +2070,25 @@ impl Api {
                         Err(resp) => return resp,
                     };
                     m.id = id.to_string();
-                    let srv_id = m.server_id.clone();
-                    let cli_id = m.client_id.clone();
                     let mut hb_rx = self.store.subscribe_heartbeat();
-                    let wait_srv = self.store.has_active_listener(&srv_id);
-                    let wait_cli = self.store.has_active_listener(&cli_id);
+                    let mut pending_wait: std::collections::HashSet<String> = m
+                        .involved_node_ids()
+                        .into_iter()
+                        .filter(|nid| self.store.has_active_listener(nid))
+                        .collect();
                     return match self.store.save_mapping(m) {
                         Ok(mut saved) => {
-                            if wait_srv || wait_cli {
+                            for nid in saved.involved_node_ids() {
+                                if self.store.has_active_listener(&nid) {
+                                    pending_wait.insert(nid);
+                                }
+                            }
+                            if !pending_wait.is_empty() {
                                 let _ = tokio::time::timeout(Duration::from_millis(120), async {
-                                    let mut got_srv = !wait_srv;
-                                    let mut got_cli = !wait_cli;
-                                    while !(got_srv && got_cli) {
+                                    while !pending_wait.is_empty() {
                                         match hb_rx.recv().await {
                                             Ok(nid) => {
-                                                if nid == srv_id {
-                                                    got_srv = true;
-                                                }
-                                                if nid == cli_id {
-                                                    got_cli = true;
-                                                }
+                                                pending_wait.remove(&nid);
                                             }
                                             Err(_) => break,
                                         }
@@ -1957,6 +2100,11 @@ impl Api {
                             self.log_mgmt("mappings", method.as_str(), &saved.id);
                             json_response(StatusCode::OK, &saved, true)
                         }
+                        Err(StoreError::Invalid(msg)) if !msg.is_empty() => json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": msg }),
+                            true,
+                        ),
                         Err(_) => failure_response(StatusCode::BAD_REQUEST, true),
                     };
                 }
@@ -2101,9 +2249,14 @@ impl Api {
                 break;
             }
         }
-        if node_role != "client" && node_role != "server" {
+        if !Node::is_valid_role(&node_role) {
             return failure_response(StatusCode::BAD_REQUEST, true);
         }
+        let cli_subcmd = if node_role == crate::model::ROLE_PEER {
+            "node"
+        } else {
+            node_role.as_str()
+        };
         let ttl_dur = Duration::from_secs(input.ttl_seconds as u64);
         let token = if input.reset_credential {
             match self.store.reset_credential_and_enroll(id, ttl_dur) {
@@ -2137,7 +2290,7 @@ impl Api {
         let mut hasher = Sha256::new();
         hasher.update(id.as_bytes());
         let digest = hasher.finalize();
-        let app = format!("veilink-{}-{}", node_role, hex::encode(&digest[..16]));
+        let app = format!("veilink-{}-{}", cli_subcmd, hex::encode(&digest[..16]));
         let root = format!("/opt/docker/{}", app);
         let cfg_dir = format!("{}/config", root);
         let data_dir = format!("{}/data", root);
@@ -2154,14 +2307,14 @@ impl Api {
             "docker run -itd --restart unless-stopped --name {}",
             shell_quote(&app)
         );
-        if node_role == "server" {
+        if node_role == "server" || node_role == crate::model::ROLE_PEER {
             command.push_str(" --net host");
         }
         command.push_str(&format!(
             " -v {} -v {} -e TZ=Asia/Shanghai ghcr.io/aurorax-neo/veilink:latest {}",
             shell_quote(&format!("{}:/config:ro", cfg_dir)),
             shell_quote(&format!("{}:/data", data_dir)),
-            node_role
+            cli_subcmd
         ));
         for (flag, value) in [
             ("-master-addr", address.as_str()),
@@ -2177,7 +2330,7 @@ impl Api {
         let offline_command = format!("{} -bootstrap-state {}", command, shell_quote(&bootstrap_state));
         let mut binary_command = format!(
             "veilink {} -master-addr {} -node-id {} -enroll-token {} -state-dir '/var/lib/veilink'",
-            node_role,
+            cli_subcmd,
             shell_quote(&address),
             shell_quote(id),
             shell_quote(&token),
@@ -2188,7 +2341,7 @@ impl Api {
         }
         let mut offline_binary_command = format!(
             "veilink {} -master-addr {} -node-id {} -enroll-token {} -state-dir '/data/state'",
-            node_role,
+            cli_subcmd,
             shell_quote(&address),
             shell_quote(id),
             shell_quote(&token),
@@ -2230,11 +2383,17 @@ impl Api {
         )
     }
 
-    async fn serve_offline_export(&self, req: Request<Body>, id: &str) -> Response<Body> {
+    async fn serve_offline_export(
+        &self,
+        req: Request<Body>,
+        raw_query: &str,
+        id: &str,
+    ) -> Response<Body> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct EmptyObj {}
 
+        let force_peer = request_is_peer_capable(&req, raw_query);
         let bytes = match axum::body::to_bytes(req.into_body(), 64 << 10).await {
             Ok(b) => b,
             Err(_) => return failure_response(StatusCode::BAD_REQUEST, true),
@@ -2246,11 +2405,17 @@ impl Api {
             }
         }
 
-        let (snapshot, changed) = match self.store.export_offline_snapshot(id) {
+        let (snapshot, changed) = match self.store.export_offline_snapshot_with_cap(id, force_peer)
+        {
             Ok(v) => v,
             Err(_) => return failure_response(StatusCode::BAD_REQUEST, true),
         };
         let node_role = snapshot.node.role.clone();
+        let cli_subcmd = if node_role == crate::model::ROLE_PEER {
+            "node"
+        } else {
+            node_role.as_str()
+        };
         let disk_state = crate::node::DiskState {
             node_id: id.to_string(),
             master: "offline".to_string(),
@@ -2268,7 +2433,7 @@ impl Api {
         hasher.update(id.as_bytes());
         let digest = hasher.finalize();
         let short_hex = hex::encode(&digest[..16]);
-        let app = format!("veilink-{}-{}", node_role, short_hex);
+        let app = format!("veilink-{}-{}", cli_subcmd, short_hex);
         let root = format!("/opt/docker/{}", app);
         let cfg_dir = format!("{}/config", root);
         let data_dir = format!("{}/data", root);
@@ -2286,32 +2451,32 @@ impl Api {
             "docker run -itd --restart unless-stopped --name {}",
             shell_quote(&app)
         );
-        if node_role == "server" {
+        if node_role == "server" || node_role == crate::model::ROLE_PEER {
             docker_base.push_str(" --net host");
         }
         docker_base.push_str(&format!(
             " -v {} -v {} -e TZ=Asia/Shanghai ghcr.io/aurorax-neo/veilink:latest {} -master-addr 'offline' -node-id {} -state-dir '/data/state'",
             shell_quote(&format!("{}:/config:ro", cfg_dir)),
             shell_quote(&format!("{}:/data", data_dir)),
-            node_role,
+            cli_subcmd,
             shell_quote(id),
         ));
         let command = format!("{} -offline-state {}", docker_base, shell_quote(&offline_state));
         let file_command = format!("{} -offline-state '/config/offline-state.json'", docker_base);
         let binary_command = format!(
             "veilink {} -master-addr 'offline' -node-id {} -state-dir '/var/lib/veilink' -offline-state '/etc/veilink/offline-state.json'",
-            node_role,
+            cli_subcmd,
             shell_quote(id),
         );
         let inline_binary_command = format!(
             "veilink {} -master-addr 'offline' -node-id {} -state-dir '/var/lib/veilink' -offline-state {}",
-            node_role,
+            cli_subcmd,
             shell_quote(id),
             shell_quote(&offline_state),
         );
         let filename = format!(
             "veilink-{}-{}-r{}.json",
-            node_role,
+            cli_subcmd,
             &short_hex[..8],
             snapshot.revision
         );
@@ -2404,7 +2569,7 @@ async fn serve_generate(req: Request<Body>) -> Response<Body> {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if input.role != "server"
+    if (input.role != "server" && input.role != crate::model::ROLE_PEER)
         || (input.kind != "vless" && (!input.mode.is_empty() || !input.authentication.is_empty()))
         || (input.kind != "certificate" && (!input.host.is_empty() || input.ttl_days.is_some()))
     {
@@ -2713,6 +2878,7 @@ fn redact_tunnel(mut t: LocalTLS) -> LocalTLS {
     t.reality.private_key.clear();
     t.reality.mldsa65_seed.clear();
     t.hysteria2.password.clear();
+    t.hysteria2.obfs.clear();
     t.tsubasa.password.clear();
     t
 }
@@ -2798,6 +2964,20 @@ fn percent_decode_segment(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn request_is_peer_capable(req: &Request<Body>, raw_query: &str) -> bool {
+    if req
+        .headers()
+        .get("X-Veilink-Peer")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+    {
+        return true;
+    }
+    parse_query(raw_query)
+        .get("peer")
+        .is_some_and(|v| v == "1")
 }
 
 fn parse_query(raw: &str) -> HashMap<String, String> {
@@ -3926,5 +4106,1211 @@ mod tests {
         assert!(redacted.tsubasa.password.is_empty());
         assert_eq!(redacted.tsubasa.look_domain, "cloudflare.com");
         assert_eq!(redacted.tsubasa.port_count, 4);
+    }
+
+    #[tokio::test]
+    async fn viewer_subscription_wakes_long_poll_within_200ms_and_switches_cadence_to_3s() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use crate::sysmetrics::{HostFacts, HostMetrics};
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = dir.path().join("viewer.db").to_string_lossy().into_owned();
+            let key = dir.path().join("viewer.key").to_string_lossy().into_owned();
+            let store = Arc::new(Store::open(&db, &key).unwrap());
+            let api = Api::new(
+                Arc::clone(&store),
+                true,
+                None,
+                WebPersistConfig {
+                    db_path: db,
+                    html_dir: String::new(),
+                },
+            );
+
+            let secret = api.auth_store.current_install_secret().unwrap();
+            let setup_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/auth/setup")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "install_secret": secret,
+                                "email": "admin@veilink.io",
+                                "password": "StrongPassword123!"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(setup_resp.status(), StatusCode::CREATED);
+            let setup_body = axum::body::to_bytes(setup_resp.into_body(), 4096)
+                .await
+                .unwrap();
+            let setup_json: serde_json::Value = serde_json::from_slice(&setup_body).unwrap();
+            let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+            let node = store
+                .save_node(Node {
+                    name: "viewer-cli".to_string(),
+                    role: "client".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let tok = store
+                .enroll_token(&node.id, Duration::from_secs(300))
+                .unwrap();
+            let cred = store.enroll(&node.id, &tok).unwrap();
+
+            assert!(!api.stream_hub.has_subscribers());
+
+            // 1. Initial telemetry report with 0 viewers -> report_interval_ms == 15_000
+            let mut req1 = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/control/events")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&EventsRequest {
+                        node_id: node.id.clone(),
+                        credential: cred.clone(),
+                        applied_revision: node.desired_revision,
+                        host_facts: Some(HostFacts {
+                            hostname: "viewer-cli-host".to_string(),
+                            os: "Ubuntu 24.04".to_string(),
+                            arch: "x86_64".to_string(),
+                            cpu_cores: 2,
+                            mem_total: 4 * 1024 * 1024 * 1024,
+                            ..Default::default()
+                        }),
+                        host_metrics: Some(HostMetrics {
+                            boot_id: "boot-v/1111222233334444".to_string(),
+                            uptime: 120,
+                            cpu: 12.5,
+                            mem_used: 1024 * 1024 * 1024,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            req1.extensions_mut().insert(ConnectInfo(
+                "[::ffff:198.51.100.44]:54321".parse::<SocketAddr>().unwrap(),
+            ));
+            let resp1 = api.handle(req1).await;
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let ev1: EventsResponse = serde_json::from_slice(
+                &axum::body::to_bytes(resp1.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ev1.report_interval_ms, 15_000);
+
+            // Verify GET /api/v1/nodes and GET /api/v1/nodes/{id} return enriched telemetry
+            for uri in ["/api/v1/nodes".to_string(), format!("/api/v1/nodes/{}", node.id)] {
+                let get_resp = api
+                    .handle(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(&uri)
+                            .header(header::AUTHORIZATION, &auth_hdr)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await;
+                assert_eq!(get_resp.status(), StatusCode::OK, "GET {uri} must succeed");
+                let val: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(get_resp.into_body(), 16384)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let item = if val.is_array() {
+                    val.as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|n| n["id"] == node.id)
+                        .unwrap()
+                        .clone()
+                } else {
+                    val
+                };
+                assert_eq!(item["telemetry"]["facts"]["hostname"], "viewer-cli-host");
+                assert_eq!(item["telemetry"]["exit_ipv4"], "198.51.100.44");
+            }
+
+            // 2. Park node in a 15s idle long-poll (advertising telemetry=1 capability)
+            let api_poll = api.clone();
+            let node_id_poll = node.id.clone();
+            let cred_poll = cred.clone();
+            let rev_poll = node.desired_revision;
+            let poll_task = tokio::spawn(async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/control/events?telemetry=1&wait_ms=15000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&EventsRequest {
+                            node_id: node_id_poll,
+                            credential: cred_poll,
+                            applied_revision: rev_poll,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let resp = api_poll.handle(req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<EventsResponse>(
+                    &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap()
+            });
+
+            // Wait until the long-poll listener is registered in Store
+            for _ in 0..40 {
+                if store.has_active_listener(&node.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(store.has_active_listener(&node.id));
+
+            // 3. Browser viewer subscribes to GET /api/v1/stream -> must wake long-poll in < 200ms!
+            let wake_started = Instant::now();
+            let sse_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/v1/stream")
+                        .header(header::AUTHORIZATION, &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(sse_resp.status(), StatusCode::OK);
+            assert!(api.stream_hub.has_subscribers());
+
+            let woken_ev = tokio::time::timeout(Duration::from_millis(500), poll_task)
+                .await
+                .expect("parked 15s long-poll must wake when SSE viewer subscribes")
+                .unwrap();
+            let wake_elapsed = wake_started.elapsed();
+            assert!(
+                wake_elapsed < Duration::from_millis(200),
+                "viewer wakeup took {:?}, expected < 200ms",
+                wake_elapsed
+            );
+            assert_eq!(woken_ev.report_interval_ms, 3_000);
+
+            // 4. Delta metrics report (> 450ms after initial report) publishes SSE "telemetry" event with sticky facts
+            tokio::time::sleep(Duration::from_millis(460)).await;
+            let mut sse_stream = sse_resp.into_body().into_data_stream();
+            // Consume initial hello event
+            let hello_chunk = sse_stream.next().await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&hello_chunk).contains("event: hello"));
+
+            let delta_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/control/events")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&EventsRequest {
+                                node_id: node.id.clone(),
+                                credential: cred.clone(),
+                                applied_revision: node.desired_revision,
+                                host_facts: None,
+                                host_metrics: Some(HostMetrics {
+                                    boot_id: "boot-v/1111222233334444".to_string(),
+                                    uptime: 125,
+                                    cpu: 37.25,
+                                    mem_used: 2 * 1024 * 1024 * 1024,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(delta_resp.status(), StatusCode::OK);
+
+            let telem_chunk = sse_stream.next().await.unwrap().unwrap();
+            let telem_text = String::from_utf8_lossy(&telem_chunk);
+            assert!(
+                telem_text.starts_with("event: telemetry\ndata: "),
+                "expected telemetry SSE event, got: {telem_text}"
+            );
+            let json_line = telem_text
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_str(json_line).unwrap();
+            assert_eq!(payload["node_id"], node.id);
+            assert_eq!(payload["telemetry"]["facts"]["hostname"], "viewer-cli-host");
+            assert_eq!(payload["telemetry"]["metrics"]["cpu"], 37.25);
+
+            // 5. Dropping the last SSE stream reverts has_subscribers() to false and cadence back to 15_000ms
+            drop(sse_stream);
+            assert!(!api.stream_hub.has_subscribers());
+
+            let revert_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/control/events?telemetry=1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&EventsRequest {
+                                node_id: node.id.clone(),
+                                credential: cred,
+                                applied_revision: node.desired_revision,
+                                ..Default::default()
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            let revert_ev: EventsResponse = serde_json::from_slice(
+                &axum::body::to_bytes(revert_resp.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(revert_ev.report_interval_ms, 15_000);
+        })
+        .await
+        .expect("viewer_subscription test timed out");
+    }
+
+    #[tokio::test]
+    async fn old_node_without_telemetry_capability_receives_strict_legacy_events_response_even_with_active_viewers() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            #[derive(Debug, Deserialize, PartialEq, Eq)]
+            #[serde(deny_unknown_fields)]
+            struct LegacyStrictEventsResponse {
+                #[serde(default)]
+                revision: i64,
+                #[serde(default)]
+                refresh: bool,
+            }
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = dir.path().join("legacy_node.db").to_string_lossy().into_owned();
+            let key = dir.path().join("legacy_node.key").to_string_lossy().into_owned();
+            let store = Arc::new(Store::open(&db, &key).unwrap());
+            let api = Api::new(
+                Arc::clone(&store),
+                true,
+                None,
+                WebPersistConfig {
+                    db_path: db,
+                    html_dir: String::new(),
+                },
+            );
+
+            let secret = api.auth_store.current_install_secret().unwrap();
+            let setup_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/auth/setup")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "install_secret": secret,
+                                "email": "admin@veilink.io",
+                                "password": "StrongPassword123!"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(setup_resp.status(), StatusCode::CREATED);
+            let setup_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(setup_resp.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+            let old_node = store
+                .save_node(Node {
+                    name: "old-cli".to_string(),
+                    role: "client".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let tok = store
+                .enroll_token(&old_node.id, Duration::from_secs(300))
+                .unwrap();
+            let cred = store.enroll(&old_node.id, &tok).unwrap();
+
+            // 1. Old Node Beat 1 (no telemetry=1 query, no X-Veilink-Telemetry header, no telemetry fields)
+            //    must deserialize cleanly into #[serde(deny_unknown_fields)] LegacyStrictEventsResponse.
+            let beat1 = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(PATH_EVENTS)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "node_id": old_node.id,
+                                "credential": cred,
+                                "applied_revision": old_node.desired_revision,
+                                "software_version": "0.8.2",
+                                "software_commit": "deadbeef"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(beat1.status(), StatusCode::OK);
+            let beat1_bytes = axum::body::to_bytes(beat1.into_body(), 4096).await.unwrap();
+            let parsed1: LegacyStrictEventsResponse = serde_json::from_slice(&beat1_bytes)
+                .expect("Old Node with #[serde(deny_unknown_fields)] EventsResponse must parse Beat 1");
+            assert_eq!(parsed1.revision, old_node.desired_revision);
+            assert!(!parsed1.refresh);
+
+            // 2. Park Old Node in a 5000ms (> 3000ms) long-poll without telemetry capability
+            let api_poll = api.clone();
+            let old_id_poll = old_node.id.clone();
+            let cred_poll = cred.clone();
+            let rev_poll = old_node.desired_revision;
+            let old_poll_task = tokio::spawn(async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{}?wait_ms=5000", PATH_EVENTS))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "node_id": old_id_poll,
+                            "credential": cred_poll,
+                            "applied_revision": rev_poll
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let resp = api_poll.handle(req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<LegacyStrictEventsResponse>(&bytes)
+                    .expect("Old Node long-poll response must omit report_interval_ms")
+            });
+
+            for _ in 0..40 {
+                if store.has_active_listener(&old_node.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(store.has_active_listener(&old_node.id));
+
+            // 3. Connect an active SSE viewer (0 -> 1 transition): Old Node must NOT wake early on viewer changes,
+            //    and direct Old Node requests while viewers are active must still omit report_interval_ms!
+            let sse_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/v1/stream")
+                        .header(header::AUTHORIZATION, &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(sse_resp.status(), StatusCode::OK);
+            assert!(api.stream_hub.has_subscribers());
+
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            assert!(
+                !old_poll_task.is_finished(),
+                "Old Node long-poll must not be short-circuited by SSE viewer wakeup"
+            );
+
+            let beat_while_subscribed = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(PATH_EVENTS)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "node_id": old_node.id,
+                                "credential": cred,
+                                "applied_revision": old_node.desired_revision
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(beat_while_subscribed.status(), StatusCode::OK);
+            let sub_bytes = axum::body::to_bytes(beat_while_subscribed.into_body(), 4096)
+                .await
+                .unwrap();
+            let parsed_sub: LegacyStrictEventsResponse = serde_json::from_slice(&sub_bytes)
+                .expect("Old Node response must omit report_interval_ms even when StreamHub has subscribers");
+            assert_eq!(parsed_sub.revision, old_node.desired_revision);
+
+            // 4. Explicit refresh still wakes Old Node cleanly and omits report_interval_ms
+            assert!(store.request_refresh(&old_node.id).unwrap());
+            let woken_old = tokio::time::timeout(Duration::from_secs(1), old_poll_task)
+                .await
+                .expect("request_refresh must wake Old Node")
+                .unwrap();
+            assert!(woken_old.refresh);
+
+            // 5. Header signal X-Veilink-Telemetry: 1 also advertises capability and receives 3000ms cadence
+            let hdr_cap_resp = api
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(PATH_EVENTS)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("X-Veilink-Telemetry", "1")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "node_id": old_node.id,
+                                "credential": cred,
+                                "applied_revision": old_node.desired_revision
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            let hdr_ev: EventsResponse = serde_json::from_slice(
+                &axum::body::to_bytes(hdr_cap_resp.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(hdr_ev.report_interval_ms, 3_000);
+            drop(sse_resp);
+        })
+        .await
+        .expect("old_node strict legacy response test timed out");
+    }
+
+    #[tokio::test]
+    async fn peer_control_pull_events_gating_and_node_cli_commands() {
+        use crate::model::{Reality, RouteHopSpec, TunnelEntry, ROLE_PEER};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("peer_http.db").to_string_lossy().into_owned();
+        let key = dir.path().join("peer_http.key").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db, &key).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db,
+                html_dir: String::new(),
+            },
+        );
+
+        let secret = api.auth_store.current_install_secret().unwrap();
+        let setup_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "install_secret": secret,
+                            "email": "admin@veilink.io",
+                            "password": "StrongPassword123!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(setup_resp.status(), StatusCode::CREATED);
+        let setup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(setup_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+        // 1) /api/v1/nodes/generate accepts role: "peer"
+        let gen_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/nodes/generate")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "role": "peer",
+                            "kind": "reality"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(gen_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let priv_k = gen_json["private_key"].as_str().unwrap().to_string();
+
+        // 2) Create online peer node + offline peer node and verify join & offline emit `veilink node`
+        let online_peer = store
+            .save_node(Node {
+                name: "online-peer-relay".to_string(),
+                role: ROLE_PEER.to_string(),
+                address: "198.51.100.77".to_string(),
+                port: 24448,
+                tunnels: vec![TunnelEntry {
+                    id: "primary".to_string(),
+                    name: "REALITY".to_string(),
+                    enabled: true,
+                    tunnel: LocalTLS {
+                        protocol: "vless".to_string(),
+                        listen_host: "0.0.0.0".to_string(),
+                        listen_port: 24448,
+                        reality: Reality {
+                            dest: "www.microsoft.com:443".to_string(),
+                            private_key: priv_k,
+                            short_ids: "01020304".to_string(),
+                            server_names: "www.microsoft.com".to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let offline_peer = store
+            .save_node(Node {
+                name: "offline-peer-edge".to_string(),
+                role: ROLE_PEER.to_string(),
+                mode: "offline".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let join_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/nodes/{}/join", online_peer.id))
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"master_url":"https://hub.veilink.io:8443"}"#))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(join_resp.status(), StatusCode::OK);
+        let join_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(join_resp.into_body(), 64 << 10).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            join_json["binary_command"]
+                .as_str()
+                .unwrap()
+                .starts_with("veilink node -master-addr "),
+            "join binary_command must use `veilink node`, got: {}",
+            join_json["binary_command"]
+        );
+        assert!(
+            join_json["command"]
+                .as_str()
+                .unwrap()
+                .contains("ghcr.io/aurorax-neo/veilink:latest node "),
+            "join docker command must use `node` subcommand, got: {}",
+            join_json["command"]
+        );
+
+        let off_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/nodes/{}/offline", offline_peer.id))
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(off_resp.status(), StatusCode::OK);
+        let off_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(off_resp.into_body(), 64 << 10).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            off_json["binary_command"]
+                .as_str()
+                .unwrap()
+                .starts_with("veilink node -master-addr 'offline'"),
+            "offline binary_command must use `veilink node`, got: {}",
+            off_json["binary_command"]
+        );
+
+        // 3) Control plane gating on PATH_PULL and PATH_EVENTS
+        let legacy_cli = store
+            .save_node(Node {
+                name: "legacy-cli-http".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let cli_tok = store
+            .enroll_token(&legacy_cli.id, Duration::from_secs(300))
+            .unwrap();
+        let cli_cred = store.enroll(&legacy_cli.id, &cli_tok).unwrap();
+
+        let fwd_map = store
+            .save_mapping(Mapping {
+                name: "http-fwd".to_string(),
+                ingress_node_id: legacy_cli.id.clone(),
+                hops: vec![RouteHopSpec {
+                    next_node_id: online_peer.id.clone(),
+                    dial_mode: "auto".to_string(),
+                    ..Default::default()
+                }],
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 29080,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 80,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!store.is_node_peer_capable(&legacy_cli.id));
+
+        // Unauthenticated ?peer=1 MUST NOT poison peer_capable_nodes!
+        let bad_pull = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_PULL}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: legacy_cli.id.clone(),
+                            credential: "wrong-cred".to_string(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad_pull.status(), StatusCode::UNAUTHORIZED);
+        assert!(!store.is_node_peer_capable(&legacy_cli.id));
+
+        // Authenticated pull WITHOUT peer flag -> legacy-safe snapshot (0 forward mappings)
+        let pull_legacy = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(PATH_PULL)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: legacy_cli.id.clone(),
+                            credential: cli_cred.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(pull_legacy.status(), StatusCode::OK);
+        let snap_legacy: crate::model::Snapshot = serde_json::from_slice(
+            &axum::body::to_bytes(pull_legacy.into_body(), 64 << 10).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snap_legacy.node.role, "client");
+        assert!(snap_legacy.mappings.is_empty());
+        assert!(!store.is_node_peer_capable(&legacy_cli.id));
+
+        // Authenticated events WITH X-Veilink-Peer: 1 -> marks peer-capable
+        let ev_peer = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(PATH_EVENTS)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-Veilink-Peer", "1")
+                    .body(Body::from(
+                        serde_json::to_vec(&EventsRequest {
+                            node_id: legacy_cli.id.clone(),
+                            credential: cli_cred.clone(),
+                            applied_revision: snap_legacy.revision,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(ev_peer.status(), StatusCode::OK);
+        assert!(store.is_node_peer_capable(&legacy_cli.id));
+
+        // Authenticated pull WITH ?peer=1 -> delivers full peer snapshot including forward mapping
+        let pull_peer = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_PULL}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: legacy_cli.id.clone(),
+                            credential: cli_cred,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(pull_peer.status(), StatusCode::OK);
+        let snap_peer: crate::model::Snapshot = serde_json::from_slice(
+            &axum::body::to_bytes(pull_peer.into_body(), 64 << 10).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snap_peer.mappings.len(), 1);
+        assert_eq!(snap_peer.mappings[0].id, fwd_map.id);
+    }
+
+    #[tokio::test]
+    async fn peer_capability_transition_bumps_revision_before_pull_and_publishes_sse() {
+        use crate::model::{Reality, RouteHopSpec, TunnelEntry, ROLE_PEER};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("peer_rev_bump.db").to_string_lossy().into_owned();
+        let key = dir.path().join("peer_rev_bump.key").to_string_lossy().into_owned();
+        let store = Arc::new(Store::open(&db, &key).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db,
+                html_dir: String::new(),
+            },
+        );
+
+        let (priv_k, _) = tunnel::generate_x25519().unwrap();
+        let relay = store
+            .save_node(Node {
+                name: "relay-srv".to_string(),
+                role: ROLE_PEER.to_string(),
+                address: "198.51.100.88".to_string(),
+                port: 24488,
+                tunnels: vec![TunnelEntry {
+                    id: "primary".to_string(),
+                    name: "REALITY".to_string(),
+                    enabled: true,
+                    tunnel: LocalTLS {
+                        protocol: "vless".to_string(),
+                        listen_host: "0.0.0.0".to_string(),
+                        listen_port: 24488,
+                        reality: Reality {
+                            dest: "www.microsoft.com:443".to_string(),
+                            private_key: priv_k,
+                            short_ids: "01020304".to_string(),
+                            server_names: "www.microsoft.com".to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Case A: First peer-capable contact happens via PATH_PULL?peer=1 (like veilink node startup `first = true`)
+        let cli_pull_first = store
+            .save_node(Node {
+                name: "legacy-cli-pull-first".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let tok_a = store
+            .enroll_token(&cli_pull_first.id, Duration::from_secs(300))
+            .unwrap();
+        let cred_a = store.enroll(&cli_pull_first.id, &tok_a).unwrap();
+
+        let fwd_a = store
+            .save_mapping(Mapping {
+                name: "fwd-pull-first".to_string(),
+                ingress_node_id: cli_pull_first.id.clone(),
+                hops: vec![RouteHopSpec {
+                    next_node_id: relay.id.clone(),
+                    dial_mode: "forward".to_string(),
+                    ..Default::default()
+                }],
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 29181,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 80,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Legacy pull at revision R
+        let legacy_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(PATH_PULL)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: cli_pull_first.id.clone(),
+                            credential: cred_a.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_snap: crate::model::Snapshot = serde_json::from_slice(
+            &axum::body::to_bytes(legacy_resp.into_body(), 64 << 10)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let r_before = legacy_snap.revision;
+        assert!(legacy_snap.mappings.is_empty());
+
+        // Unauthenticated ?peer=1 MUST return 401 and MUST NOT bump revision or emit SSE
+        let mut sse_rx = api.stream_hub.tx.subscribe();
+        let unauth_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_PULL}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: cli_pull_first.id.clone(),
+                            credential: "bad-cred".to_string(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!store.is_node_peer_capable(&cli_pull_first.id));
+        let node_after_unauth = store
+            .nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == cli_pull_first.id)
+            .unwrap();
+        assert_eq!(node_after_unauth.desired_revision, r_before);
+        assert!(sse_rx.try_recv().is_err());
+
+        // Authenticated first-time PATH_PULL?peer=1 MUST bump desired_revision BEFORE building Snapshot
+        // AND publish "node", "tunnel", and "stats" SSE events!
+        let peer_pull_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_PULL}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: cli_pull_first.id.clone(),
+                            credential: cred_a.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(peer_pull_resp.status(), StatusCode::OK);
+        let peer_snap: crate::model::Snapshot = serde_json::from_slice(
+            &axum::body::to_bytes(peer_pull_resp.into_body(), 64 << 10)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            peer_snap.revision > r_before,
+            "first authenticated PATH_PULL?peer=1 must bump snapshot revision > {r_before}, got {}",
+            peer_snap.revision
+        );
+        assert_eq!(peer_snap.mappings.len(), 1);
+        assert_eq!(peer_snap.mappings[0].id, fwd_a.id);
+
+        let mut pull_events = Vec::new();
+        while let Ok(ev) = sse_rx.try_recv() {
+            pull_events.push(ev.event_type);
+        }
+        assert!(pull_events.iter().any(|e| e == "node"), "expected SSE 'node', got {pull_events:?}");
+        assert!(pull_events.iter().any(|e| e == "tunnel"), "expected SSE 'tunnel', got {pull_events:?}");
+        assert!(pull_events.iter().any(|e| e == "stats"), "expected SSE 'stats', got {pull_events:?}");
+
+        // Subsequent PATH_PULL?peer=1 is idempotent (keeps same revision, emits zero SSE)
+        let peer_pull_again = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_PULL}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&PullRequest {
+                            node_id: cli_pull_first.id.clone(),
+                            credential: cred_a,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        let peer_snap_again: crate::model::Snapshot = serde_json::from_slice(
+            &axum::body::to_bytes(peer_pull_again.into_body(), 64 << 10)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(peer_snap_again.revision, peer_snap.revision);
+        assert!(sse_rx.try_recv().is_err());
+
+        // Case B: First peer-capable contact happens via PATH_EVENTS with applied_revision == R
+        let cli_ev_first = store
+            .save_node(Node {
+                name: "legacy-cli-events-first".to_string(),
+                role: "client".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let tok_b = store
+            .enroll_token(&cli_ev_first.id, Duration::from_secs(300))
+            .unwrap();
+        let cred_b = store.enroll(&cli_ev_first.id, &tok_b).unwrap();
+        let _fwd_b = store
+            .save_mapping(Mapping {
+                name: "fwd-ev-first".to_string(),
+                ingress_node_id: cli_ev_first.id.clone(),
+                hops: vec![RouteHopSpec {
+                    next_node_id: relay.id.clone(),
+                    dial_mode: "forward".to_string(),
+                    ..Default::default()
+                }],
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 29182,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 80,
+                network: "tcp".to_string(),
+                pool: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let r_ev_before = store
+            .snapshot_for_pull(&cli_ev_first.id, &cred_b, false)
+            .unwrap()
+            .revision;
+        // Pre-warm legacy heartbeat so `came_online` / `applied_revision` are already settled
+        store
+            .heartbeat(&cli_ev_first.id, &cred_b, r_ev_before, false)
+            .unwrap();
+        while sse_rx.try_recv().is_ok() {}
+
+        let ev_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PATH_EVENTS}?peer=1"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&EventsRequest {
+                            node_id: cli_ev_first.id.clone(),
+                            credential: cred_b,
+                            applied_revision: r_ev_before,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let parsed_ev: EventsResponse = serde_json::from_slice(
+            &axum::body::to_bytes(ev_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            parsed_ev.revision > r_ev_before,
+            "PATH_EVENTS?peer=1 must return bumped revision > {r_ev_before}, got {}",
+            parsed_ev.revision
+        );
+        assert!(
+            parsed_ev.refresh,
+            "PATH_EVENTS?peer=1 must set refresh = true when revision bumped above applied_revision"
+        );
+        let mut ev_sse = Vec::new();
+        while let Ok(ev) = sse_rx.try_recv() {
+            ev_sse.push(ev.event_type);
+        }
+        assert!(ev_sse.iter().any(|e| e == "node"), "expected SSE 'node', got {ev_sse:?}");
+        assert!(ev_sse.iter().any(|e| e == "tunnel"), "expected SSE 'tunnel', got {ev_sse:?}");
+        assert!(ev_sse.iter().any(|e| e == "stats"), "expected SSE 'stats', got {ev_sse:?}");
+    }
+
+    #[tokio::test]
+    async fn httpapi_surfaces_specific_mapping_validation_error_and_supports_peer_offline_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("http_val_err.db").to_str().unwrap().to_string();
+        let key_path = dir.path().join("http_val_err.key").to_str().unwrap().to_string();
+        let store = Arc::new(Store::open(&db, &key_path).unwrap());
+        let api = Api::new(
+            Arc::clone(&store),
+            true,
+            None,
+            WebPersistConfig {
+                db_path: db,
+                html_dir: String::new(),
+            },
+        );
+        let secret = api.auth_store.current_install_secret().unwrap();
+        let setup_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "install_secret": secret,
+                            "email": "admin@veilink.io",
+                            "password": "StrongPassword123!"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        let setup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(setup_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let auth_hdr = format!("Bearer {}", setup_json["token"].as_str().unwrap());
+
+        let peer_no_inbound_a = store
+            .save_node(Node {
+                name: "dial-only-a".to_string(),
+                role: crate::model::ROLE_PEER.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let peer_no_inbound_b = store
+            .save_node(Node {
+                name: "dial-only-b".to_string(),
+                role: crate::model::ROLE_PEER.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Both peers have zero inbound listeners -> POST /api/v1/mappings must return 400 with specific hop reason, not generic fallback.
+        let bad_map_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/mappings")
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "unroutable-pair",
+                            "ingress_node_id": peer_no_inbound_a.id,
+                            "hops": [{ "next_node_id": peer_no_inbound_b.id, "dial_mode": "auto" }],
+                            "listen_host": "127.0.0.1",
+                            "listen_port": 28801,
+                            "target_host": "127.0.0.1",
+                            "target_port": 80,
+                            "network": "tcp",
+                            "pool": 1,
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad_map_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_map_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_map_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let err_msg = bad_map_json["error"].as_str().unwrap_or("");
+        assert_ne!(
+            err_msg, "invalid request or conflicting resource",
+            "expected specific route validation message, got generic fallback"
+        );
+        assert!(
+            err_msg.contains("inbound") || err_msg.contains("listener") || err_msg.contains("hop"),
+            "unexpected validation error message: {err_msg}"
+        );
+
+        // Legacy offline node with `?peer=1` on `/api/v1/nodes/{id}/offline?peer=1` explicitly upgrades export to `veilink node`
+        let legacy_off = store
+            .save_node(Node {
+                name: "legacy-off-up".to_string(),
+                role: "client".to_string(),
+                mode: "offline".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!store.is_node_peer_capable(&legacy_off.id));
+        let off_up_resp = api
+            .handle(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/nodes/{}/offline?peer=1", legacy_off.id))
+                    .header(header::AUTHORIZATION, &auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(off_up_resp.status(), StatusCode::OK);
+        let off_up_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(off_up_resp.into_body(), 64 << 10).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            off_up_json["binary_command"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("veilink node -master-addr 'offline'"),
+            "expected `?peer=1` offline export to emit `veilink node`, got: {}",
+            off_up_json["binary_command"]
+        );
+        assert!(store.is_node_peer_capable(&legacy_off.id));
     }
 }

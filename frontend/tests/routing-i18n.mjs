@@ -34,15 +34,54 @@ function collectLeafStrings(obj, prefix = '') {
   return out
 }
 
-test('History API router parses clean paths, query params, legacy hash URLs, and unknown fallback', () => {
+test('History API router parses /nodes canonical path, legacy /servers & /clients compatibility redirects, query params, and unknown fallback', () => {
+  const types = loadTs('../src/types.ts')
   const router = loadTs('../src/lib/router.ts')
 
+  assert.ok(types.PAGE_IDS.includes('nodes'), 'PAGE_IDS must include canonical nodes page')
+  assert.ok(!types.PAGE_IDS.includes('servers'), 'PAGE_IDS must not retain legacy servers page')
+  assert.ok(!types.PAGE_IDS.includes('clients'), 'PAGE_IDS must not retain legacy clients page')
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/nodes', '?inspect=node-1', ''))),
+    {
+      state: { page: 'nodes', tab: '', inspect: 'node-1' },
+      normalizedUrl: '/nodes?inspect=node-1',
+      needsReplace: false,
+    },
+  )
+
+  // Legacy /servers and /clients routes redirect cleanly to /nodes with inbound / outbound filter tabs
   assert.deepEqual(
     JSON.parse(JSON.stringify(router.parseRoute('/servers', '?inspect=node-1', ''))),
     {
-      state: { page: 'servers', tab: '', inspect: 'node-1' },
-      normalizedUrl: '/servers?inspect=node-1',
-      needsReplace: false,
+      state: { page: 'nodes', tab: 'inbound', inspect: 'node-1' },
+      normalizedUrl: '/nodes?tab=inbound&inspect=node-1',
+      needsReplace: true,
+    },
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/clients', '', ''))),
+    {
+      state: { page: 'nodes', tab: 'outbound', inspect: '' },
+      normalizedUrl: '/nodes?tab=outbound',
+      needsReplace: true,
+    },
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/', '', '#/servers?create=1'))),
+    {
+      state: { page: 'nodes', tab: 'inbound', inspect: '', create: true },
+      normalizedUrl: '/nodes?tab=inbound&create=1',
+      needsReplace: true,
+    },
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/', '', '#/clients'))),
+    {
+      state: { page: 'nodes', tab: 'outbound', inspect: '' },
+      normalizedUrl: '/nodes?tab=outbound',
+      needsReplace: true,
     },
   )
 
@@ -74,10 +113,20 @@ test('History API router parses clean paths, query params, legacy hash URLs, and
     },
   )
 
-  // Clean URL construction with ?tab= and ?inspect=
+  // Clean URL construction with ?tab=, ?inspect=, and ?create=1
   assert.equal(router.buildRouteUrl('settings', { tab: 'appearance' }), '/settings?tab=appearance')
   assert.equal(router.buildRouteUrl('proxies', { inspect: 'm-1' }), '/proxies?inspect=m-1')
+  assert.equal(router.buildRouteUrl('nodes', { create: true }), '/nodes?create=1')
+  assert.equal(router.buildRouteUrl('nodes', { tab: 'inbound' }), '/nodes?tab=inbound')
   assert.equal(router.buildRouteUrl('about'), '/about')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(router.parseRoute('/proxies', '?create=1', ''))),
+    {
+      state: { page: 'proxies', tab: '', inspect: '', create: true },
+      normalizedUrl: '/proxies?create=1',
+      needsReplace: false,
+    },
+  )
 })
 
 test('Release checker extracts Vite entry asset hash and detects stale version mismatch', () => {
@@ -96,7 +145,27 @@ test('All 7 locales define complete non-empty Dict keys including about, paginat
   const zh = i18n.getDict('zh-CN')
   const en = i18n.getDict('en')
   const requiredKeys = [
+    'pages.nodes.title',
+    'pages.nodes.subtitle',
     'pages.about.title',
+    'nodes.newNode',
+    'nodes.filterInbound',
+    'nodes.filterOutbound',
+    'nodes.pureOutboundBadge',
+    'nodes.enableInboundLabel',
+    'nodes.routeParticipation',
+    'proxies.modeForward',
+    'proxies.modeMultihop',
+    'proxies.modeReverse',
+    'proxies.ingressNode',
+    'proxies.egressNode',
+    'proxies.addRelayHop',
+    'proxies.dialAuto',
+    'proxies.dialForward',
+    'proxies.dialReverse',
+    'proxies.upgradeRequired',
+    'dashboard.onlinePeers',
+    'dashboard.inboundPeers',
     'common.backToDashboard',
     'common.updateAvailable',
     'common.reloadNow',
@@ -117,6 +186,24 @@ test('All 7 locales define complete non-empty Dict keys including about, paginat
     'dashboard.updatedAt',
     'dashboard.metricHelp',
     'dashboard.clearFilter',
+    'telemetry.colLoadSpeed',
+    'telemetry.hostInspector',
+    'telemetry.liveSectionTitle',
+    'telemetry.factsSectionTitle',
+    'telemetry.refreshNow',
+    'telemetry.cpuCardTitle',
+    'telemetry.memCardTitle',
+    'telemetry.swapDisabled',
+    'telemetry.diskCardTitle',
+    'telemetry.netCardTitle',
+    'telemetry.factHostname',
+    'telemetry.factOs',
+    'telemetry.factKernel',
+    'telemetry.factUptime',
+    'telemetry.fleetTitle',
+    'telemetry.fleetAvgCpu',
+    'telemetry.fleetAvgMem',
+    'telemetry.fleetLiveBandwidth',
   ]
 
   const zhLeaves = new Map(collectLeafStrings(zh))
@@ -134,9 +221,13 @@ test('All 7 locales define complete non-empty Dict keys including about, paginat
     }
     // Verify non-English locales actually translate key chrome strings rather than falling back to English verbatim
     if (meta.code !== 'en' && meta.code !== 'zh-CN') {
+      assert.notEqual(dict.pages.nodes.title, en.pages.nodes.title, `${meta.code} pages.nodes.title should be natively translated`)
+      assert.notEqual(dict.proxies.modeForward, en.proxies.modeForward, `${meta.code} proxies.modeForward should be natively translated`)
       assert.notEqual(dict.pages.about.title, en.pages.about.title, `${meta.code} pages.about.title should be natively translated`)
       assert.notEqual(dict.common.backToDashboard, en.common.backToDashboard, `${meta.code} backToDashboard should be natively translated`)
       assert.notEqual(dict.logs.exportLogs, en.logs.exportLogs, `${meta.code} exportLogs should be natively translated`)
+      assert.notEqual(dict.telemetry.liveSectionTitle, en.telemetry.liveSectionTitle, `${meta.code} telemetry.liveSectionTitle should be natively translated`)
+      assert.notEqual(dict.telemetry.fleetTitle, en.telemetry.fleetTitle, `${meta.code} telemetry.fleetTitle should be natively translated`)
     }
   }
 

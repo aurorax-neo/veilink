@@ -110,7 +110,7 @@ export function AccountView() {
             <ShieldCheck size={16} style={{ color: 'var(--accent-strong)' }} />
             <h2>{dict.settings.accountTitle}</h2>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="action-group-end">
             <button type="button" className="btn btn-sm" onClick={() => setRevokeConfirmOpen(true)}>
               注销其它会话
             </button>
@@ -188,7 +188,7 @@ export function AccountView() {
                 />
               </div>
               <InlineAlert message={emailErr} />
-              <div style={{ marginBlockStart: 'auto', paddingBlockStart: 4, display: 'flex', justifyContent: 'flex-end' }}>
+              <div className="form-actions" style={{ marginBlockStart: 'auto', paddingBlockStart: 4 }}>
                 <button type="submit" className={`btn btn-sm btn-primary ${savingEmail ? 'is-loading' : ''}`.trim()} disabled={savingEmail}>
                   <Save size={14} />
                   <span>{savingEmail ? '正在更新…' : '保存新邮箱'}</span>
@@ -263,7 +263,7 @@ export function AccountView() {
                 onChange={setRevokeOthersOnPw}
               />
               <InlineAlert message={pwErr} />
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <div className="form-actions">
                 <button type="submit" className={`btn btn-sm btn-primary ${savingPw ? 'is-loading' : ''}`.trim()} disabled={savingPw}>
                   <Save size={14} />
                   <span>{savingPw ? '正在更新…' : '更新登录密码'}</span>

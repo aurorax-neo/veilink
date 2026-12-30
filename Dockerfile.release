@@ -15,7 +15,7 @@ RUN apk add --no-cache ca-certificates tzdata sqlite su-exec curl \
 ENV TZ=Asia/Shanghai
 
 LABEL org.opencontainers.image.title="veilink" \
-      org.opencontainers.image.description="Veilink master/server/client single binary with embedded web UI" \
+      org.opencontainers.image.description="Veilink master/node/server/client single binary with embedded web UI" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.source="${SOURCE_URL}"

@@ -42,8 +42,12 @@ const MAX_PENDING_FLIGHT_DGRAMS: usize = 8;
 const MAX_PENDING_FLIGHT_RAW_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CLIENT_HS: usize = 4;
 const MAX_CANDIDATE_SERVER_HELLOS: usize = 4;
-const MAX_FLOW_SERVER_CIDS: usize = 16;
-const MAX_FLOW_PROBER_CIDS: usize = 32;
+const PROBE_MAX_CIDS: usize = 4;
+const PROBE_MIN_INITIAL_DGRAM_LEN: usize = 1200;
+const PROBE_MAX_CONSECUTIVE_READ_ERRS: u8 = 16;
+const NOT_OURS_TTL: Duration = Duration::from_secs(10);
+const MAX_NOT_OURS_DCIDS: usize = 4096;
+const FLIGHT_PROFILE_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const PN_LEN: usize = 4;
 const CLIENT_DCID_LEN: usize = 8;
 const SERVER_SCID_LEN: usize = 8;
@@ -112,10 +116,7 @@ const DEFAULT_CLIENT_CAPS: Caps = Caps::CAP_PQ
     .union(Caps::CAP_STREAM)
     .union(Caps::CAP_DATAGRAM)
     .union(Caps::CAP_310)
-    .union(Caps::CAP_BACK)
-    .union(Caps::CAP_312)
-    .union(Caps::CAP_TWO_KEYS)
-    .union(Caps::CAP_ELSEWHERE);
+    .union(Caps::CAP_TWO_KEYS);
 
 const HANDSHAKE_HP_INFO_PREFIX: &[u8] = b"tsubasa handshake hp|";
 const HELLO_TAIL_INFO_PREFIX: &[u8] = b"tsubasa hello tail|";
@@ -475,6 +476,28 @@ fn seal_initial_packet_exact(
     Ok(pkt)
 }
 
+fn seal_initial_packet_sized(
+    keys: &QuicPacketKeys,
+    dcid: &[u8],
+    scid: &[u8],
+    pn: u64,
+    frames: &[u8],
+    target_size: usize,
+) -> Result<Vec<u8>, String> {
+    let pn_len = if pn < 256 { 1 } else if pn < 65536 { 2 } else { 4 };
+    let hdr_len = initial_header_prefix_len_with_pn(dcid.len(), scid.len(), pn_len);
+    let payload_budget = target_size
+        .checked_sub(hdr_len + TAG_SIZE)
+        .ok_or_else(|| "QUIC Initial header exceeds datagram size".to_string())?;
+    if frames.len() > payload_budget {
+        return Err("QUIC Initial payload exceeds target datagram budget".to_string());
+    }
+    let mut plain = Vec::with_capacity(payload_budget);
+    plain.extend_from_slice(frames);
+    plain.resize(payload_budget, 0x00);
+    seal_initial_packet_exact(keys, dcid, scid, pn, pn_len, &plain, target_size)
+}
+
 fn seal_initial_packet(
     keys: &QuicPacketKeys,
     dcid: &[u8],
@@ -482,18 +505,7 @@ fn seal_initial_packet(
     pn: u64,
     frames: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let pn_len = if pn < 256 { 1 } else if pn < 65536 { 2 } else { 4 };
-    let hdr_len = initial_header_prefix_len_with_pn(dcid.len(), scid.len(), pn_len);
-    let payload_budget = QUIC_DATAGRAM_LEN
-        .checked_sub(hdr_len + TAG_SIZE)
-        .ok_or_else(|| "QUIC Initial header exceeds datagram size".to_string())?;
-    if frames.len() > payload_budget {
-        return Err("QUIC Initial payload exceeds 1250B budget".to_string());
-    }
-    let mut plain = Vec::with_capacity(payload_budget);
-    plain.extend_from_slice(frames);
-    plain.resize(payload_budget, 0x00);
-    seal_initial_packet_exact(keys, dcid, scid, pn, pn_len, &plain, QUIC_DATAGRAM_LEN)
+    seal_initial_packet_sized(keys, dcid, scid, pn, frames, QUIC_DATAGRAM_LEN)
 }
 
 struct OpenedInitial {
@@ -945,7 +957,7 @@ fn parse_client_hello(msg: &[u8]) -> Option<ParsedClientHello> {
 
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    if cs_len == 0 || cs_len % 2 != 0 || pos + cs_len + 1 > body.len() {
+    if cs_len == 0 || !cs_len.is_multiple_of(2) || pos + cs_len + 1 > body.len() {
         return None;
     }
     pos += cs_len;
@@ -1143,15 +1155,13 @@ fn parse_server_hello(msg: &[u8], expected_sid: &[u8]) -> Option<ParsedServerHel
                     tls13 = true;
                 }
             }
-            TLS_EXT_KEY_SHARE => {
-                if ext.len() == 4 + HYBRID_SERVER_SHARE_LEN {
-                    let group = u16::from_be_bytes([ext[0], ext[1]]);
-                    let klen = u16::from_be_bytes([ext[2], ext[3]]) as usize;
-                    if group == GROUP_X25519_MLKEM768 && klen == HYBRID_SERVER_SHARE_LEN {
-                        let kem_cipher = ext[4..4 + MLKEM768_CT_LEN].to_vec();
-                        let eph_s: [u8; 32] = ext[4 + MLKEM768_CT_LEN..].try_into().ok()?;
-                        share = Some((kem_cipher, eph_s));
-                    }
+            TLS_EXT_KEY_SHARE if ext.len() == 4 + HYBRID_SERVER_SHARE_LEN => {
+                let group = u16::from_be_bytes([ext[0], ext[1]]);
+                let klen = u16::from_be_bytes([ext[2], ext[3]]) as usize;
+                if group == GROUP_X25519_MLKEM768 && klen == HYBRID_SERVER_SHARE_LEN {
+                    let kem_cipher = ext[4..4 + MLKEM768_CT_LEN].to_vec();
+                    let eph_s: [u8; 32] = ext[4 + MLKEM768_CT_LEN..].try_into().ok()?;
+                    share = Some((kem_cipher, eph_s));
                 }
             }
             _ => {}
@@ -1336,7 +1346,8 @@ fn seal_handshake_packet_raw(
     Ok(pkt)
 }
 
-fn seal_handshake_reply_packet(
+#[allow(clippy::too_many_arguments)]
+fn seal_handshake_reply_packet_sized(
     psk: &[u8; PSK_SIZE],
     eph_c: &[u8; 32],
     dcid: &[u8],
@@ -1344,12 +1355,13 @@ fn seal_handshake_reply_packet(
     pn: u32,
     reply: &HybridReply,
     server_hello: &[u8],
-) -> Result<Vec<u8>, String> {
+    target_size: usize,
+) -> Result<(Vec<u8>, [u8; 16]), String> {
     if server_hello.len() < HELLO_TAIL_LEN {
         return Err("ServerHello shorter than 64B tail".to_string());
     }
     let hdr_len = handshake_header_len(dcid.len(), scid.len());
-    let body_len = QUIC_DATAGRAM_LEN
+    let body_len = target_size
         .checked_sub(hdr_len)
         .ok_or_else(|| "QUIC Handshake header too large".to_string())?;
     let expected_sealed = body_len
@@ -1368,10 +1380,9 @@ fn seal_handshake_reply_packet(
         payload.push(sh_tail[i] ^ tail_mask[i]);
     }
 
-    let mut hp_key = derive_handshake_hp_key(psk, eph_c, &reply.x25519)?;
-    let res = seal_handshake_packet_raw(&hp_key, dcid, scid, pn, &payload);
-    zeroize_bytes(&mut hp_key);
-    res
+    let hp_key = derive_handshake_hp_key(psk, eph_c, &reply.x25519)?;
+    let pkt = seal_handshake_packet_raw(&hp_key, dcid, scid, pn, &payload)?;
+    Ok((pkt, hp_key))
 }
 
 fn open_handshake_reply_packet(
@@ -1533,6 +1544,16 @@ impl QuicClientHandshake {
         )?;
         self.next_pn = self.next_pn.saturating_add(flight.len() as u64);
         Ok(flight)
+    }
+
+    pub fn initial_dcid(&self) -> [u8; CLIENT_DCID_LEN] {
+        self.initial_dcid
+    }
+
+    pub fn server_scid(&self) -> Option<[u8; SERVER_SCID_LEN]> {
+        self.completed_server_scid
+            .as_deref()
+            .and_then(|s| <[u8; SERVER_SCID_LEN]>::try_from(s).ok())
     }
 
     /// Emits Chrome 159's 3-datagram closing flight (`SecondFlight`):
@@ -1799,6 +1820,7 @@ impl FlightRecord {
 struct AcceptorState {
     flights: HashMap<(SocketAddr, Vec<u8>), FlightRecord>,
     issued_scids: HashMap<[u8; SERVER_SCID_LEN], Instant>,
+    not_ours_dcids: HashMap<Vec<u8>, Instant>,
 }
 
 impl AcceptorState {
@@ -1806,6 +1828,7 @@ impl AcceptorState {
         Self {
             flights: HashMap::new(),
             issued_scids: HashMap::new(),
+            not_ours_dcids: HashMap::new(),
         }
     }
 
@@ -1814,6 +1837,35 @@ impl AcceptorState {
             .retain(|_, f| f.created_at().elapsed() < ACCEPT_FLIGHT_TTL);
         self.issued_scids
             .retain(|_, ts| ts.elapsed() < ACCEPT_FLIGHT_TTL);
+        self.not_ours_dcids
+            .retain(|_, ts| ts.elapsed() < NOT_OURS_TTL);
+    }
+
+    fn is_not_ours(&mut self, dcid: &[u8]) -> bool {
+        if let Some(&ts) = self.not_ours_dcids.get(dcid) {
+            if ts.elapsed() < NOT_OURS_TTL {
+                return true;
+            }
+            self.not_ours_dcids.remove(dcid);
+        }
+        false
+    }
+
+    fn mark_not_ours(&mut self, dcid: &[u8]) {
+        if dcid.is_empty() || dcid.len() > 20 {
+            return;
+        }
+        if self.not_ours_dcids.len() >= MAX_NOT_OURS_DCIDS && !self.not_ours_dcids.contains_key(dcid)
+        {
+            self.not_ours_dcids
+                .retain(|_, ts| ts.elapsed() < NOT_OURS_TTL);
+            if self.not_ours_dcids.len() >= MAX_NOT_OURS_DCIDS {
+                if let Some(evict) = self.not_ours_dcids.keys().next().cloned() {
+                    self.not_ours_dcids.remove(&evict);
+                }
+            }
+        }
+        self.not_ours_dcids.insert(dcid.to_vec(), Instant::now());
     }
 
     fn ensure_room(&mut self) -> bool {
@@ -1840,6 +1892,7 @@ pub struct QuicServerAcceptor {
     responder: HybridMultiResponder,
     psks: HashMap<String, [u8; PSK_SIZE]>,
     state: Mutex<AcceptorState>,
+    flight_profile: parking_lot::RwLock<Option<Vec<usize>>>,
 }
 
 impl Drop for QuicServerAcceptor {
@@ -1860,7 +1913,23 @@ impl QuicServerAcceptor {
             responder: HybridMultiResponder::new(entries, caps),
             psks,
             state: Mutex::new(AcceptorState::new()),
+            flight_profile: parking_lot::RwLock::new(None),
         }
+    }
+
+    pub fn set_flight_profile(&self, profile: Vec<usize>) {
+        let sanitized: Vec<usize> = profile
+            .into_iter()
+            .filter(|&sz| (64..=1452).contains(&sz))
+            .take(6)
+            .collect();
+        if sanitized.len() >= 2 && sanitized[0] >= PROBE_MIN_INITIAL_DGRAM_LEN {
+            *self.flight_profile.write() = Some(sanitized);
+        }
+    }
+
+    pub fn flight_profile(&self) -> Option<Vec<usize>> {
+        self.flight_profile.read().clone()
     }
 
     pub fn is_issued_long_header(&self, dgram: &[u8]) -> bool {
@@ -1906,16 +1975,23 @@ impl QuicServerAcceptor {
             }
         }
 
-        if hdr.pkt_type != 0 || hdr.version != QUIC_VERSION_1 {
+        if hdr.pkt_type != 0
+            || hdr.version != QUIC_VERSION_1
+            || dgram.len() < PROBE_MIN_INITIAL_DGRAM_LEN
+        {
             return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         }
         let dcid = hdr.dcid.to_vec();
         let key = (peer_addr, dcid.clone());
 
-        // Check if this flight was already answered (client resending after lost server reply).
+        // Fast-forward cached `not_ours` prober DCIDs immediately without re-holding retransmits,
+        // and check if this flight was already answered (client resending after lost server reply).
         let prev_largest_pn = {
             let mut guard = self.state.lock().unwrap();
             guard.prune();
+            if guard.is_not_ours(&dcid) {
+                return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
+            }
             match guard.flights.get_mut(&key) {
                 Some(FlightRecord::Answered {
                     last_sent_at,
@@ -1948,12 +2024,14 @@ impl QuicServerAcceptor {
         };
 
         let Ok(initial_keys) = QuicInitialKeys::derive(&dcid) else {
+            self.state.lock().unwrap().mark_not_ours(&dcid);
             return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
         let Some(opened) = open_initial_packet(&initial_keys.client, dgram, prev_largest_pn) else {
             return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
         let Some(frames) = parse_initial_crypto_frames(&opened.payload) else {
+            self.state.lock().unwrap().mark_not_ours(&dcid);
             return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
         };
 
@@ -1989,6 +2067,7 @@ impl QuicServerAcceptor {
                 _ => false,
             };
             if exceeds_budget {
+                guard.mark_not_ours(&dcid);
                 if let Some(FlightRecord::Gathering(evicted)) = guard.flights.remove(&key) {
                     return AcceptOutcome::Stranger(evicted.take_with(dgram));
                 }
@@ -2006,10 +2085,13 @@ impl QuicServerAcceptor {
             }
             for (off, data) in frames {
                 if flight.reassembler.push(off, data).is_err() {
-                    if let Some(FlightRecord::Gathering(evicted)) = guard.flights.remove(&key) {
-                        return AcceptOutcome::Stranger(evicted.take_with(dgram));
-                    }
-                    return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
+                    let out = if let Some(FlightRecord::Gathering(evicted)) = guard.flights.remove(&key) {
+                        evicted.take_with(dgram)
+                    } else {
+                        vec![dgram.to_vec()]
+                    };
+                    guard.mark_not_ours(&dcid);
+                    return AcceptOutcome::Stranger(out);
                 }
             }
             match flight.reassembler.take_tls_message(TLS_MSG_CLIENT_HELLO) {
@@ -2030,20 +2112,49 @@ impl QuicServerAcceptor {
                     return AcceptOutcome::Pending;
                 }
                 Err(()) => {
-                    if let Some(FlightRecord::Gathering(evicted)) = guard.flights.remove(&key) {
-                        return AcceptOutcome::Stranger(evicted.take_with(dgram));
-                    }
-                    return AcceptOutcome::Stranger(vec![dgram.to_vec()]);
+                    let out = if let Some(FlightRecord::Gathering(evicted)) = guard.flights.remove(&key) {
+                        evicted.take_with(dgram)
+                    } else {
+                        vec![dgram.to_vec()]
+                    };
+                    guard.mark_not_ours(&dcid);
+                    return AcceptOutcome::Stranger(out);
                 }
             }
         };
 
         let Some(ch) = parse_client_hello(&ch_msg) else {
+            self.state.lock().unwrap().mark_not_ours(&dcid);
             return AcceptOutcome::Stranger(raw_flight);
         };
+
+        let profile = self.flight_profile.read().clone();
+        let init_dgram_size = profile
+            .as_ref()
+            .and_then(|p| p.first().copied())
+            .unwrap_or(QUIC_DATAGRAM_LEN)
+            .clamp(PROBE_MIN_INITIAL_DGRAM_LEN, 1452);
+
+        let mut ack_frames = Vec::with_capacity(16);
+        encode_ack_ranges_frame(&pns, &mut ack_frames);
+        let expected_sh_len =
+            4 + 40 + ch.legacy_session_id.len() + 6 + (8 + HYBRID_SERVER_SHARE_LEN);
+        let init_hdr_1b =
+            initial_header_prefix_len_with_pn(client_scid.len(), SERVER_SCID_LEN, 1);
+        let init_room = init_dgram_size.saturating_sub(init_hdr_1b + TAG_SIZE);
+        let sh_fits_single_initial =
+            ack_frames.len() + crypto_hdr_len(0, expected_sh_len) + expected_sh_len <= init_room;
+        let init_pkt_count = if sh_fits_single_initial { 1 } else { 2 };
+
         let hs_hdr_len = handshake_header_len(client_scid.len(), SERVER_SCID_LEN);
+        let min_hs_dgram_size = hs_hdr_len + NONCE_SIZE + 80 + HELLO_TAIL_LEN;
+        let hs_dgram_size = profile
+            .as_ref()
+            .and_then(|p| p.get(init_pkt_count).copied())
+            .unwrap_or(QUIC_DATAGRAM_LEN)
+            .clamp(min_hs_dgram_size, 1452);
         let Some(target_reply_sealed_len) =
-            QUIC_DATAGRAM_LEN.checked_sub(hs_hdr_len + NONCE_SIZE + HELLO_TAIL_LEN)
+            hs_dgram_size.checked_sub(hs_hdr_len + NONCE_SIZE + HELLO_TAIL_LEN)
         else {
             return AcceptOutcome::Stranger(raw_flight);
         };
@@ -2055,35 +2166,86 @@ impl QuicServerAcceptor {
             Some(target_reply_sealed_len),
             path_exists,
         ) else {
+            if !self.psks.is_empty() {
+                self.state.lock().unwrap().mark_not_ours(&dcid);
+            }
             return AcceptOutcome::Stranger(raw_flight);
         };
         let Some(psk) = self.psks.get(&binding_id) else {
             return AcceptOutcome::Stranger(raw_flight);
         };
 
-        let server_scid = match path_join.as_ref() {
-            Some(pj) => QuicDataShaper::conn_id(psk, pj.sid, pj.path),
-            None => QuicDataShaper::conn_id(psk, session.id(), 0),
+        // Issue a fresh per-flow unlinkable 8-byte SCID via AES(cid_key, sid || path || 1 || flow_nonce)
+        // so multiple UDP 5-tuples (including rotated PathJoin flows on the same path_id) never share a CID!
+        let (target_sid, target_path) = match path_join.as_ref() {
+            Some(pj) => (pj.sid, pj.path),
+            None => (session.id(), 0),
         };
+        let flow_nonce = rand_bytes::<4>();
+        let server_scid = QuicDataShaper::flow_conn_id(psk, &flow_nonce, target_sid, target_path);
         debug_assert_eq!(server_scid.len(), SERVER_SCID_LEN);
 
         let Ok(sh_msg) = build_server_hello(&ch.legacy_session_id, &reply) else {
             return AcceptOutcome::Stranger(raw_flight);
         };
-        let mut init_frames = Vec::with_capacity(16 + sh_msg.len());
-        encode_ack_ranges_frame(&pns, &mut init_frames);
-        encode_crypto_frame(0, &sh_msg, &mut init_frames);
+        debug_assert_eq!(sh_msg.len(), expected_sh_len);
 
-        let Ok(dgram1) = seal_initial_packet(
-            &initial_keys.server,
-            &client_scid,
-            &server_scid,
-            0,
-            &init_frames,
-        ) else {
-            return AcceptOutcome::Stranger(raw_flight);
-        };
-        let Ok(dgram2) = seal_handshake_reply_packet(
+        let mut answer = Vec::with_capacity(4);
+        let mut full_init_frames = ack_frames.clone();
+        encode_crypto_frame(0, &sh_msg, &mut full_init_frames);
+
+        if sh_fits_single_initial && full_init_frames.len() <= init_room {
+            let Ok(dgram1) = seal_initial_packet_sized(
+                &initial_keys.server,
+                &client_scid,
+                &server_scid,
+                0,
+                &full_init_frames,
+                init_dgram_size,
+            ) else {
+                return AcceptOutcome::Stranger(raw_flight);
+            };
+            answer.push(dgram1);
+        } else {
+            // Split ServerHello across 2 Initial packets when learned origin Initial size is ~1200B.
+            let init2_dgram_size = profile
+                .as_ref()
+                .and_then(|p| p.get(1).copied())
+                .unwrap_or(init_dgram_size)
+                .clamp(PROBE_MIN_INITIAL_DGRAM_LEN, 1452);
+            let max_chunk0 = init_room
+                .saturating_sub(ack_frames.len() + crypto_hdr_len(0, sh_msg.len()))
+                .max(64)
+                .min(sh_msg.len() - 1);
+            let mut f0 = ack_frames;
+            encode_crypto_frame(0, &sh_msg[..max_chunk0], &mut f0);
+            let Ok(dg0) = seal_initial_packet_sized(
+                &initial_keys.server,
+                &client_scid,
+                &server_scid,
+                0,
+                &f0,
+                init_dgram_size,
+            ) else {
+                return AcceptOutcome::Stranger(raw_flight);
+            };
+            let mut f1 = Vec::with_capacity(sh_msg.len() - max_chunk0 + 8);
+            encode_crypto_frame(max_chunk0, &sh_msg[max_chunk0..], &mut f1);
+            let Ok(dg1) = seal_initial_packet_sized(
+                &initial_keys.server,
+                &client_scid,
+                &server_scid,
+                1,
+                &f1,
+                init2_dgram_size,
+            ) else {
+                return AcceptOutcome::Stranger(raw_flight);
+            };
+            answer.push(dg0);
+            answer.push(dg1);
+        }
+
+        let Ok((dgram_hs, mut hp_key)) = seal_handshake_reply_packet_sized(
             psk,
             &ch.init.x25519,
             &client_scid,
@@ -2091,12 +2253,33 @@ impl QuicServerAcceptor {
             0,
             &reply,
             &sh_msg,
+            hs_dgram_size,
         ) else {
             return AcceptOutcome::Stranger(raw_flight);
         };
+        answer.push(dgram_hs);
 
-        let answer = vec![dgram1, dgram2];
-        let mut out = Vec::with_capacity(2);
+        if let Some(ref prof) = profile {
+            for (extra_idx, &extra_sz) in prof.iter().skip(init_pkt_count + 1).enumerate() {
+                let min_extra = hs_hdr_len + 16;
+                if extra_sz >= min_extra && extra_sz <= 1452 {
+                    let mut rand_body = vec![0u8; extra_sz - hs_hdr_len];
+                    rand::rng().fill_bytes(&mut rand_body);
+                    if let Ok(extra_dg) = seal_handshake_packet_raw(
+                        &hp_key,
+                        &client_scid,
+                        &server_scid,
+                        (extra_idx + 1) as u32,
+                        &rand_body,
+                    ) {
+                        answer.push(extra_dg);
+                    }
+                }
+            }
+        }
+        zeroize_bytes(&mut hp_key);
+
+        let mut out = Vec::with_capacity(answer.len());
         let mut sent_bytes = 0usize;
         let budget = received_bytes.saturating_mul(3);
         for dg in &answer {
@@ -2148,6 +2331,7 @@ pub struct QuicDataShaper {
     cid: Aes128,
     is_client: bool,
     short_hdr: bool,
+    path_cids: parking_lot::RwLock<[Option<[u8; 8]>; super::crypto::MAX_PATHS]>,
 }
 
 impl QuicDataShaper {
@@ -2167,6 +2351,13 @@ impl QuicDataShaper {
             cid,
             is_client,
             short_hdr,
+            path_cids: parking_lot::RwLock::new([None; super::crypto::MAX_PATHS]),
+        }
+    }
+
+    pub fn set_path_cid(&self, path: u8, cid: [u8; 8]) {
+        if let Some(slot) = self.path_cids.write().get_mut(path as usize) {
+            *slot = Some(cid);
         }
     }
 
@@ -2177,6 +2368,15 @@ impl QuicDataShaper {
         let cipher = Aes128::new_from_slice(&cid_key).expect("16-byte AES-128 key");
         zeroize_bytes(&mut cid_key);
         Self::conn_id_with_cipher(&cipher, sid, path)
+    }
+
+    pub fn flow_conn_id(psk: &[u8; PSK_SIZE], flow: &[u8; 4], sid: u32, path: u8) -> [u8; 8] {
+        let mut cid_key = [0u8; 16];
+        hkdf_expand_sha256(psk, DATA_CID_INFO, &mut cid_key)
+            .expect("static HKDF expansion length is valid");
+        let cipher = Aes128::new_from_slice(&cid_key).expect("16-byte AES-128 key");
+        zeroize_bytes(&mut cid_key);
+        Self::flow_conn_id_with_cipher(&cipher, flow, sid, path)
     }
 
     fn conn_id_with_cipher(cipher: &Aes128, sid: u32, path: u8) -> [u8; 8] {
@@ -2228,32 +2428,72 @@ impl QuicDataShaper {
         }
     }
 
+    fn client_cid_for(&self, sid: u32, path: u8) -> [u8; 8] {
+        if let Some(cid) = self.path_cids.read().get(path as usize).copied().flatten() {
+            return cid;
+        }
+        Self::conn_id_with_cipher(&self.cid, sid, path)
+    }
+
+    /// Masks an already-assembled packet buffer `[overhead_space || inner_pkt]` in-place without
+    /// allocating a second `Vec<u8>`.
+    pub fn wrap_in_place(&self, buf: &mut [u8]) -> bool {
+        let inner = self.inner_hdr_len();
+        let prefix = self.overhead();
+        if buf.len() < prefix + inner + TAG_SIZE {
+            return false;
+        }
+        let sample_off = prefix + inner;
+        let mask = aes128_hp_mask(&self.hp, &buf[sample_off..sample_off + 16]);
+        buf[0] = 0x40 | (mask[inner] & 0x1f);
+        if self.is_client {
+            let sid = u32::from_be_bytes([
+                buf[prefix],
+                buf[prefix + 1],
+                buf[prefix + 2],
+                buf[prefix + 3],
+            ]);
+            let path = buf[prefix + 4] & 0x7f;
+            let cid = self.client_cid_for(sid, path);
+            buf[1..9].copy_from_slice(&cid);
+        }
+        for i in 0..inner {
+            buf[prefix + i] ^= mask[i];
+        }
+        true
+    }
+
     pub fn wrap(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         let inner = self.inner_hdr_len();
         if pkt.len() < inner + TAG_SIZE {
             return None;
         }
-        let mask = aes128_hp_mask(&self.hp, &pkt[inner..inner + 16]);
-        // PROTOCOL.md §8.4 / shortheader.go: fixed bit = 1, spin bit = 0, low 5 bits from mask[inner].
-        let first_byte = 0x40 | (mask[inner] & 0x1f);
-
         let extra = self.overhead();
         let mut out = Vec::with_capacity(extra + pkt.len());
-        out.push(first_byte);
-        if self.is_client {
-            let sid = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
-            let path = pkt[4] & 0x7f;
-            let cid = Self::conn_id_with_cipher(&self.cid, sid, path);
-            out.extend_from_slice(&cid);
+        out.resize(extra, 0);
+        out.extend_from_slice(pkt);
+        if !self.wrap_in_place(&mut out) {
+            return None;
         }
-        for i in 0..inner {
-            out.push(pkt[i] ^ mask[i]);
-        }
-        out.extend_from_slice(&pkt[inner..]);
         Some(out)
     }
 
     pub fn unwrap(&self, dgram: &[u8]) -> Option<Vec<u8>> {
+        let mut hdr = [0u8; HEADER_SIZE];
+        let (ct_slice, inner) = self.unwrap_split(dgram, &mut hdr)?;
+        let mut out = Vec::with_capacity(inner + ct_slice.len());
+        out.extend_from_slice(&hdr[..inner]);
+        out.extend_from_slice(ct_slice);
+        Some(out)
+    }
+
+    /// Zero-allocation unwrap: unmasks the inner header into stack buffer `hdr_out[..inner]` and
+    /// borrows the trailing AEAD ciphertext+tag slice directly from `dgram`.
+    pub fn unwrap_split<'a>(
+        &self,
+        dgram: &'a [u8],
+        hdr_out: &mut [u8; HEADER_SIZE],
+    ) -> Option<(&'a [u8], usize)> {
         let inner = self.inner_hdr_len();
         let hdr_off = if self.is_client {
             DATA_OVERHEAD_S2C
@@ -2264,19 +2504,17 @@ impl QuicDataShaper {
             return None;
         }
         let mask = aes128_hp_mask(&self.hp, &dgram[hdr_off + inner..hdr_off + inner + 16]);
-        let mut out = Vec::with_capacity(dgram.len() - hdr_off);
         for i in 0..inner {
-            out.push(dgram[hdr_off + i] ^ mask[i]);
+            hdr_out[i] = dgram[hdr_off + i] ^ mask[i];
         }
         if !self.is_client {
-            let sid = u32::from_be_bytes([out[0], out[1], out[2], out[3]]);
-            let path = out[4] & 0x7f;
+            let sid = u32::from_be_bytes([hdr_out[0], hdr_out[1], hdr_out[2], hdr_out[3]]);
+            let path = hdr_out[4] & 0x7f;
             if !self.known_cid(&dgram[1..9], sid, path) {
                 return None;
             }
         }
-        out.extend_from_slice(&dgram[hdr_off + inner..]);
-        Some(out)
+        Some((&dgram[hdr_off + inner..], inner))
     }
 
     pub fn peek_sid(&self, dgram: &[u8]) -> Option<u32> {
@@ -2305,6 +2543,173 @@ impl QuicDataShaper {
         }
         Some(sid)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Origin QUIC v1 first-flight sizing learner (6h in-memory TTL cache)
+// ---------------------------------------------------------------------------
+
+fn origin_flight_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<usize>)>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, (Instant, Vec<usize>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_origin_probe_client_hello(server_name: &str, client_scid: &[u8]) -> Result<Vec<u8>, String> {
+    if server_name.is_empty() || server_name.len() > 253 {
+        return Err("invalid server_name".to_string());
+    }
+    let mut ext_entries: Vec<(u16, Vec<u8>)> = Vec::with_capacity(11);
+    let mut sni = Vec::with_capacity(5 + server_name.len());
+    sni.extend_from_slice(&((server_name.len() + 3) as u16).to_be_bytes());
+    sni.push(0x00);
+    sni.extend_from_slice(&(server_name.len() as u16).to_be_bytes());
+    sni.extend_from_slice(server_name.as_bytes());
+    ext_entries.push((TLS_EXT_SERVER_NAME, sni));
+
+    let mut groups = Vec::with_capacity(8);
+    groups.extend_from_slice(&6u16.to_be_bytes());
+    for g in [GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1] {
+        groups.extend_from_slice(&g.to_be_bytes());
+    }
+    ext_entries.push((TLS_EXT_SUPPORTED_GROUPS, groups));
+
+    let sig_algs: [u16; 9] = [
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+    ];
+    let mut sig_buf = Vec::with_capacity(20);
+    sig_buf.extend_from_slice(&18u16.to_be_bytes());
+    for s in sig_algs {
+        sig_buf.extend_from_slice(&s.to_be_bytes());
+    }
+    ext_entries.push((TLS_EXT_SIGNATURE_ALGORITHMS, sig_buf));
+    ext_entries.push((TLS_EXT_ALPN, vec![0x00, 0x03, 0x02, b'h', b'3']));
+    ext_entries.push((TLS_EXT_COMPRESS_CERTIFICATE, vec![0x02, 0x00, 0x02]));
+    ext_entries.push((TLS_EXT_SUPPORTED_VERSIONS, vec![0x02, 0x03, 0x04]));
+    ext_entries.push((TLS_EXT_PSK_KEY_EXCHANGE_MODES, vec![0x01, 0x01]));
+
+    let x_pub = rand_x25519_public();
+    let mut ks = Vec::with_capacity(38);
+    ks.extend_from_slice(&36u16.to_be_bytes());
+    ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
+    ks.extend_from_slice(&32u16.to_be_bytes());
+    ks.extend_from_slice(&x_pub);
+    ext_entries.push((TLS_EXT_KEY_SHARE, ks));
+    ext_entries.push((
+        TLS_EXT_QUIC_TRANSPORT_PARAMS,
+        build_chrome_transport_params(client_scid),
+    ));
+    ext_entries.push((
+        TLS_EXT_APPLICATION_SETTINGS,
+        vec![0x00, 0x03, 0x02, b'h', b'3'],
+    ));
+    shuffle_slice(&mut ext_entries);
+
+    let mut exts = Vec::with_capacity(320);
+    for (et, eb) in ext_entries {
+        push_ext(&mut exts, et, &eb);
+    }
+    let mut body = Vec::with_capacity(48 + exts.len());
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&rand_bytes::<32>());
+    body.push(0x00);
+    body.extend_from_slice(&6u16.to_be_bytes());
+    for suite in [
+        TLS_CIPHER_AES_128_GCM_SHA256,
+        TLS_CIPHER_AES_256_GCM_SHA384,
+        TLS_CIPHER_CHACHA20_POLY1305_SHA256,
+    ] {
+        body.extend_from_slice(&suite.to_be_bytes());
+    }
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let len = body.len();
+    let mut msg = Vec::with_capacity(4 + len);
+    msg.push(TLS_MSG_CLIENT_HELLO);
+    msg.push(((len >> 16) & 0xff) as u8);
+    msg.push(((len >> 8) & 0xff) as u8);
+    msg.push((len & 0xff) as u8);
+    msg.extend_from_slice(&body);
+    Ok(msg)
+}
+
+/// Probes `domain:port` once (cached in-memory for `6h`) with a genuine RFC 9001 QUIC v1 Initial
+/// and records the origin's first-flight UDP datagram sizes. Returns `None` cleanly if offline.
+pub async fn probe_origin_quic_flight_cached(domain: &str, port: u16) -> Option<Vec<usize>> {
+    let host = domain.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let cache_key = format!("{host}:{port}");
+    {
+        let mut cache = origin_flight_cache().lock().unwrap();
+        if let Some((at, sizes)) = cache.get(&cache_key) {
+            if at.elapsed() < FLIGHT_PROFILE_CACHE_TTL {
+                return Some(sizes.clone());
+            }
+            cache.remove(&cache_key);
+        }
+    }
+
+    let target = tokio::time::timeout(
+        Duration::from_millis(900),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .next()?;
+
+    let bind_addr = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = UdpSocket::bind(bind_addr).await.ok()?;
+    sock.connect(target).await.ok()?;
+
+    let dcid = rand_bytes::<CLIENT_DCID_LEN>();
+    let scid = rand_bytes::<CLIENT_DCID_LEN>();
+    let keys = QuicInitialKeys::derive(&dcid).ok()?;
+    let ch = build_origin_probe_client_hello(&host, &scid).ok()?;
+    let mut frames = Vec::with_capacity(ch.len() + 8);
+    encode_crypto_frame(0, &ch, &mut frames);
+    let pkt = seal_initial_packet(&keys.client, &dcid, &scid, 1, &frames).ok()?;
+    sock.send(&pkt).await.ok()?;
+
+    let mut buf = [0u8; 2048];
+    let first_n = tokio::time::timeout(Duration::from_millis(800), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if parse_long_header_ids(&buf[..first_n]).is_none() || !(64..=1452).contains(&first_n) {
+        return None;
+    }
+    let mut sizes = vec![first_n];
+    let burst_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+    while sizes.len() < 6 {
+        let wait = burst_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if wait.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(wait, sock.recv(&mut buf)).await {
+            Ok(Ok(n)) if (64..=1452).contains(&n) => sizes.push(n),
+            _ => break,
+        }
+    }
+    if sizes.len() < 2 || sizes[0] < PROBE_MIN_INITIAL_DGRAM_LEN {
+        return None;
+    }
+
+    let mut cache = origin_flight_cache().lock().unwrap();
+    if cache.len() >= 128 && !cache.contains_key(&cache_key) {
+        cache.retain(|_, (ts, _)| ts.elapsed() < FLIGHT_PROFILE_CACHE_TTL);
+        if cache.len() >= 128 {
+            if let Some(k) = cache.keys().next().cloned() {
+                cache.remove(&k);
+            }
+        }
+    }
+    cache.insert(cache_key, (Instant::now(), sizes.clone()));
+    Some(sizes)
 }
 
 // ---------------------------------------------------------------------------
@@ -2338,7 +2743,7 @@ impl ProbeFlow {
             if hdr.version != 0
                 && hdr.scid.len() >= 8
                 && !self.prober_cids.contains(hdr.scid)
-                && self.server_scids.len() < MAX_FLOW_SERVER_CIDS
+                && self.server_scids.len() < PROBE_MAX_CIDS
             {
                 self.server_scids.insert(hdr.scid.to_vec());
             }
@@ -2347,10 +2752,10 @@ impl ProbeFlow {
 
     fn record_prober_cids(&mut self, dgram: &[u8]) {
         if let Some(hdr) = parse_long_header_ids(dgram) {
-            if !hdr.dcid.is_empty() && self.prober_cids.len() < MAX_FLOW_PROBER_CIDS {
+            if !hdr.dcid.is_empty() && self.prober_cids.len() < PROBE_MAX_CIDS {
                 self.prober_cids.insert(hdr.dcid.to_vec());
             }
-            if !hdr.scid.is_empty() && self.prober_cids.len() < MAX_FLOW_PROBER_CIDS {
+            if !hdr.scid.is_empty() && self.prober_cids.len() < PROBE_MAX_CIDS {
                 self.prober_cids.insert(hdr.scid.to_vec());
             }
         }
@@ -2365,7 +2770,7 @@ impl ProbeFlow {
         }
         if (dgram[0] & 0xc0) == 0x40 {
             for cid in &self.server_scids {
-                if dgram.len() >= 1 + cid.len() && &dgram[1..1 + cid.len()] == cid.as_slice() {
+                if dgram.len() > cid.len() && &dgram[1..1 + cid.len()] == cid.as_slice() {
                     return true;
                 }
             }
@@ -2415,6 +2820,13 @@ impl ProbeRelay {
         *self.fallback.write() = addr;
     }
 
+    pub fn has_peer(&self, peer_addr: SocketAddr) -> bool {
+        let flows = self.flows.lock().unwrap();
+        flows
+            .iter()
+            .any(|(&(p, _), f)| p == peer_addr && f.last_seen.elapsed() < PROBE_IDLE_TIMEOUT)
+    }
+
     #[cfg(test)]
     pub(crate) fn flow_count(&self) -> usize {
         self.flows.lock().unwrap().len()
@@ -2441,6 +2853,14 @@ impl ProbeRelay {
         let existing = {
             let mut flows = self.flows.lock().unwrap();
             flows.retain(|_, f| f.last_seen.elapsed() < PROBE_IDLE_TIMEOUT);
+            let has_any_for_peer = flows.keys().any(|&(p, _)| p == peer_addr);
+            if !has_any_for_peer
+                && (parse_long_header_ids(dgram).is_none()
+                    || dgram.len() < PROBE_MIN_INITIAL_DGRAM_LEN)
+            {
+                // Silently drop non-QUIC / <1200B UDP scanner garbage with 0 bytes and 0 sockets opened.
+                return;
+            }
             if flows.contains_key(&key) {
                 true
             } else if flows.len() >= PROBE_MAX_FLOWS {
@@ -2539,6 +2959,7 @@ fn spawn_probe_reader(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
+        let mut consecutive_errs: u8 = 0;
         loop {
             let wait = {
                 let Some(flows_arc) = flows_weak.upgrade() else {
@@ -2561,8 +2982,15 @@ fn spawn_probe_reader(
 
             let recv_res = tokio::time::timeout(wait, upstream.recv(&mut buf)).await;
             let n = match recv_res {
-                Ok(Ok(n)) => n,
+                Ok(Ok(n)) => {
+                    consecutive_errs = 0;
+                    n
+                }
                 Ok(Err(_)) => {
+                    consecutive_errs = consecutive_errs.saturating_add(1);
+                    if consecutive_errs < PROBE_MAX_CONSECUTIVE_READ_ERRS {
+                        continue;
+                    }
                     if let Some(flows_arc) = flows_weak.upgrade() {
                         let mut flows = flows_arc.lock().unwrap();
                         if flows
@@ -2796,7 +3224,7 @@ mod tests {
         ));
 
         // Deliver re-sent first Initial -> server completes 1-RTT Phase 1 handshake.
-        let (binding_id, mut srv_session, got_pj, srv_reply) =
+        let (binding_id, srv_session, got_pj, srv_reply) =
             match acceptor.accept(peer_addr, &flight2[0]) {
                 AcceptOutcome::Accepted(b, s, p, r) => (b, s, p, r),
                 AcceptOutcome::Repeat(_) => panic!("expected Accepted, got Repeat"),
@@ -2813,7 +3241,7 @@ mod tests {
 
         // Deliver Handshake packet before Initial packet to test client reordering tolerance too.
         assert!(client.receive(&srv_reply[1]).expect("buffered hs").is_none());
-        let mut cli_session = client
+        let cli_session = client
             .receive(&srv_reply[0])
             .expect("initial completes session")
             .expect("expected Some(Session)");
@@ -2976,9 +3404,9 @@ mod tests {
         let prober_addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
         let flow_key = (prober_addr, reply_sock.local_addr().ok());
 
-        // Single 400B Initial gives a 1,200B unvalidated budget; upstream will send 70 x 1,200B
-        // covering forwarded (1st), held (up to 64 KiB), and dropped (> 64 KiB) packets.
-        let initial = make_long_header_initial(&[0xaa; 8], &[], 400);
+        // Single 1200B RFC 9000 Initial gives a 3,600B unvalidated budget; upstream will send 70 x 1,200B
+        // covering forwarded (first 3), held (up to 64 KiB), and dropped (> 64 KiB) packets.
+        let initial = make_long_header_initial(&[0xaa; 8], &[], 1200);
         relay.forward(prober_addr, &initial).await;
 
         let t0 = relay.flows.lock().unwrap().get(&flow_key).unwrap().last_seen;
@@ -2998,7 +3426,7 @@ mod tests {
             let flows = relay.flows.lock().unwrap();
             let flow = flows.get(&flow_key).expect("flow still present before timeout");
             assert!(!flow.validated);
-            assert_eq!(flow.sent_bytes, 1200);
+            assert_eq!(flow.sent_bytes, 3600);
             assert!(flow.held_bytes <= PROBE_MAX_HELD_BYTES);
             assert_eq!(flow.last_seen, t0);
         }
@@ -3156,7 +3584,7 @@ mod tests {
         let relay = ProbeRelay::new_shared(Some(upstream_addr));
         let prober_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober_a");
         let prober_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober_b");
-        let probe_pkt = make_long_header_initial(&[0xaa; 8], &[], 400);
+        let probe_pkt = make_long_header_initial(&[0xaa; 8], &[], 1200);
 
         relay
             .forward_with_sock(prober_a.local_addr().unwrap(), &probe_pkt, &sock_a)
@@ -3213,7 +3641,7 @@ mod tests {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind listener"));
         let prober = UdpSocket::bind("127.0.0.1:0").await.expect("bind prober");
         let prober_addr = prober.local_addr().unwrap();
-        let probe_pkt = make_long_header_initial(&[0xcc; 8], &[], 400);
+        let probe_pkt = make_long_header_initial(&[0xcc; 8], &[], 1200);
 
         let relay = ProbeRelay::new_shared(None);
         relay.forward_with_sock(prober_addr, &probe_pkt, &sock).await;
@@ -3232,7 +3660,7 @@ mod tests {
                 .await
                 .expect("expected forwarded packet after set_fallback(Some)")
                 .unwrap();
-        assert_eq!(n, 400);
+        assert_eq!(n, 1200);
         let s_cid: [u8; 8] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
         let resp = make_long_header_initial(&[], &s_cid, 500);
         upstream.send_to(&resp, relay_ep).await.unwrap();
@@ -3472,10 +3900,19 @@ mod tests {
         assert_eq!(srv_sess.id(), 0x1122_3344);
         assert_eq!(srv_reply.len(), 2);
 
-        // Verify Server Initial: 1B PN (0xc0, pn=0), SCID == conn_id(psk, sid, path=3), ACK[1..2].
-        let expected_path3_scid = QuicDataShaper::conn_id(&psk, 0x1122_3344, 3);
+        // Verify Server Initial: 1B PN (0xc0, pn=0), per-flow unlinkable SCID for (sid, path=3), ACK[1..2].
         let srv_hdr0 = parse_long_header_ids(&srv_reply[0]).unwrap();
-        assert_eq!(srv_hdr0.scid, &expected_path3_scid[..], "PathJoin must advertise per-path SCID");
+        assert_eq!(srv_hdr0.scid.len(), SERVER_SCID_LEN);
+        let issued_path3_scid: [u8; 8] = srv_hdr0.scid.try_into().unwrap();
+        let s_shaper_verify = QuicDataShaper::new(&psk, false, false);
+        assert!(
+            s_shaper_verify.known_cid(&issued_path3_scid, 0x1122_3344, 3),
+            "PathJoin SCID must validate as flow CID for (sid, path=3)"
+        );
+        assert!(
+            !s_shaper_verify.known_cid(&issued_path3_scid, 0x1122_3344, 0),
+            "PathJoin SCID for path=3 must not validate for path=0"
+        );
         let (sf0, spn0, spn_len0, _, _) = inspect_raw_initial(&srv_reply[0], &keys.server);
         assert_eq!((sf0, spn0, spn_len0), (0xc0, 0, 1), "Server Initial must use pn=0 with 1B PN");
         let srv_opened = open_initial_packet(&keys.server, &srv_reply[0], None).unwrap();
@@ -3520,6 +3957,10 @@ mod tests {
             .expect("client session ready");
         assert!(meta.here);
         assert_eq!(cli_sess.id(), 0x1122_3344);
+        assert_eq!(client.server_scid(), Some(issued_path3_scid));
+        assert!(!cli_sess.has(Caps::CAP_312));
+        assert!(!cli_sess.has(Caps::CAP_BACK));
+        assert!(!cli_sess.has(Caps::CAP_ELSEWHERE));
 
         let closing = client.closing_flight().expect("closing flight");
         assert_eq!(
@@ -3529,7 +3970,7 @@ mod tests {
         );
         for (idx, dg) in closing.iter().enumerate() {
             let h = parse_long_header_ids(dg).expect("closing long header");
-            assert_eq!(h.dcid, &expected_path3_scid[..], "closing pkt {idx} must target server_scid");
+            assert_eq!(h.dcid, &issued_path3_scid[..], "closing pkt {idx} must target server_scid");
             assert!(
                 matches!(acceptor.accept(peer_addr, dg), AcceptOutcome::Pending),
                 "server must absorb client closing flight pkt {idx} without leaking to Stranger/ProbeRelay"
@@ -3555,18 +3996,122 @@ mod tests {
         }
 
         // 5. Verify QuicDataShaper exact mask offset (mask[0..inner] + 0x40 | (mask[inner] & 0x1f)).
-        let shaper_c = QuicDataShaper::new(&psk, true, true);
+        let short_hdr = cli_sess.has(Caps::CAP_312);
+        let hdr_sz = cli_sess.header_len();
+        let shaper_c = QuicDataShaper::new(&psk, true, short_hdr);
+        shaper_c.set_path_cid(3, issued_path3_scid);
         let (raw_pkt, _) = cli_sess.seal_path(3, false, &[TYPE_DATA, 1, 2, 3]);
         let wire_pkt = shaper_c.wrap(&raw_pkt).unwrap();
         assert_eq!(wire_pkt[0] & 0xe0, 0x40, "spin bit (0x20) must be 0 and fixed bit (0x40) must be 1");
-        assert_eq!(&wire_pkt[1..9], &expected_path3_scid[..]);
+        assert_eq!(&wire_pkt[1..9], &issued_path3_scid[..]);
         let mut hp_data_key = [0u8; 16];
         hkdf_expand_sha256(&psk, DATA_HP_INFO, &mut hp_data_key).unwrap();
         let data_hp = Aes128::new_from_slice(&hp_data_key).unwrap();
-        let expected_mask = aes128_hp_mask(&data_hp, &raw_pkt[SHORT_HEADER_SIZE..SHORT_HEADER_SIZE + 16]);
-        assert_eq!(wire_pkt[0], 0x40 | (expected_mask[SHORT_HEADER_SIZE] & 0x1f));
-        for i in 0..SHORT_HEADER_SIZE {
+        let expected_mask = aes128_hp_mask(&data_hp, &raw_pkt[hdr_sz..hdr_sz + 16]);
+        assert_eq!(wire_pkt[0], 0x40 | (expected_mask[hdr_sz] & 0x1f));
+        for i in 0..hdr_sz {
             assert_eq!(wire_pkt[9 + i], raw_pkt[i] ^ expected_mask[i]);
+        }
+
+        // 6. Verify dynamic server QUIC flight sizing profile [1250, 1200, 420].
+        acceptor.set_flight_profile(vec![1250, 1200, 420]);
+        let (mut cli_prof, fl_prof) =
+            QuicClientHandshake::new(psk, "cdn.example.com", None).unwrap();
+        assert!(matches!(
+            acceptor.accept(peer_addr, &fl_prof[0]),
+            AcceptOutcome::Pending
+        ));
+        let shaped_reply = match acceptor.accept(peer_addr, &fl_prof[1]) {
+            AcceptOutcome::Accepted(_, _, _, r) => r,
+            _ => panic!("expected Accepted with custom flight profile"),
+        };
+        assert_eq!(
+            shaped_reply.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1250, 1200, 420],
+            "server QUIC flight must match learned origin profile [1250, 1200, 420]"
+        );
+        // Deliver out-of-order [extra 420B Handshake, 1200B Handshake, 1250B Initial] -> completes!
+        assert!(cli_prof.receive(&shaped_reply[2]).unwrap().is_none());
+        assert!(cli_prof.receive(&shaped_reply[1]).unwrap().is_none());
+        assert!(cli_prof.receive(&shaped_reply[0]).unwrap().is_some());
+
+        // 7. Verify 2-Initial split profile [1200, 1200, 420] emits 3 packets [1200, 1200, 420] (not 4!).
+        acceptor.set_flight_profile(vec![1200, 1200, 420]);
+        let (mut cli_split, fl_split) =
+            QuicClientHandshake::new(psk, "cdn.example.com", None).unwrap();
+        assert!(matches!(
+            acceptor.accept(peer_addr, &fl_split[0]),
+            AcceptOutcome::Pending
+        ));
+        let split_reply = match acceptor.accept(peer_addr, &fl_split[1]) {
+            AcceptOutcome::Accepted(_, _, _, r) => r,
+            _ => panic!("expected Accepted with [1200, 1200, 420] flight profile"),
+        };
+        assert_eq!(
+            split_reply.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1200, 1200, 420],
+            "2-Initial split profile [1200, 1200, 420] must emit 3 packets [1200, 1200, 420], not 4"
+        );
+        assert!(cli_split.receive(&split_reply[0]).unwrap().is_none());
+        assert!(cli_split.receive(&split_reply[1]).unwrap().is_none());
+        assert!(cli_split.receive(&split_reply[2]).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_relay_drops_non_quic_garbage_caps_cids_and_acceptor_caches_not_ours_dcid() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay = ProbeRelay::new_shared(Some(upstream_addr));
+        let scanner: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+
+        // 1. Non-QUIC garbage and <1200B Initials from unknown peer must open 0 flows & send 0 bytes.
+        relay
+            .forward_with_sock(scanner, &[0xde, 0xad, 0xbe, 0xef], &sock)
+            .await;
+        let short_init = make_long_header_initial(&[0xaa; 8], &[], 1199);
+        relay.forward_with_sock(scanner, &short_init, &sock).await;
+        assert_eq!(relay.flow_count(), 0);
+        assert!(!relay.has_peer(scanner));
+
+        // 2. Valid >=1200B QUIC Long Header opens flow; prober_cids is capped at PROBE_MAX_CIDS = 4.
+        for i in 0..8u8 {
+            let init = make_long_header_initial(&[i + 1; 8], &[i + 0x80; 8], 1200);
+            relay.forward_with_sock(scanner, &init, &sock).await;
+        }
+        assert!(relay.has_peer(scanner));
+        {
+            let flows = relay.flows.lock().unwrap();
+            let flow = flows.values().next().unwrap();
+            assert_eq!(flow.prober_cids.len(), PROBE_MAX_CIDS);
+        }
+
+        // 3. QuicServerAcceptor caches `not_ours` DCID for 10s so prober retransmits forward immediately!
+        let psk = [0x91u8; PSK_SIZE];
+        let wrong_psk = [0x19u8; PSK_SIZE];
+        let acceptor = QuicServerAcceptor::new(
+            vec![PeerKeyEntry {
+                binding_id: "b".to_string(),
+                psk,
+            }],
+            DEFAULT_CLIENT_CAPS,
+        );
+        let (mut prober_hs, prober_flight) =
+            QuicClientHandshake::new(wrong_psk, "cdn.example.com", None).unwrap();
+        assert!(matches!(
+            acceptor.accept(scanner, &prober_flight[0]),
+            AcceptOutcome::Pending
+        ));
+        assert!(matches!(
+            acceptor.accept(scanner, &prober_flight[1]),
+            AcceptOutcome::Stranger(_)
+        ));
+        // Retransmission of packet 0 with the same DCID must NOT return Pending (re-held);
+        // it must immediately return Stranger([resent[0]])!
+        let resent = prober_hs.resend().unwrap();
+        match acceptor.accept(scanner, &resent[0]) {
+            AcceptOutcome::Stranger(dgs) => assert_eq!(dgs.len(), 1),
+            _ => panic!("cached not_ours DCID retransmission must forward immediately as Stranger"),
         }
     }
 }

@@ -29,6 +29,17 @@ pub async fn run(cancel: CancellationToken, c: Config) -> Result<(), String> {
     let store = Arc::new(
         Store::open(&c.database, &c.deployment_key).map_err(|e| e.to_string())?,
     );
+    run_with_store(cancel, c, store).await
+}
+
+pub async fn run_with_store(
+    cancel: CancellationToken,
+    c: Config,
+    store: Arc<Store>,
+) -> Result<(), String> {
+    if c.database.is_empty() || c.deployment_key.is_empty() {
+        return Err("database and deployment_key bootstrap paths required".to_string());
+    }
     let (mut c, commit_config) = config::resolve_master(c)?;
     let ring = Arc::new(Ring::new(2000));
 
@@ -325,7 +336,7 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
     let n = s
         .ensure_embedded_node(Node {
             name,
-            role: "server".to_string(),
+            role: crate::model::ROLE_PEER.to_string(),
             address: addr.clone(),
             port,
             tunnel: LocalTLS {
@@ -342,6 +353,7 @@ pub fn embedded_node(c: &Config, s: &Store) -> Result<Node, String> {
             ..Default::default()
         })
         .map_err(|e| format!("failed to auto-register embedded server node: {}", e))?;
+    let _ = s.mark_peer_capable(&n.id);
 
     let (_, listen_port_str) = split_host_port(&c.listen_addr);
     let listen_port: i64 = listen_port_str.parse().unwrap_or(0);
@@ -487,7 +499,10 @@ pub async fn run_embedded_attempt(
     let mut count = 0usize;
     for current in &nodes {
         if current.embedded {
-            if current.id != n.id || current.role != "server" || current.revoked {
+            if current.id != n.id
+                || (current.role != "server" && current.role != crate::model::ROLE_PEER)
+                || current.revoked
+            {
                 return Err(NodeError::Other(
                     "embedded database identity mismatch or revocation".to_string(),
                 ));
@@ -520,7 +535,9 @@ pub async fn run_embedded_attempt(
                 ));
             }
             if let Some(ref snap) = parsed.snapshot {
-                if snap.node.id != n.id || snap.node.role != "server" {
+                if snap.node.id != n.id
+                    || (snap.node.role != "server" && snap.node.role != crate::model::ROLE_PEER)
+                {
                     return Err(NodeError::Other(
                         "embedded cached node identity mismatch".to_string(),
                     ));
@@ -572,7 +589,8 @@ pub async fn run_embedded_attempt(
         let _ = s.revoke_enroll_token(&n.id);
     }
 
-    node::run_with_ring(cancel, srv_config, "server", ring).await
+    let _ = s.mark_peer_capable(&n.id);
+    node::run_with_ring(cancel, srv_config, "node", ring).await
 }
 
 fn split_host_port(addr: &str) -> (String, String) {
@@ -646,5 +664,134 @@ mod tests {
         wrapped.write_all(b"pong").await.unwrap();
         drop(wrapped);
         reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_server_populates_local_host_telemetry_in_store() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use crate::auth::{KeyStore, ROLE_ADMIN};
+            use bytes::Bytes;
+            use http_body_util::{BodyExt, Full};
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("emb.db").to_string_lossy().into_owned();
+            let key = dir.path().join("emb.key").to_string_lossy().into_owned();
+            let store = Arc::new(Store::open(&db, &key).unwrap());
+            let ks = KeyStore::new(store.db());
+            ks.migrate().unwrap();
+            let admin_key = ks.create("admin", ROLE_ADMIN).unwrap();
+
+            let master_port = {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let emb_port = {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                l.local_addr().unwrap().port() as i64
+            };
+            let master_addr = format!("127.0.0.1:{}", master_port);
+
+            let mut cfg = Config {
+                listen_addr: master_addr.clone(),
+                scheme: "http".to_string(),
+                database: db,
+                deployment_key: key,
+                state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+                ..config::defaults()
+            };
+            cfg.embedded_server.enabled = true;
+            cfg.embedded_server.port = emb_port;
+
+            let cancel = CancellationToken::new();
+            let master_cancel = cancel.child_token();
+            let store_for_master = Arc::clone(&store);
+            let master_handle = tokio::spawn(async move {
+                run_with_store(master_cancel, cfg, store_for_master)
+                    .await
+                    .unwrap();
+            });
+
+            // 1. Wait for embedded server to register and populate local HostFacts + HostMetrics in Store
+            let mut emb_reported = None;
+            for _ in 0..80 {
+                if let Ok(nodes) = store.reported_nodes() {
+                    if let Some(found) = nodes
+                        .into_iter()
+                        .find(|r| r.node.embedded && r.telemetry.is_some())
+                    {
+                        emb_reported = Some(found);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let emb = emb_reported.expect("embedded server must populate host telemetry in Store");
+            let telem = emb.telemetry.as_ref().unwrap();
+            let facts = telem.facts.as_ref().expect("embedded facts must be present");
+            let metrics = telem
+                .metrics
+                .as_ref()
+                .expect("embedded metrics must be present");
+            assert!(!facts.os.is_empty());
+            assert!(!facts.arch.is_empty());
+            assert!(facts.cpu_cores >= 1);
+            assert!(!metrics.boot_id.is_empty());
+            assert!(
+                telem.exit_ipv4.is_empty() && telem.exit_ipv6.is_empty(),
+                "loopback embedded control connection must not record 127.0.0.1 as public exit IP"
+            );
+            assert!(telem.updated_at > 1_700_000_000);
+            assert!((telem.updated_at - emb.node.last_seen).abs() <= 5);
+
+            // 2. Sleep 500ms so >= 450ms spacing passes while embedded node is parked in 15s idle poll,
+            //    then open SSE /api/v1/stream and verify embedded node wakes immediately and emits live "telemetry"!
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            let tcp = tokio::net::TcpStream::connect(&master_addr).await.unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let sse_req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/stream")
+                .header("Host", &master_addr)
+                .header("Authorization", format!("Bearer {}", admin_key))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let sse_resp = sender.send_request(sse_req).await.unwrap();
+            assert_eq!(sse_resp.status(), 200);
+            let mut body = sse_resp.into_body();
+
+            let wake_t0 = Instant::now();
+            let mut saw_emb_sse = false;
+            let mut buf_str = String::new();
+            while wake_t0.elapsed() < Duration::from_secs(4) {
+                let Some(frame_res) = body.frame().await else {
+                    break;
+                };
+                if let Ok(frame) = frame_res {
+                    if let Ok(data) = frame.into_data() {
+                        buf_str.push_str(&String::from_utf8_lossy(&data));
+                        if buf_str.contains("event: telemetry\n") && buf_str.contains(&emb.node.id) {
+                            saw_emb_sse = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_emb_sse,
+                "embedded gateway must wake on viewer SSE connect and stream live telemetry event, got: {buf_str}"
+            );
+
+            cancel.cancel();
+            let _ = master_handle.await;
+        })
+        .await
+        .expect("embedded_server telemetry test timed out");
     }
 }

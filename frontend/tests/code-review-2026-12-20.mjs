@@ -214,7 +214,7 @@ test('F-C4 & I-5: Mobile <= 768px inputs/textareas stay >= 16px without !importa
   assert.doesNotMatch(onboarding, /<textarea[\s\S]{0,200}?fontSize:\s*['"]var\(--fs-caption\)['"]/)
 
   const settings = read('../src/views/SettingsView.tsx')
-  assert.match(settings, /justifyContent:\s*'flex-end'[\s\S]{0,360}?dict\.settings\.saveConfig/)
+  assert.match(settings, /className="form-actions"[\s\S]{0,360}?dict\.settings\.saveConfig/)
 })
 
 test('I-1..I-6 & M-1..M-4: Topology protocol matcher, CJK visual truncation, 7-locale topology dict, non-passive wheel, and history back cleanup', () => {

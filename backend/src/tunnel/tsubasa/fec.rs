@@ -57,8 +57,33 @@ const fn build_gf_mul(exp: &[u8; 512], log: &[u8; 256]) -> [[u8; 256]; 256] {
     table
 }
 
+#[derive(Clone, Copy)]
+struct NibbleTables {
+    lo: [u8; 16],
+    hi: [u8; 16],
+}
+
+const fn build_gf_nibble_tables(mul: &[[u8; 256]; 256]) -> [NibbleTables; 256] {
+    let mut out = [NibbleTables {
+        lo: [0u8; 16],
+        hi: [0u8; 16],
+    }; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let mut i = 0usize;
+        while i < 16 {
+            out[c].lo[i] = mul[c][i];
+            out[c].hi[i] = mul[c][i << 4];
+            i += 1;
+        }
+        c += 1;
+    }
+    out
+}
+
 static GF_TABLES: ([u8; 512], [u8; 256]) = build_gf_exp_log();
 static GF_MUL: [[u8; 256]; 256] = build_gf_mul(&GF_TABLES.0, &GF_TABLES.1);
+static GF_NIBBLE: [NibbleTables; 256] = build_gf_nibble_tables(&GF_MUL);
 
 #[inline]
 pub fn gmul(a: u8, b: u8) -> u8 {
@@ -75,21 +100,309 @@ pub fn ginv(a: u8) -> u8 {
 }
 
 #[inline]
-pub fn add_mul(dst: &mut [u8], src: &[u8], coeff: u8) {
-    if coeff == 0 {
-        return;
-    }
+fn gf256_xor_scalar(dst: &mut [u8], src: &[u8]) {
     let n = dst.len().min(src.len());
-    if coeff == 1 {
-        for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
-            *d ^= s;
+    let mut i = 0usize;
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= dst.len(), src.len()`; unaligned 8-byte reads/writes are valid.
+        unsafe {
+            let dv = (d_ptr.add(i) as *const u64).read_unaligned();
+            let sv = (s_ptr.add(i) as *const u64).read_unaligned();
+            (d_ptr.add(i) as *mut u64).write_unaligned(dv ^ sv);
         }
-        return;
+        i += 8;
     }
+    while i < n {
+        dst[i] ^= src[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn gf256_add_mul_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
+    let n = dst.len().min(src.len());
     let row = &GF_MUL[coeff as usize];
     for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
         *d ^= row[s as usize];
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_xor_avx2(dst: &mut [u8], src: &[u8]) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let d0 = _mm256_loadu_si256(d_ptr.add(i) as *const __m256i);
+        let s0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+        let d1 = _mm256_loadu_si256(d_ptr.add(i + 32) as *const __m256i);
+        let s1 = _mm256_loadu_si256(s_ptr.add(i + 32) as *const __m256i);
+        _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(d0, s0));
+        _mm256_storeu_si256(d_ptr.add(i + 32) as *mut __m256i, _mm256_xor_si256(d1, s1));
+        i += 64;
+    }
+    if i + 32 <= n {
+        let d0 = _mm256_loadu_si256(d_ptr.add(i) as *const __m256i);
+        let s0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+        _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(d0, s0));
+        i += 32;
+    }
+    if i < n {
+        gf256_xor_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_add_mul_avx2(dst: &mut [u8], src: &[u8], lo_tbl: &[u8; 16], hi_tbl: &[u8; 16], coeff: u8) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let lo128 = _mm_loadu_si128(lo_tbl.as_ptr() as *const __m128i);
+    let hi128 = _mm_loadu_si128(hi_tbl.as_ptr() as *const __m128i);
+    let tbl_lo = _mm256_broadcastsi128_si256(lo128);
+    let tbl_hi = _mm256_broadcastsi128_si256(hi128);
+    let mask_0f = _mm256_set1_epi8(0x0f);
+
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let s0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+        let s1 = _mm256_loadu_si256(s_ptr.add(i + 32) as *const __m256i);
+
+        let lo0 = _mm256_and_si256(s0, mask_0f);
+        let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+        let p0 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(tbl_lo, lo0),
+            _mm256_shuffle_epi8(tbl_hi, hi0),
+        );
+
+        let lo1 = _mm256_and_si256(s1, mask_0f);
+        let hi1 = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask_0f);
+        let p1 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(tbl_lo, lo1),
+            _mm256_shuffle_epi8(tbl_hi, hi1),
+        );
+
+        let d0 = _mm256_loadu_si256(d_ptr.add(i) as *const __m256i);
+        let d1 = _mm256_loadu_si256(d_ptr.add(i + 32) as *const __m256i);
+        _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(d0, p0));
+        _mm256_storeu_si256(d_ptr.add(i + 32) as *mut __m256i, _mm256_xor_si256(d1, p1));
+        i += 64;
+    }
+    if i + 32 <= n {
+        let s0 = _mm256_loadu_si256(s_ptr.add(i) as *const __m256i);
+        let lo0 = _mm256_and_si256(s0, mask_0f);
+        let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+        let p0 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(tbl_lo, lo0),
+            _mm256_shuffle_epi8(tbl_hi, hi0),
+        );
+        let d0 = _mm256_loadu_si256(d_ptr.add(i) as *const __m256i);
+        _mm256_storeu_si256(d_ptr.add(i) as *mut __m256i, _mm256_xor_si256(d0, p0));
+        i += 32;
+    }
+    if i + 16 <= n {
+        let mask128 = _mm_set1_epi8(0x0f);
+        let s0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
+        let lo0 = _mm_and_si128(s0, mask128);
+        let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask128);
+        let p0 = _mm_xor_si128(
+            _mm_shuffle_epi8(lo128, lo0),
+            _mm_shuffle_epi8(hi128, hi0),
+        );
+        let d0 = _mm_loadu_si128(d_ptr.add(i) as *const __m128i);
+        _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, _mm_xor_si128(d0, p0));
+        i += 16;
+    }
+    if i < n {
+        gf256_add_mul_scalar(&mut dst[i..n], &src[i..n], coeff);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_add_mul_ssse3(dst: &mut [u8], src: &[u8], lo_tbl: &[u8; 16], hi_tbl: &[u8; 16], coeff: u8) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let tbl_lo = _mm_loadu_si128(lo_tbl.as_ptr() as *const __m128i);
+    let tbl_hi = _mm_loadu_si128(hi_tbl.as_ptr() as *const __m128i);
+    let mask_0f = _mm_set1_epi8(0x0f);
+
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let s0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
+        let s1 = _mm_loadu_si128(s_ptr.add(i + 16) as *const __m128i);
+
+        let lo0 = _mm_and_si128(s0, mask_0f);
+        let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_0f);
+        let p0 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, lo0), _mm_shuffle_epi8(tbl_hi, hi0));
+
+        let lo1 = _mm_and_si128(s1, mask_0f);
+        let hi1 = _mm_and_si128(_mm_srli_epi16(s1, 4), mask_0f);
+        let p1 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, lo1), _mm_shuffle_epi8(tbl_hi, hi1));
+
+        let d0 = _mm_loadu_si128(d_ptr.add(i) as *const __m128i);
+        let d1 = _mm_loadu_si128(d_ptr.add(i + 16) as *const __m128i);
+        _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, _mm_xor_si128(d0, p0));
+        _mm_storeu_si128(d_ptr.add(i + 16) as *mut __m128i, _mm_xor_si128(d1, p1));
+        i += 32;
+    }
+    if i + 16 <= n {
+        let s0 = _mm_loadu_si128(s_ptr.add(i) as *const __m128i);
+        let lo0 = _mm_and_si128(s0, mask_0f);
+        let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_0f);
+        let p0 = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, lo0), _mm_shuffle_epi8(tbl_hi, hi0));
+        let d0 = _mm_loadu_si128(d_ptr.add(i) as *const __m128i);
+        _mm_storeu_si128(d_ptr.add(i) as *mut __m128i, _mm_xor_si128(d0, p0));
+        i += 16;
+    }
+    if i < n {
+        gf256_add_mul_scalar(&mut dst[i..n], &src[i..n], coeff);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gf256_xor_neon(dst: &mut [u8], src: &[u8]) {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(src.len());
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = vld1q_u8(d_ptr.add(i));
+        let s0 = vld1q_u8(s_ptr.add(i));
+        let d1 = vld1q_u8(d_ptr.add(i + 16));
+        let s1 = vld1q_u8(s_ptr.add(i + 16));
+        vst1q_u8(d_ptr.add(i), veorq_u8(d0, s0));
+        vst1q_u8(d_ptr.add(i + 16), veorq_u8(d1, s1));
+        i += 32;
+    }
+    if i + 16 <= n {
+        let d0 = vld1q_u8(d_ptr.add(i));
+        let s0 = vld1q_u8(s_ptr.add(i));
+        vst1q_u8(d_ptr.add(i), veorq_u8(d0, s0));
+        i += 16;
+    }
+    if i < n {
+        gf256_xor_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gf256_add_mul_neon(dst: &mut [u8], src: &[u8], lo_tbl: &[u8; 16], hi_tbl: &[u8; 16], coeff: u8) {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(src.len());
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let tbl_lo = vld1q_u8(lo_tbl.as_ptr());
+    let tbl_hi = vld1q_u8(hi_tbl.as_ptr());
+    let mask_0f = vdupq_n_u8(0x0f);
+
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let s0 = vld1q_u8(s_ptr.add(i));
+        let s1 = vld1q_u8(s_ptr.add(i + 16));
+
+        let lo0 = vandq_u8(s0, mask_0f);
+        let hi0 = vshrq_n_u8::<4>(s0);
+        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
+
+        let lo1 = vandq_u8(s1, mask_0f);
+        let hi1 = vshrq_n_u8::<4>(s1);
+        let p1 = veorq_u8(vqtbl1q_u8(tbl_lo, lo1), vqtbl1q_u8(tbl_hi, hi1));
+
+        let d0 = vld1q_u8(d_ptr.add(i));
+        let d1 = vld1q_u8(d_ptr.add(i + 16));
+        vst1q_u8(d_ptr.add(i), veorq_u8(d0, p0));
+        vst1q_u8(d_ptr.add(i + 16), veorq_u8(d1, p1));
+        i += 32;
+    }
+    if i + 16 <= n {
+        let s0 = vld1q_u8(s_ptr.add(i));
+        let lo0 = vandq_u8(s0, mask_0f);
+        let hi0 = vshrq_n_u8::<4>(s0);
+        let p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
+        let d0 = vld1q_u8(d_ptr.add(i));
+        vst1q_u8(d_ptr.add(i), veorq_u8(d0, p0));
+        i += 16;
+    }
+    if i < n {
+        gf256_add_mul_scalar(&mut dst[i..n], &src[i..n], coeff);
+    }
+}
+
+#[inline]
+pub fn gf256_xor_slice(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime feature detected; slices have exact length `n`.
+            unsafe { gf256_xor_avx2(&mut dst[..n], &src[..n]) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline mandatory on all aarch64 targets; slices have length `n`.
+        unsafe { gf256_xor_neon(&mut dst[..n], &src[..n]) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    gf256_xor_scalar(&mut dst[..n], &src[..n]);
+}
+
+#[inline]
+pub fn gf256_add_mul_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
+    if coeff == 0 {
+        return;
+    }
+    let n = dst.len().min(src.len());
+    if n == 0 {
+        return;
+    }
+    if coeff == 1 {
+        gf256_xor_slice(&mut dst[..n], &src[..n]);
+        return;
+    }
+    let nt = &GF_NIBBLE[coeff as usize];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime feature detected; slices have exact length `n`.
+            unsafe { gf256_add_mul_avx2(&mut dst[..n], &src[..n], &nt.lo, &nt.hi, coeff) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 runtime feature detected; slices have exact length `n`.
+            unsafe { gf256_add_mul_ssse3(&mut dst[..n], &src[..n], &nt.lo, &nt.hi, coeff) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline mandatory on all aarch64 targets; slices have length `n`.
+        unsafe { gf256_add_mul_neon(&mut dst[..n], &src[..n], &nt.lo, &nt.hi, coeff) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    gf256_add_mul_scalar(&mut dst[..n], &src[..n], coeff);
+}
+
+#[inline]
+pub fn add_mul(dst: &mut [u8], src: &[u8], coeff: u8) {
+    gf256_add_mul_slice(dst, src, coeff);
 }
 
 #[inline]
@@ -139,7 +452,9 @@ pub struct SlidingFecEncoder {
     ring: Vec<Option<(u32, Vec<u8>)>>,
     next_seq: u32,
     emitted_total: usize,
+    contiguous_ring_len: usize,
     unrepaired_count: usize,
+    unrepaired_span: usize,
     credit: f64,
     repair_seed: u8,
 }
@@ -153,7 +468,9 @@ impl SlidingFecEncoder {
             ring: vec![None; FEC_WINDOW_SIZE],
             next_seq: 0,
             emitted_total: 0,
+            contiguous_ring_len: 0,
             unrepaired_count: 0,
+            unrepaired_span: 0,
             credit: 0.0,
             repair_seed: 0,
         }
@@ -164,6 +481,7 @@ impl SlidingFecEncoder {
         if !enabled {
             self.credit = 0.0;
             self.unrepaired_count = 0;
+            self.unrepaired_span = 0;
         }
     }
 
@@ -190,6 +508,42 @@ impl SlidingFecEncoder {
         }
     }
 
+    /// Wraps `payload` as a sequenced `TYPE_SOURCE` frame so the receiver's `SlidingFecDecoder`
+    /// still tracks sequence gaps / `observed_loss_rate()`, while taking the zero-copy fast path
+    /// (`contiguous_ring_len = 0`) when `unrepaired_count == 0`. When `unrepaired_count > 0`
+    /// (pending unrepaired UDP datagram / stream-open frames exist in the window), preserves FEC
+    /// `credit` + `unrepaired_count`, records the symbol in `ring`, and flushes a repair frame
+    /// before the oldest unrepaired protected packet scrolls past `window_size`.
+    pub fn encode_source_unprotected(&mut self, payload: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        debug_assert!(payload.len() <= u16::MAX as usize);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.emitted_total = self.emitted_total.saturating_add(1);
+
+        let mut frame = Vec::with_capacity(SOURCE_HDR_LEN + payload.len());
+        frame.push(TYPE_SOURCE);
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(payload);
+
+        if !self.fec_enabled || self.unrepaired_count == 0 {
+            self.contiguous_ring_len = 0;
+            self.unrepaired_span = 0;
+            self.credit = 0.0;
+            return (frame, Vec::new());
+        }
+
+        let sym = encode_symbol(payload);
+        self.ring[(seq as usize) % FEC_WINDOW_SIZE] = Some((seq, sym));
+        self.contiguous_ring_len = (self.contiguous_ring_len + 1).min(self.window_size);
+        self.unrepaired_span = self.unrepaired_span.saturating_add(1);
+        if self.unrepaired_span >= self.window_size {
+            let repairs = self.flush_repairs();
+            (frame, repairs)
+        } else {
+            (frame, Vec::new())
+        }
+    }
+
     pub fn encode_source(&mut self, payload: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
         debug_assert!(payload.len() <= u16::MAX as usize);
         let seq = self.next_seq;
@@ -203,20 +557,28 @@ impl SlidingFecEncoder {
 
         let sym = encode_symbol(payload);
         self.ring[(seq as usize) % FEC_WINDOW_SIZE] = Some((seq, sym));
+        self.contiguous_ring_len = (self.contiguous_ring_len + 1).min(self.window_size);
 
         let mut repairs = Vec::new();
         if self.fec_enabled {
             self.unrepaired_count = self.unrepaired_count.saturating_add(1);
+            self.unrepaired_span = self.unrepaired_span.saturating_add(1);
             let ratio = self.redundancy_ratio();
             self.credit += ratio;
-            while self.credit >= 1.0 {
-                let span = self.emitted_total.min(self.window_size);
-                let first_seq = self.next_seq.wrapping_sub(span as u32);
-                if let Some(repair) = self.emit_repair_single(first_seq, span) {
-                    repairs.push(repair);
+            while self.credit >= 1.0 || self.unrepaired_span >= self.window_size {
+                let span = self.contiguous_ring_len.min(self.window_size);
+                if span > 0 {
+                    let first_seq = self.next_seq.wrapping_sub(span as u32);
+                    if let Some(repair) = self.emit_repair_single(first_seq, span) {
+                        repairs.push(repair);
+                    }
                 }
-                self.credit -= 1.0;
+                self.credit = (self.credit - 1.0).max(0.0);
                 self.unrepaired_count = 0;
+                self.unrepaired_span = 0;
+                if self.credit < 1.0 {
+                    break;
+                }
             }
         }
         (frame, repairs)
@@ -243,17 +605,18 @@ impl SlidingFecEncoder {
     }
 
     pub fn flush_repairs(&mut self) -> Vec<Vec<u8>> {
-        if !self.fec_enabled || self.unrepaired_count == 0 || self.emitted_total == 0 {
+        let span = self.contiguous_ring_len.min(self.window_size);
+        if !self.fec_enabled || self.unrepaired_count == 0 || span == 0 {
             return Vec::new();
         }
         let pending = self.unrepaired_count;
         let num_repairs = ((pending as f64 * self.redundancy_ratio()).ceil() as usize)
             .max(1)
             .min(pending.min(4));
-        let span = self.emitted_total.min(self.window_size);
         let first_seq = self.next_seq.wrapping_sub(span as u32);
         let repairs = self.emit_repairs_for_window(first_seq, span, num_repairs);
         self.unrepaired_count = 0;
+        self.unrepaired_span = 0;
         self.credit = 0.0;
         repairs
     }
@@ -325,8 +688,10 @@ impl EquationRow {
         for (_, coeff) in &mut self.terms {
             *coeff = gmul(*coeff, inv);
         }
-        for b in &mut self.rhs {
-            *b = gmul(*b, inv);
+        if !self.rhs.is_empty() {
+            let mut scaled = vec![0u8; self.rhs.len()];
+            gf256_add_mul_slice(&mut scaled, &self.rhs, inv);
+            self.rhs = scaled;
         }
     }
 
@@ -398,9 +763,7 @@ pub struct SlidingFecDecoder {
     ring: Vec<Option<SourceEntry>>,
     raw_seen: Vec<Option<u32>>,
     latest_seq: Option<u32>,
-    first_raw_seq: Option<u32>,
-    last_raw_seq: Option<u32>,
-    raw_count: u64,
+    first_expected_seq: Option<u32>,
     equations: Vec<EquationRow>,
 }
 
@@ -410,9 +773,7 @@ impl SlidingFecDecoder {
             ring: vec![None; FEC_WINDOW_SIZE],
             raw_seen: vec![None; FEC_WINDOW_SIZE],
             latest_seq: None,
-            first_raw_seq: None,
-            last_raw_seq: None,
-            raw_count: 0,
+            first_expected_seq: None,
             equations: Vec::with_capacity(FEC_MAX_MISSING),
         }
     }
@@ -449,11 +810,11 @@ impl SlidingFecDecoder {
     /// Estimates **pre-FEC** source packet loss rate over the recent aged window
     /// so FEC redundancy does not artificially dial down when repairs succeed.
     pub fn observed_loss_rate(&self) -> f64 {
-        let (Some(first), Some(last)) = (self.first_raw_seq, self.last_raw_seq) else {
+        let (Some(first), Some(last)) = (self.first_expected_seq, self.latest_seq) else {
             return 0.0;
         };
         let total_span = last.wrapping_sub(first).saturating_add(1);
-        if total_span < LOSS_MIN_SAMPLE || self.raw_count == 0 {
+        if total_span < LOSS_MIN_SAMPLE {
             return 0.0;
         }
         let (start, span) = if total_span > LOSS_SAMPLE_LAG + LOSS_SAMPLE_SPAN {
@@ -467,6 +828,9 @@ impl SlidingFecDecoder {
         } else {
             (first, total_span.min(LOSS_SAMPLE_SPAN))
         };
+        if span == 0 {
+            return 0.0;
+        }
 
         let mut seen = 0u32;
         for i in 0..span {
@@ -476,7 +840,7 @@ impl SlidingFecDecoder {
             }
         }
         if seen == 0 {
-            return 0.0;
+            return 1.0;
         }
         ((span - seen) as f64 / span as f64).clamp(0.0, 1.0)
     }
@@ -540,18 +904,20 @@ impl SlidingFecDecoder {
         true
     }
 
+    fn record_expected(&mut self, seq: u32) {
+        match self.first_expected_seq {
+            None => self.first_expected_seq = Some(seq),
+            Some(cur) if seq_gt(cur, seq) && cur.wrapping_sub(seq) < FEC_WINDOW_SIZE as u32 => {
+                self.first_expected_seq = Some(seq);
+            }
+            _ => {}
+        }
+    }
+
     fn record_raw_seen(&mut self, seq: u32) {
-        if self.first_raw_seq.is_none() {
-            self.first_raw_seq = Some(seq);
-        }
-        if self.last_raw_seq.is_none_or(|cur| seq_gt(seq, cur)) {
-            self.last_raw_seq = Some(seq);
-        }
+        self.record_expected(seq);
         let slot = &mut self.raw_seen[(seq as usize) % FEC_WINDOW_SIZE];
-        if *slot != Some(seq) {
-            *slot = Some(seq);
-            self.raw_count = self.raw_count.saturating_add(1);
-        }
+        *slot = Some(seq);
     }
 
     fn ingest_source(&mut self, seq: u32, payload: &[u8]) -> Vec<(u32, Vec<u8>)> {
@@ -586,6 +952,7 @@ impl SlidingFecDecoder {
         seed: u8,
         sym: &[u8],
     ) -> Vec<(u32, Vec<u8>)> {
+        self.record_expected(first_seq);
         let last_in_window = first_seq.wrapping_add((count - 1) as u32);
         self.advance_latest(last_in_window);
         let Some(latest) = self.latest_seq else {
@@ -960,5 +1327,153 @@ mod tests {
             Some((1, pkt1_payload)),
             "RREF must eliminate existing non-leading pivot 5 (and 7) to solve packet 1 immediately"
         );
+    }
+
+    #[test]
+    fn simd_gf256_add_mul_matches_scalar_across_all_256_coeffs_and_alignments() {
+        let lengths = [0usize, 1, 15, 16, 31, 32, 63, 64, 1200, 1373];
+        let max_len = 1373 + 8;
+        let mut src_storage = vec![0u8; max_len];
+        for (i, b) in src_storage.iter_mut().enumerate() {
+            // Cycle through all 256 byte values with non-trivial bit patterns.
+            *b = ((i.wrapping_mul(73).wrapping_add(i >> 2).wrapping_add(19)) & 0xff) as u8;
+        }
+        // Guarantee all 256 byte values appear in the 1200/1373 slices.
+        for v in 0usize..256 {
+            src_storage[8 + v] = v as u8;
+        }
+
+        for coeff in 0u16..=255 {
+            let c = coeff as u8;
+            for &len in &lengths {
+                for dst_off in 0..4usize {
+                    let src_off = (dst_off * 3 + (c as usize)) % 4;
+                    let mut dst_simd = vec![0u8; dst_off + len + 4];
+                    for (i, b) in dst_simd.iter_mut().enumerate() {
+                        *b = ((i.wrapping_mul(41).wrapping_add(c as usize * 7)) & 0xff) as u8;
+                    }
+                    let mut dst_scalar = dst_simd.clone();
+                    let src_slice = &src_storage[src_off..src_off + len];
+
+                    gf256_add_mul_slice(&mut dst_simd[dst_off..dst_off + len], src_slice, c);
+                    for i in 0..len {
+                        dst_scalar[dst_off + i] ^= gmul(c, src_slice[i]);
+                    }
+                    assert_eq!(
+                        dst_simd, dst_scalar,
+                        "gf256_add_mul_slice mismatch for coeff={c:#04x}, len={len}, dst_off={dst_off}, src_off={src_off}"
+                    );
+                }
+            }
+        }
+
+        // Also test gf256_xor_slice across alignments and lengths.
+        for &len in &lengths {
+            for off in 0..4usize {
+                let mut a = vec![0xA5u8; off + len + 4];
+                let mut b = a.clone();
+                let s = &src_storage[off..off + len];
+                gf256_xor_slice(&mut a[off..off + len], s);
+                for i in 0..len {
+                    b[off + i] ^= s[i];
+                }
+                assert_eq!(a, b, "gf256_xor_slice mismatch at len={len}, off={off}");
+            }
+        }
+
+        // Verify observed_loss_rate returns 1.0 (not 0.0) under 100% loss in the sample window.
+        let mut dec = SlidingFecDecoder::new();
+        let mut f0 = vec![TYPE_SOURCE, 0, 0, 0, 0, 0x42];
+        let _ = dec.ingest_frame(&f0);
+        // Jump to seq 120 so aged sample window [25..105] has seen == 0 (100% loss).
+        f0[1..5].copy_from_slice(&120u32.to_be_bytes());
+        let _ = dec.ingest_frame(&f0);
+        assert!(
+            (dec.observed_loss_rate() - 1.0).abs() < 1e-6,
+            "100% loss in aged sample window must report 1.0, got {}",
+            dec.observed_loss_rate()
+        );
+    }
+
+    #[test]
+    fn interleaved_unprotected_stream_and_protected_datagram_preserves_fec_recovery() {
+        let mut enc = SlidingFecEncoder::new(true, 8);
+        let mut dec = SlidingFecDecoder::new();
+
+        // Interleave protected UDP datagrams (`encode_source`) with clean-link unprotected
+        // stream frames (`encode_source_unprotected`). Drop the first UDP datagram (seq 0)
+        // and verify FEC credit + contiguous ring symbols are preserved so repair frames
+        // still emit and recover the dropped UDP datagram!
+        let dropped_udp = b"udp-datagram-0-must-recover".to_vec();
+        let mut emitted_repairs = 0usize;
+        let mut recovered_payloads: Vec<Vec<u8>> = Vec::new();
+
+        for i in 0..16usize {
+            if i % 2 == 0 {
+                let payload = if i == 0 {
+                    dropped_udp.clone()
+                } else {
+                    format!("udp-datagram-{i}").into_bytes()
+                };
+                let (src, repairs) = enc.encode_source(&payload);
+                if i != 0 {
+                    for (_, p) in dec.ingest_frame(&src) {
+                        recovered_payloads.push(p);
+                    }
+                }
+                for r in repairs {
+                    emitted_repairs += 1;
+                    for (_, p) in dec.ingest_frame(&r) {
+                        recovered_payloads.push(p);
+                    }
+                }
+            } else {
+                let stream_payload = format!("stream-chunk-{i}").into_bytes();
+                let (src, repairs) = enc.encode_source_unprotected(&stream_payload);
+                for (_, p) in dec.ingest_frame(&src) {
+                    recovered_payloads.push(p);
+                }
+                for r in repairs {
+                    emitted_repairs += 1;
+                    for (_, p) in dec.ingest_frame(&r) {
+                        recovered_payloads.push(p);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            emitted_repairs >= 1,
+            "interleaved unprotected stream frames must not zero out UDP datagram FEC credit"
+        );
+        assert!(
+            recovered_payloads.iter().any(|p| p == &dropped_udp),
+            "FEC repair must recover dropped UDP datagram across interleaved unprotected stream frames"
+        );
+
+        // Also verify 1 dropped UDP datagram followed by 7 unprotected stream frames flushes
+        // a repair at window_size (8) and then resumes the zero-copy fast path (0 repairs).
+        let single_udp = b"lone-udp-before-stream-burst".to_vec();
+        let (_, r0) = enc.encode_source(&single_udp);
+        assert!(r0.is_empty());
+        let mut recovered2 = Vec::new();
+        for j in 0..7usize {
+            let (s_src, s_rep) = enc.encode_source_unprotected(format!("burst-{j}").as_bytes());
+            for (_, p) in dec.ingest_frame(&s_src) {
+                recovered2.push(p);
+            }
+            for r in s_rep {
+                for (_, p) in dec.ingest_frame(&r) {
+                    recovered2.push(p);
+                }
+            }
+        }
+        assert!(
+            recovered2.iter().any(|p| p == &single_udp),
+            "window-boundary flush must recover single dropped UDP datagram followed by unprotected stream burst"
+        );
+        let (_, fast_rep) = enc.encode_source_unprotected(b"pure-stream-fast-path");
+        assert!(fast_rep.is_empty());
+        assert_eq!(enc.contiguous_ring_len, 0);
     }
 }

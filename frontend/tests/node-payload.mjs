@@ -934,3 +934,212 @@ test('Tsubasa isolates tsubasaPassword from Hysteria2 password, normalizes 0 max
     'tcp',
   )
 })
+
+test('nodeHasInbound, buildPeerNodeSavePayload, and nodeRouteBreakdown support pure-outbound and multi-protocol inbound peers', () => {
+  const { format, payload } = loadModules()
+
+  assert.equal(format.nodeHasInbound(null), false)
+  assert.equal(format.nodeHasInbound(undefined), false)
+
+  // 1. Pure-outbound peer payload (enableInbound === false) emits role: 'peer', empty address/port, and zero tunnels/connect_endpoints
+  const initOut = payload.nodeToMultiDraft(undefined, 'NAS-Home')
+  assert.equal(initOut.enableInbound, false, 'Brand-new peer draft defaults enableInbound to false')
+  initOut.meta.name = '  Home-NAS  '
+  const pureOutboundPayload = JSON.parse(
+    JSON.stringify(
+      payload.buildPeerNodeSavePayload(initOut.meta, false, initOut.sharedEndpoints, initOut.tunnels),
+    ),
+  )
+  assert.deepEqual(pureOutboundPayload, {
+    name: 'Home-NAS',
+    role: 'peer',
+    address: '',
+    port: 0,
+  })
+
+  initOut.meta.mode = 'offline'
+  const offlineOutboundPayload = JSON.parse(
+    JSON.stringify(
+      payload.buildPeerNodeSavePayload(initOut.meta, false, initOut.sharedEndpoints, initOut.tunnels),
+    ),
+  )
+  assert.deepEqual(offlineOutboundPayload, {
+    name: 'Home-NAS',
+    role: 'peer',
+    mode: 'offline',
+    address: '',
+    port: 0,
+  })
+
+  const savedOutboundNode = {
+    id: 'peer-out-1',
+    ...pureOutboundPayload,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 100,
+    error: '',
+  }
+  assert.equal(format.nodeHasInbound(savedOutboundNode), false)
+  assert.equal(payload.nodeToMultiDraft(savedOutboundNode).enableInbound, false)
+
+  // 2. Multi-protocol inbound peer payload (enableInbound === true) emits role: 'peer', connect_endpoints, tunnel, and tunnels
+  const initIn = payload.nodeToMultiDraft(undefined, 'Relay-HK')
+  initIn.meta.name = 'Relay-HK'
+  initIn.sharedEndpoints[0].host = '203.0.113.55'
+  Object.assign(initIn.tunnels[0].config, {
+    listen: '0.0.0.0',
+    listenPort: '443',
+    protocol: 'vless',
+    transport: 'tcp',
+    security: 'reality',
+    dest: 'www.microsoft.com:443',
+    privateKey: 'privkey-hk',
+    shortIDs: 'a1b2c3d4',
+    names: 'www.microsoft.com',
+  })
+  const tsEntry = payload.createNewTunnelDraftEntry(initIn.tunnels, initIn.sharedEndpoints)
+  Object.assign(tsEntry.config, {
+    listen: '0.0.0.0',
+    listenPort: '443',
+    protocol: 'tsubasa',
+    transport: 'quic',
+    tsubasaPassword: 'tsubasa-peer-secret-key-0123456789abcdef',
+    tsubasaLook: 'quic',
+    tsubasaLookDomain: 'cloudflare.com',
+    tsubasaPortCount: 2,
+    tsubasaFec: true,
+  })
+  initIn.tunnels.push(tsEntry)
+
+  const inboundPeerPayload = payload.buildPeerNodeSavePayload(
+    initIn.meta,
+    true,
+    initIn.sharedEndpoints,
+    initIn.tunnels,
+  )
+  assert.equal(inboundPeerPayload.role, 'peer')
+  assert.equal(inboundPeerPayload.address, '203.0.113.55')
+  assert.equal(inboundPeerPayload.port, 443)
+  assert.equal(inboundPeerPayload.tunnels.length, 2)
+  assert.equal(inboundPeerPayload.tunnels[0].tunnel.protocol, 'vless')
+  assert.equal(inboundPeerPayload.tunnels[1].tunnel.protocol, 'tsubasa')
+
+  const savedInboundPeer = {
+    id: 'peer-in-1',
+    ...inboundPeerPayload,
+    revoked: false,
+    desired_revision: 2,
+    applied_revision: 2,
+    last_seen: 200,
+    error: '',
+  }
+  assert.equal(format.nodeHasInbound(savedInboundPeer), true)
+  assert.equal(format.nodeMatchesProtocol(savedInboundPeer, 'reality'), true)
+  assert.equal(format.nodeMatchesProtocol(savedInboundPeer, 'tsubasa'), true)
+  assert.equal(format.nodeMatchesProtocol(savedInboundPeer, 'hysteria2'), false)
+  assert.equal(format.nodeMatchesProtocol(savedOutboundNode, 'vless'), false)
+  assert.equal(payload.nodeToMultiDraft(savedInboundPeer).enableInbound, true)
+
+  // Disabled-only inbound entries report nodeHasInbound === false while keeping legacy server/client compatibility
+  const allDisabledPeer = {
+    ...savedInboundPeer,
+    port: 0,
+    tunnel: {},
+    tunnels: savedInboundPeer.tunnels.map((t) => ({ ...t, enabled: false })),
+  }
+  assert.equal(format.nodeHasInbound(allDisabledPeer), false)
+  assert.equal(
+    format.nodeHasInbound({
+      id: 'legacy-srv',
+      name: 'Legacy-GW',
+      role: 'server',
+      address: '1.2.3.4',
+      port: 443,
+      tunnel: { protocol: 'vless', listen_port: 443 },
+      revoked: false,
+      desired_revision: 1,
+      applied_revision: 1,
+      last_seen: 100,
+      error: '',
+    }),
+    true,
+  )
+  assert.equal(
+    format.nodeHasInbound({
+      id: 'legacy-cli',
+      name: 'Legacy-CLI',
+      role: 'client',
+      address: '',
+      port: 0,
+      revoked: false,
+      desired_revision: 1,
+      applied_revision: 1,
+      last_seen: 100,
+      error: '',
+    }),
+    false,
+  )
+
+  // 3. Route participation breakdown (ingress / relay / egress) across single-hop and multi-hop routes
+  const sampleMappings = [
+    {
+      id: 'm1',
+      name: '2-Hop Transit',
+      server_id: 'peer-out-1',
+      client_id: 'peer-out-2',
+      ingress_node_id: 'peer-out-1',
+      egress_node_id: 'peer-out-2',
+      hops: [
+        { next_node_id: 'peer-in-1', resolved_direction: 'forward' },
+        { next_node_id: 'peer-out-2', resolved_direction: 'reverse' },
+      ],
+      pool: 2,
+      mux: false,
+      listen_host: '0.0.0.0',
+      listen_port: 10080,
+      target_host: '127.0.0.1',
+      target_port: 8080,
+      enabled: true,
+    },
+    {
+      id: 'm2',
+      name: 'Direct Reverse',
+      server_id: 'peer-in-1',
+      client_id: 'peer-out-1',
+      pool: 2,
+      mux: false,
+      listen_host: '0.0.0.0',
+      listen_port: 10081,
+      target_host: '127.0.0.1',
+      target_port: 9000,
+      enabled: true,
+    },
+  ]
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(format.nodeRouteBreakdown('peer-out-1', sampleMappings))),
+    { total: 2, ingress: 1, relay: 0, egress: 1 },
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(format.nodeRouteBreakdown('peer-in-1', sampleMappings))),
+    { total: 2, ingress: 1, relay: 1, egress: 0 },
+  )
+})
+
+test('generateDefaultNodeName produces unique RFC 4122 v4 UUIDs and nodeToMultiDraft defaults new node names to random UUID', () => {
+  const { payload } = loadModules()
+  const uuidV4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+  assert.equal(typeof payload.generateDefaultNodeName, 'function')
+  const u1 = payload.generateDefaultNodeName()
+  const u2 = payload.generateDefaultNodeName([u1])
+  assert.match(u1, uuidV4Re)
+  assert.match(u2, uuidV4Re)
+  assert.notEqual(u1, u2)
+
+  const d1 = payload.nodeToMultiDraft(undefined)
+  const d2 = payload.nodeToDraft(undefined)
+  assert.match(d1.meta.name, uuidV4Re)
+  assert.match(d2.draft.name, uuidV4Re)
+  assert.notEqual(d1.meta.name, d2.draft.name)
+})

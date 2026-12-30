@@ -18,6 +18,12 @@ function stripShellComments(raw: string): string {
     .trim()
 }
 
+function normalizePeerCliCommand(raw: string): string {
+  return stripShellComments(raw)
+    .replace(/(ghcr\.io\/aurorax-neo\/veilink:[^\s]+\s+)(?:server|client)(?=\s)/g, '$1node')
+    .replace(/(^|\n)(\s*veilink\s+)(?:server|client)(?=\s)/g, '$1$2node')
+}
+
 export function NodeOnboardingModal({
   node,
   onClose,
@@ -162,19 +168,19 @@ export function NodeOnboardingModal({
     ? !offlineResult
       ? ''
       : offlineTab === 'docker-file'
-        ? stripShellComments(`${offlineResult.prepare}\n${offlineResult.file_command}`)
+        ? normalizePeerCliCommand(`${offlineResult.prepare}\n${offlineResult.file_command}`)
         : offlineTab === 'binary'
-          ? stripShellComments(offlineResult.binary_command)
+          ? normalizePeerCliCommand(offlineResult.binary_command)
           : offlineTab === 'json'
             ? offlineResult.state_json
-            : stripShellComments(`${offlineResult.prepare}\n${offlineResult.command}`)
+            : normalizePeerCliCommand(`${offlineResult.prepare}\n${offlineResult.command}`)
     : !onlineResult
       ? ''
       : onlineTab === 'binary'
-        ? stripShellComments(onlineResult.binary_command || onlineResult.offline_binary_command || '')
+        ? normalizePeerCliCommand(onlineResult.binary_command || onlineResult.offline_binary_command || '')
         : onlineTab === 'prepare'
           ? stripShellComments(onlineResult.prepare || '')
-          : stripShellComments(onlineResult.command)
+          : normalizePeerCliCommand(onlineResult.command)
 
   const offlineHint =
     offlineMode && offlineResult
@@ -232,16 +238,7 @@ export function NodeOnboardingModal({
               ) : null}
               <span className="cell-sub">不连接 Hub · 不轮询心跳</span>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-sm btn-soft"
-                disabled={!offlineResult?.state_json || busy}
-                onClick={downloadOfflineJson}
-              >
-                <Download size={14} />
-                <span>{offlineResult ? `下载 ${offlineResult.filename}` : '准备配置文件…'}</span>
-              </button>
+            <div className="action-group-end">
               <button
                 type="button"
                 className="btn btn-sm"
@@ -250,6 +247,15 @@ export function NodeOnboardingModal({
               >
                 <RefreshCw size={14} className={busy ? 'spin' : ''} />
                 <span>{busy ? '导出中…' : '重新生成'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                disabled={!offlineResult?.state_json || busy}
+                onClick={downloadOfflineJson}
+              >
+                <Download size={14} />
+                <span>{offlineResult ? `下载 ${offlineResult.filename}` : '准备配置文件…'}</span>
               </button>
             </div>
           </div>

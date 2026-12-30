@@ -3,14 +3,15 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aes::Aes256;
+use bytes::BytesMut;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768};
-use bytes::BytesMut;
 use parking_lot::Mutex;
+use rand::Rng as _;
 use ring::aead::{
     Aad as RingAad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305,
 };
@@ -18,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::task::AbortHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{BoxRead, BoxStream, BoxWrite};
+use super::{BoxRead, BoxStream, BoxWrite, VlessXorMode};
 
 pub type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
@@ -28,8 +29,8 @@ pub const MLKEM768_CT_LEN: usize = 1088;
 pub const TAG_LEN: usize = 16;
 
 const MAX_NONCE: [u8; 12] = [0xFF; 12];
-const WRITE_CHUNK: usize = 16384;
-const MAX_WRITE_BATCH: usize = 4 * WRITE_CHUNK;
+const WRITE_CHUNK: usize = 8192;
+const MAX_WRITE_BATCH: usize = 8 * WRITE_CHUNK;
 
 fn derive_key(ctx: &[u8], key_material: &[u8]) -> [u8; 32] {
     use blake3::hazmat::HasherExt;
@@ -452,7 +453,7 @@ fn rand_between(from: i64, to: i64) -> i64 {
     if to <= from {
         return from;
     }
-    from + (rand::random::<u64>() % (to - from) as u64) as i64
+    rand::rng().random_range(from..=to)
 }
 
 fn random_array<const N: usize>() -> [u8; N] {
@@ -487,8 +488,15 @@ impl ServerKey {
 
 struct ServerSession {
     pfs_key: Vec<u8>,
-    expire: Instant,
+    expire_mono: Instant,
+    expire_wall: SystemTime,
     seen_nfs: HashSet<[u8; 32]>,
+}
+
+impl ServerSession {
+    fn is_valid_at(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        now_mono < self.expire_mono && now_wall < self.expire_wall
+    }
 }
 
 pub struct ServerInstance {
@@ -496,7 +504,7 @@ pub struct ServerInstance {
     nfs_pkeys_bytes: Vec<Vec<u8>>,
     hash32s: Vec<[u8; 32]>,
     relays_length: usize,
-    random_xor: bool,
+    xor_mode: VlessXorMode,
     seconds_from: i64,
     seconds_to: i64,
     padding: Padding,
@@ -545,7 +553,7 @@ impl ServerInstance {
             nfs_pkeys_bytes,
             hash32s,
             relays_length,
-            random_xor: spec.random_xor,
+            xor_mode: spec.xor_mode,
             seconds_from: spec.from,
             seconds_to: spec.to,
             padding: parse_padding_spec(&spec.padding)?,
@@ -575,17 +583,18 @@ impl ServerInstance {
                 ServerKey::X25519(..) => X25519_LEN,
                 ServerKey::MlKem(..) => MLKEM768_CT_LEN,
             };
-            new_ctr(&self.nfs_pkeys_bytes[j], &iv).apply_keystream(&mut relays[pos..pos + index]);
+            if self.xor_mode != VlessXorMode::Native {
+                new_ctr(&self.nfs_pkeys_bytes[j], &iv)
+                    .apply_keystream(&mut relays[pos..pos + index]);
+            }
             match key {
                 ServerKey::X25519(sk, _) => {
                     let peer: [u8; 32] = relays[pos..pos + X25519_LEN].try_into().unwrap();
                     if peer[31] > 127 {
-                        drain_invalid_probe(&mut stream).await;
                         return Err("X25519 public key high bit set".to_string());
                     }
                     let shared = sk.diffie_hellman(&PublicKey::from(peer));
                     if shared.as_bytes().iter().all(|&b| b == 0) {
-                        drain_invalid_probe(&mut stream).await;
                         return Err("X25519 low-order point".to_string());
                     }
                     nfs_key = shared.to_bytes().to_vec();
@@ -594,7 +603,6 @@ impl ServerInstance {
                     nfs_key = match dk.decapsulate_slice(&relays[pos..pos + MLKEM768_CT_LEN]) {
                         Ok(ss) => ss.as_slice().to_vec(),
                         Err(_) => {
-                            drain_invalid_probe(&mut stream).await;
                             return Err("ML-KEM decapsulation failed".to_string());
                         }
                     };
@@ -607,7 +615,6 @@ impl ServerInstance {
             let hash_pos = pos + index;
             lc.apply_keystream(&mut relays[hash_pos..hash_pos + 32]);
             if relays[hash_pos..hash_pos + 32] != self.hash32s[j + 1] {
-                drain_invalid_probe(&mut stream).await;
                 return Err("unexpected relay hash32".to_string());
             }
             last_ctr = Some(lc);
@@ -628,7 +635,6 @@ impl ServerInstance {
                 match nfs_aead.open(&enc_length) {
                     Ok(d) => d,
                     Err(()) => {
-                        drain_invalid_probe(&mut stream).await;
                         return Err("length AEAD open failed".to_string());
                     }
                 }
@@ -642,7 +648,6 @@ impl ServerInstance {
         }
 
         if length < MLKEM768_EK_LEN + X25519_LEN + TAG_LEN {
-            drain_invalid_probe(&mut stream).await;
             return Err("PFS key exchange too short".to_string());
         }
         let mut enc_pfs = vec![0u8; length];
@@ -653,7 +658,6 @@ impl ServerInstance {
         let client_pfs = match nfs_aead.open(&enc_pfs) {
             Ok(p) => p,
             Err(()) => {
-                drain_invalid_probe(&mut stream).await;
                 return Err("client PFS AEAD open failed".to_string());
             }
         };
@@ -692,23 +696,26 @@ impl ServerInstance {
         ticket[..2].copy_from_slice(&encode_length(seconds.max(0) as usize));
         if seconds > 0 {
             let mut map = self.sessions.lock();
-            let now = Instant::now();
-            map.retain(|_, s| s.expire > now);
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            map.retain(|_, s| s.is_valid_at(now_mono, now_wall));
             if map.len() >= 4096 {
                 if let Some(evict_key) = map
                     .iter()
-                    .min_by_key(|(_, s)| s.expire)
+                    .min_by_key(|(_, s)| s.expire_mono)
                     .map(|(k, _)| *k)
                 {
                     map.remove(&evict_key);
                 }
             }
             if map.len() < 4096 {
+                let dur = Duration::from_secs(seconds as u64 + 60);
                 map.insert(
                     ticket,
                     ServerSession {
                         pfs_key: pfs_key.clone(),
-                        expire: now + Duration::from_secs(seconds as u64 + 60),
+                        expire_mono: now_mono + dur,
+                        expire_wall: now_wall + dur,
                         seen_nfs: HashSet::new(),
                     },
                 );
@@ -766,7 +773,8 @@ impl ServerInstance {
             tokio::try_join!(write_fut, read_pad_fut)?;
         }
 
-        let (write_ctr, read_ctr) = if self.random_xor {
+        let random_xor = self.xor_mode == VlessXorMode::Random;
+        let (write_ctr, read_ctr) = if random_xor {
             (
                 Some(new_ctr(&united_key, &ticket)),
                 Some(new_ctr(&united_key, &iv)),
@@ -786,7 +794,7 @@ impl ServerInstance {
                 peer_padding_len: 0,
                 write_ctr,
                 read_ctr,
-                xor: self.random_xor,
+                xor: random_xor,
                 reset_cache: None,
             },
         ))
@@ -818,9 +826,10 @@ impl ServerInstance {
             .map_err(|_| "invalid nfs key length".to_string())?;
         let pfs_key = {
             let mut map = self.sessions.lock();
-            let now = Instant::now();
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
             match map.get_mut(&ticket_arr) {
-                Some(sess) if sess.expire > now => {
+                Some(sess) if sess.is_valid_at(now_mono, now_wall) => {
                     if sess.seen_nfs.len() >= 8192 {
                         map.remove(&ticket_arr);
                         None
@@ -856,7 +865,8 @@ impl ServerInstance {
         let aead = Aead::new(&pre_write, &united_key, use_aes);
         let peer_aead = Aead::new(&enc_ticket, &united_key, use_aes);
 
-        let (write_ctr, read_ctr) = if self.random_xor {
+        let random_xor = self.xor_mode == VlessXorMode::Random;
+        let (write_ctr, read_ctr) = if random_xor {
             let sr: [u8; 16] = pre_write[..16].try_into().unwrap();
             (
                 Some(new_ctr(&united_key, &sr)),
@@ -877,7 +887,7 @@ impl ServerInstance {
                 peer_padding_len: 0,
                 write_ctr,
                 read_ctr,
-                xor: self.random_xor,
+                xor: random_xor,
                 reset_cache: None,
             },
         ))
@@ -891,9 +901,42 @@ enum NfsKey {
 
 #[derive(Default)]
 struct TicketCache {
-    expire: Option<Instant>,
+    expire_mono: Option<Instant>,
+    expire_wall: Option<SystemTime>,
     pfs_key: Vec<u8>,
     ticket: Vec<u8>,
+}
+
+impl TicketCache {
+    fn set_with_lifetime(
+        &mut self,
+        lifetime: Duration,
+        now_mono: Instant,
+        now_wall: SystemTime,
+        pfs_key: Vec<u8>,
+        ticket: Vec<u8>,
+    ) {
+        self.expire_mono = now_mono.checked_add(lifetime);
+        self.expire_wall = now_wall.checked_add(lifetime);
+        self.pfs_key = pfs_key;
+        self.ticket = ticket;
+    }
+
+    fn clear(&mut self) {
+        self.expire_mono = None;
+        self.expire_wall = None;
+    }
+
+    fn is_valid_at(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        match (self.expire_mono, self.expire_wall) {
+            (Some(em), Some(ew)) => now_mono < em && now_wall < ew,
+            _ => false,
+        }
+    }
+
+    fn is_valid_now(&self) -> bool {
+        self.is_valid_at(Instant::now(), SystemTime::now())
+    }
 }
 
 pub struct ClientInstance {
@@ -901,7 +944,7 @@ pub struct ClientInstance {
     nfs_keys_bytes: Vec<Vec<u8>>,
     hash32s: Vec<[u8; 32]>,
     relays_length: usize,
-    random_xor: bool,
+    xor_mode: VlessXorMode,
     seconds: u32,
     padding: Padding,
     use_aes: bool,
@@ -941,7 +984,7 @@ impl ClientInstance {
             nfs_keys_bytes: spec.keys,
             hash32s,
             relays_length,
-            random_xor: spec.random_xor,
+            xor_mode: spec.xor_mode,
             seconds: spec.seconds,
             padding: parse_padding_spec(&spec.padding)?,
             use_aes: true,
@@ -954,10 +997,7 @@ impl ClientInstance {
             return None;
         }
         let cache = self.cache.lock();
-        match cache.expire {
-            Some(exp) if Instant::now() < exp => Some(cache.pfs_key.clone()),
-            _ => None,
-        }
+        cache.is_valid_now().then(|| cache.pfs_key.clone())
     }
 
     pub fn has_cached_ticket(&self) -> bool {
@@ -965,18 +1005,19 @@ impl ClientInstance {
     }
 
     pub fn invalidate_ticket(&self) {
-        self.cache.lock().expire = None;
+        self.cache.lock().clear();
     }
 
     pub fn invalidate_ticket_if_pfs(&self, expected_pfs: &[u8]) {
         let mut cache = self.cache.lock();
         if cache.pfs_key == expected_pfs {
-            cache.expire = None;
+            cache.clear();
         }
     }
 
     pub async fn handshake(&self, mut stream: BoxStream) -> Result<BoxStream, String> {
         let use_aes = self.use_aes;
+        let random_xor = self.xor_mode == VlessXorMode::Random;
         let iv: [u8; 16] = random_array();
         let mut relays = vec![0u8; self.relays_length];
         let mut nfs_key: Vec<u8> = Vec::new();
@@ -1012,7 +1053,10 @@ impl ClientInstance {
                     MLKEM768_CT_LEN
                 }
             };
-            new_ctr(&self.nfs_keys_bytes[j], &iv).apply_keystream(&mut relays[pos..pos + index]);
+            if self.xor_mode != VlessXorMode::Native {
+                new_ctr(&self.nfs_keys_bytes[j], &iv)
+                    .apply_keystream(&mut relays[pos..pos + index]);
+            }
             if let Some(lc) = last_ctr.as_mut() {
                 lc.apply_keystream(&mut relays[pos..pos + 32]);
             }
@@ -1033,12 +1077,9 @@ impl ClientInstance {
         if self.seconds > 0 {
             let cached = {
                 let cache = self.cache.lock();
-                match cache.expire {
-                    Some(exp) if Instant::now() < exp => {
-                        Some((cache.pfs_key.clone(), cache.ticket.clone()))
-                    }
-                    _ => None,
-                }
+                cache
+                    .is_valid_now()
+                    .then(|| (cache.pfs_key.clone(), cache.ticket.clone()))
             };
             if let Some((pfs_key, ticket)) = cached {
                 let mut pre_write = Vec::with_capacity(iv_and_relays + 18 + 32);
@@ -1050,7 +1091,7 @@ impl ClientInstance {
 
                 let united_key = concat(&pfs_key, &nfs_key);
                 let aead = Aead::new(&enc_ticket, &united_key, use_aes);
-                let write_ctr = self.random_xor.then(|| new_ctr(&united_key, &iv));
+                let write_ctr = random_xor.then(|| new_ctr(&united_key, &iv));
 
                 return Ok(spawn_relay(
                     stream,
@@ -1063,7 +1104,7 @@ impl ClientInstance {
                         peer_padding_len: 0,
                         write_ctr,
                         read_ctr: None,
-                        xor: self.random_xor,
+                        xor: random_xor,
                         reset_cache: Some((Arc::clone(&self.cache), pfs_key)),
                     },
                 ));
@@ -1151,9 +1192,13 @@ impl ClientInstance {
         let seconds = decode_length(&ticket[..2]);
         if self.seconds > 0 && seconds > 0 {
             let mut cache = self.cache.lock();
-            cache.expire = Some(Instant::now() + Duration::from_secs(seconds as u64));
-            cache.pfs_key = pfs_key.clone();
-            cache.ticket = ticket.clone();
+            cache.set_with_lifetime(
+                Duration::from_secs(seconds as u64),
+                Instant::now(),
+                SystemTime::now(),
+                pfs_key.clone(),
+                ticket.clone(),
+            );
         }
 
         let mut enc_length = [0u8; 18];
@@ -1166,7 +1211,7 @@ impl ClientInstance {
             .map_err(|_| "padding length AEAD open failed".to_string())?;
         let peer_padding_len = decode_length(&dec_len[..2]);
 
-        let (write_ctr, read_ctr) = if self.random_xor {
+        let (write_ctr, read_ctr) = if random_xor {
             let ticket_iv: [u8; 16] = ticket[..16].try_into().unwrap();
             (
                 Some(new_ctr(&united_key, &iv)),
@@ -1187,7 +1232,7 @@ impl ClientInstance {
                 peer_padding_len,
                 write_ctr,
                 read_ctr,
-                xor: self.random_xor,
+                xor: random_xor,
                 reset_cache: None,
             },
         ))
@@ -1278,24 +1323,6 @@ impl AsyncWrite for TaskedDuplex {
         self.graceful_shutdown = true;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
-}
-
-async fn drain_invalid_probe(stream: &mut BoxStream) {
-    let rnd = random_array::<4>();
-    let target_bytes = 64 + (u16::from_be_bytes([rnd[0], rnd[1]]) as usize % 961);
-    let wait_ms = 25 + (u16::from_be_bytes([rnd[2], rnd[3]]) as u64 % 71);
-    let mut sink = [0u8; 256];
-    let mut rem = target_bytes;
-    let _ = tokio::time::timeout(Duration::from_millis(wait_ms), async {
-        while rem > 0 {
-            let cap = rem.min(sink.len());
-            match stream.read(&mut sink[..cap]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => rem -= n,
-            }
-        }
-    })
-    .await;
 }
 
 fn spawn_relay(stream: BoxStream, dp: DataPhase) -> BoxStream {
@@ -1408,7 +1435,7 @@ impl VlessEncReadState {
         if let Some((ref cache, ref expected_pfs)) = self.reset_cache {
             let mut guard = cache.lock();
             if guard.pfs_key == *expected_pfs {
-                guard.expire = None;
+                guard.clear();
             }
         }
     }
@@ -1852,13 +1879,15 @@ mod tests {
     #[tokio::test]
     async fn vless_enc_stream_fragmented_duplex_flush_and_half_dead_write_error() {
         let (x_dec, x_enc, pq_dec, pq_enc) = crate::tunnel::generate_vless_enc().unwrap();
-        assert!(ServerInstance::from_raw(&pq_dec.replacen(".random.", ".native.", 1)).is_err());
-        assert!(ClientInstance::from_raw(&pq_enc.replacen(".random.", ".native.", 1)).is_err());
         let pairs = [
             (x_dec, x_enc),
             (
                 pq_dec.replacen(".random.", ".xorpub.", 1),
                 pq_enc.replacen(".random.", ".xorpub.", 1),
+            ),
+            (
+                pq_dec.replacen(".random.", ".native.", 1),
+                pq_enc.replacen(".random.", ".native.", 1),
             ),
         ];
         for (dec_raw, enc_raw) in pairs {
@@ -1914,9 +1943,11 @@ mod tests {
             cw_task.await.unwrap();
             srv_task.await.unwrap();
 
-            // 2. Half-dead underlying socket: writes must fail immediately instead of buffering 256 KiB
+            // 2. Half-dead underlying socket: writes must fail immediately instead of buffering 256 KiB.
+            // Size the handshake pipe above max randomized server_hello + deferred padding (~5.8 KiB)
+            // so `srv_hs` never blocks waiting for `c2` to drain deferred padding before `drop(s2)`.
             cli.invalidate_ticket();
-            let (c_raw2, s_raw2) = tokio::io::duplex(4096);
+            let (c_raw2, s_raw2) = tokio::io::duplex(16384);
             let srv_c2 = srv.clone();
             let srv_hs = tokio::spawn(async move { srv_c2.handshake(Box::new(s_raw2)).await.unwrap() });
             let mut c2 = cli.handshake(Box::new(c_raw2)).await.unwrap();
@@ -2033,5 +2064,170 @@ mod tests {
             assert_eq!(&resp, b"ready");
             s_fut.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn vless_enc_write_chunk_caps_record_length_at_8208_and_supports_native_mode() {
+        struct WireCapture {
+            inner: tokio::io::DuplexStream,
+            log: Arc<std::sync::Mutex<Vec<u8>>>,
+            active: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl AsyncRead for WireCapture {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for WireCapture {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        if self.active.load(std::sync::atomic::Ordering::SeqCst) {
+                            self.log.lock().unwrap().extend_from_slice(&buf[..n]);
+                        }
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (_, _, pq_dec, pq_enc) = crate::tunnel::generate_vless_enc().unwrap();
+
+        // 1. In xorpub mode, a 32 KiB write must be chunked into 8192B plaintexts -> record len <= 8208 (0x2010)
+        let xorpub_dec = pq_dec.replacen(".random.", ".xorpub.", 1);
+        let xorpub_enc = pq_enc.replacen(".random.", ".xorpub.", 1);
+        let srv = ServerInstance::from_raw(&xorpub_dec).unwrap().unwrap();
+        let cli = ClientInstance::from_raw(&xorpub_enc).unwrap().unwrap();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c_dup, s_dup) = tokio::io::duplex(128 * 1024);
+
+        let srv_c = srv.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut s = srv_c.handshake(Box::new(s_dup)).await.unwrap();
+            let mut out = vec![0u8; 32 * 1024];
+            s.read_exact(&mut out).await.unwrap();
+            out
+        });
+
+        let mut c = cli
+            .handshake(Box::new(WireCapture {
+                inner: c_dup,
+                log: captured.clone(),
+                active: active.clone(),
+            }))
+            .await
+            .unwrap();
+        active.store(true, std::sync::atomic::Ordering::SeqCst);
+        let payload: Vec<u8> = (0..(32 * 1024usize)).map(|i| (i.wrapping_mul(19)) as u8).collect();
+        c.write_all(&payload).await.unwrap();
+        c.flush().await.unwrap();
+        let received = srv_task.await.unwrap();
+        assert_eq!(received, payload);
+
+        let wire = captured.lock().unwrap().clone();
+        assert!(!wire.is_empty());
+        let mut pos = 0usize;
+        let mut record_count = 0usize;
+        while pos < wire.len() {
+            assert!(pos + 5 <= wire.len(), "truncated record header on wire");
+            assert_eq!(
+                &wire[pos..pos + 3],
+                &[0x17, 0x03, 0x03],
+                "expected TLS 1.3 appdata header in xorpub mode"
+            );
+            let rlen = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+            assert!(
+                rlen <= 8208,
+                "VLESS encryption record length {} exceeded 8208 (0x2010) cap!",
+                rlen
+            );
+            pos += 5 + rlen;
+            record_count += 1;
+        }
+        assert_eq!(record_count, 4, "32 KiB payload must emit four 8208-byte records");
+
+        // 2. "native" mode (xorMode = 0) must parse and complete 1-RTT + 0-RTT client<->server roundtrip
+        let native_dec = pq_dec.replacen(".random.", ".native.", 1);
+        let native_enc = pq_enc.replacen(".random.", ".native.", 1);
+        let n_srv = ServerInstance::from_raw(&native_dec)
+            .expect("native decryption must parse")
+            .unwrap();
+        let n_cli = ClientInstance::from_raw(&native_enc)
+            .expect("native encryption must parse")
+            .unwrap();
+
+        for msg in [b"native-1rtt-payload".as_slice(), b"native-0rtt-payload".as_slice()] {
+            let (nc, ns) = tokio::io::duplex(64 * 1024);
+            let n_srv_c = n_srv.clone();
+            let expected = msg.to_vec();
+            let s_jh = tokio::spawn(async move {
+                let mut s = n_srv_c.handshake(Box::new(ns)).await.unwrap();
+                let mut buf = vec![0u8; expected.len()];
+                s.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, expected);
+                s.write_all(&buf).await.unwrap();
+                s.flush().await.unwrap();
+            });
+            let mut c = n_cli.handshake(Box::new(nc)).await.unwrap();
+            c.write_all(msg).await.unwrap();
+            c.flush().await.unwrap();
+            let mut echoed = vec![0u8; msg.len()];
+            c.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, msg);
+            s_jh.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn vless_enc_ticket_expires_on_wall_clock_advance() {
+        let t0_mono = Instant::now();
+        let t0_wall = std::time::SystemTime::now();
+        let lifetime = Duration::from_secs(600);
+
+        let mut cache = TicketCache::default();
+        cache.set_with_lifetime(lifetime, t0_mono, t0_wall, vec![0x11; 64], vec![0x22; 16]);
+
+        assert!(cache.is_valid_at(
+            t0_mono + Duration::from_millis(1),
+            t0_wall + Duration::from_millis(1)
+        ));
+
+        // System sleep: monotonic Instant advanced only 1ms, but wall-clock jumped 601s past lifetime
+        assert!(
+            !cache.is_valid_at(
+                t0_mono + Duration::from_millis(1),
+                t0_wall + Duration::from_secs(601)
+            ),
+            "0-RTT ticket must expire when wall-clock advances past lifetime during system sleep"
+        );
+
+        // NTP backward clock jump: monotonic Instant advanced 601s while wall-clock stayed at +1ms
+        assert!(
+            !cache.is_valid_at(
+                t0_mono + Duration::from_secs(601),
+                t0_wall + Duration::from_millis(1)
+            ),
+            "0-RTT ticket must also expire when monotonic clock advances past lifetime"
+        );
     }
 }

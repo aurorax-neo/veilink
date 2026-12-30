@@ -110,10 +110,77 @@ export interface TunnelEntry {
   connect_endpoints?: ConnectEndpoint[]
 }
 
+export interface HostFacts {
+  hostname?: string
+  os?: string
+  kernel?: string
+  arch?: string
+  virt?: string
+  cpu_name?: string
+  cpu_cores?: number
+  mem_total?: number
+  swap_total?: number
+  disk_total?: number
+  ipv4?: string
+  ipv6?: string
+}
+
+export interface HostMetrics {
+  boot_id?: string
+  uptime: number
+  cpu: number
+  load: [number, number, number]
+  mem_used: number
+  swap_used?: number
+  disk_used: number
+  net_rx: number
+  net_tx: number
+  net_rx_total: number
+  net_tx_total: number
+  tcp: number
+  udp: number
+  procs: number
+}
+
+export interface NodeTelemetry {
+  facts?: HostFacts
+  metrics?: HostMetrics
+  exit_ipv4?: string
+  exit_ipv6?: string
+  updated_at: number
+}
+
+export type NodeRole = 'peer' | 'server' | 'client'
+
+export interface PeerNetConfig {
+  virtual_ipv4?: string
+  advertise_subnets?: string[]
+}
+
+export interface RouteHopSpec {
+  next_node_id: string
+  dial_mode?: 'auto' | 'forward' | 'reverse' | ''
+  tunnel_id?: string
+  connect_endpoint_id?: string
+  binding_id?: string
+  resolved_direction?: 'forward' | 'reverse' | ''
+}
+
+export interface MappingHopStatus {
+  from_node_id: string
+  to_node_id: string
+  binding_id: string
+  direction: string
+  linked: boolean
+  reason: string
+}
+
 export interface Node {
   id: string
   name: string
-  role: 'server' | 'client' | string
+  role: NodeRole
+  legacy_role?: string
+  peer_net?: PeerNetConfig
   mode?: 'online' | 'offline' | ''
   address: string
   port: number
@@ -124,6 +191,7 @@ export interface Node {
   embedded?: boolean
   software_version?: string
   software_commit?: string
+  telemetry?: NodeTelemetry
   revoked: boolean
   disabled?: boolean
   desired_revision: number
@@ -140,6 +208,9 @@ export interface Mapping {
   binding_id?: string
   server_id: string
   client_id: string
+  ingress_node_id?: string
+  egress_node_id?: string
+  hops?: RouteHopSpec[]
   tunnel_id?: string
   connect_endpoint_id?: string
   pool: number
@@ -162,6 +233,7 @@ export interface EndpointStatus {
 export interface MappingStatus {
   server: EndpointStatus
   client: EndpointStatus
+  hops?: MappingHopStatus[]
 }
 
 export interface TrafficRow {
@@ -259,15 +331,14 @@ export interface OfflineExportResult {
   state_json: string
 }
 
-export type PageId = 'dashboard' | 'topology' | 'servers' | 'clients' | 'proxies' | 'logs' | 'audit' | 'settings' | 'account' | 'about'
+export type PageId = 'dashboard' | 'topology' | 'nodes' | 'proxies' | 'logs' | 'audit' | 'settings' | 'account' | 'about'
 export type LocaleCode = 'zh-CN' | 'en' | 'de' | 'id' | 'th' | 'vi' | 'ar'
 export type ThemeMode = 'dark' | 'light'
 
 export const PAGE_IDS: readonly PageId[] = [
   'dashboard',
   'topology',
-  'servers',
-  'clients',
+  'nodes',
   'proxies',
   'logs',
   'audit',

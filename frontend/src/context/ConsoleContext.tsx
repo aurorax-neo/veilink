@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, ApiError, checkApiCompatibility, clearSessionToken, getVersionInfo, setSessionToken, setUnauthorized, type VersionInfo } from '../api'
-import { serverNowMs } from '../format'
+import { applyNodeTelemetryPatch, serverNowMs } from '../format'
 import { applyLocaleToDocument, getDict, readStoredLocale, type Dict } from '../i18n'
 import { startReleaseWatcher } from '../lib/releaseCheck'
 import { buildRouteUrl, parseRoute, type RouteState } from '../lib/router'
@@ -13,6 +13,7 @@ import { ToastRegion, type SnackbarItem, type ToastItem } from '../components/ui
 export interface NavigateOptions {
   tab?: string
   inspect?: string
+  create?: boolean
   replace?: boolean
 }
 
@@ -21,7 +22,9 @@ export interface ConsoleState {
   page: PageId
   routeTab: string
   inspectId: string
+  createRequested: boolean
   navigate: (next: PageId, opts?: NavigateOptions) => void
+  consumeCreateRequest: () => void
   setRouteTab: (tab: string) => void
   setInspectId: (id: string) => void
 
@@ -111,6 +114,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const page = route.page
   const routeTab = route.tab
   const inspectId = route.inspect
+  const createRequested = Boolean(route.create)
 
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const [secretFileHint, setSecretFileHint] = useState('/data/.install_secret')
@@ -290,7 +294,12 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const idx = prev.findIndex((n) => n.id === saved.id)
       if (idx === -1) return [...prev, saved]
       const next = [...prev]
-      next[idx] = { ...prev[idx], ...saved }
+      next[idx] = {
+        ...(prev[idx].telemetry ? { telemetry: prev[idx].telemetry } : {}),
+        ...(prev[idx].software_version ? { software_version: prev[idx].software_version } : {}),
+        ...(prev[idx].software_commit ? { software_commit: prev[idx].software_commit } : {}),
+        ...saved,
+      }
       return next
     })
   }, [])
@@ -304,7 +313,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       const idx = prev.findIndex((m) => m.id === saved.id)
       if (idx === -1) return [...prev, saved]
       const next = [...prev]
-      next[idx] = { ...prev[idx], ...saved }
+      next[idx] = saved
       return next
     })
   }, [])
@@ -333,7 +342,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       try {
         if (options?.silent) {
           const curPage = pageRef.current
-          const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+          const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'nodes'
           const needTraffic = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies'
           const [fetchedNodes, fetchedMappings] = await Promise.all([
             api<Node[] | null>('/nodes'),
@@ -413,7 +422,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         pageSyncAtRef.current = nowMs
         scheduleLiveRef.current('full', 0)
       }
-    } else if (next === 'servers' || next === 'clients') {
+    } else if (next === 'nodes') {
       if (nowMs - lastNodesSyncAtRef.current > 3_000) {
         pageSyncAtRef.current = nowMs
         scheduleLiveRef.current('state', 0)
@@ -423,7 +432,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
 
   const applyRouteHistory = useCallback((next: RouteState, replace = false, resetScroll = true, inspectPushed = false) => {
     const prevPage = routeRef.current.page
-    const nextUrl = buildRouteUrl(next.page, { tab: next.tab, inspect: next.inspect })
+    const nextUrl = buildRouteUrl(next.page, { tab: next.tab, inspect: next.inspect, create: next.create })
     const currUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
 
     setRoute(next)
@@ -457,9 +466,16 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       page: next,
       tab: opts?.tab?.trim() || '',
       inspect: opts?.inspect?.trim() || '',
+      ...(opts?.create ? { create: true } : {}),
     }
     setNotificationsOpen(false)
     applyRouteHistory(nextState, Boolean(opts?.replace), true)
+  }, [applyRouteHistory])
+
+  const consumeCreateRequest = useCallback(() => {
+    const cur = routeRef.current
+    if (!cur.create) return
+    applyRouteHistory({ page: cur.page, tab: cur.tab, inspect: cur.inspect }, true, false)
   }, [applyRouteHistory])
 
   const setRouteTab = useCallback((tab: string) => {
@@ -501,7 +517,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       void reloadVersion()
       if (!user) void refreshAccount()
       if (typeof EventSource !== 'undefined') {
-        void stream.connect(['node', 'tunnel', 'stats', 'log']).catch(() => {})
+        void stream.connect(['node', 'tunnel', 'stats', 'log', 'telemetry']).catch(() => {})
       }
       try {
         await reload()
@@ -655,7 +671,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       liveBusyRef.current = true
       const ticket = genRef.current
       const curPage = pageRef.current
-      const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'servers' || curPage === 'clients'
+      const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'nodes'
       const needTraffic = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies'
       try {
         const tasks: Array<Promise<unknown>> = []
@@ -767,6 +783,10 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     const offNode = stream.on('node', () => { scheduleLive('state', 150) })
     const offTunnel = stream.on('tunnel', () => { scheduleLive('state', 150) })
     const offStats = stream.on('stats', () => { scheduleLive('stats', 3000) })
+    const offTelemetry = stream.on('telemetry', (payload) => {
+      if (phaseRef.current !== 'app') return
+      setNodes((prev) => applyNodeTelemetryPatch(prev, payload))
+    })
 
     void (async () => {
       try {
@@ -805,6 +825,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       offNode()
       offTunnel()
       offStats()
+      offTelemetry()
       stream.disconnect()
     }
   }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll, syncPageData])
@@ -814,7 +835,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     page,
     routeTab,
     inspectId,
+    createRequested,
     navigate,
+    consumeCreateRequest,
     setRouteTab,
     setInspectId,
     currentUser,

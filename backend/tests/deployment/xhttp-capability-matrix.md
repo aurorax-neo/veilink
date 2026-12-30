@@ -1,6 +1,8 @@
 # Veilink XHTTP 能力边界
 
-对照 `ref/Xray-core/transport/internet/splithttp/config.proto`。这是 **Veilink 双端原生协议**，不是与 Xray 对端互通的声明；未列为可配置的参考字段不能通过 Veilink JSON 偷渡：严格 JSON 会拒绝未知字段。Server 是唯一配置权威，Client 只接收派生模板。
+对照 `ref/Xray-core/transport/internet/splithttp/config.proto`。这是 **Veilink 双端原生协议**，不是与 Xray 对端互通的声明；未列为可配置的参考字段不能通过 Veilink JSON 偷渡：严格 JSON 会拒绝未知字段。在 `v0.9.0+` 统一对等节点架构中，每一跳承担**入站监听的对等节点（Listener Peer，兼容历史 Server）**是该跳隧道参数的唯一配置权威，拨号对端只接收剥离私钥后的派生公共模板，全面支持单跳正向真转发、多跳链式中转、双 NAT 桥接与反向穿透。
+
+- **Chromium 线上包纹对齐（`v0.9.0`）**：`HTTP/2` 模式通过 `backend/vendor/h2` 本地补丁严格按 Chromium `:method, :authority, :scheme, :path` 伪头顺序序列化并发送对齐的 `SETTINGS (1,2,4,6)`、`WINDOW_UPDATE (15663105)` 与流 `PRIORITY` 帧；`HTTP/3` 模式通过纯 Rust `ChromeQuicSession` 生成对齐 Chrome 158 的 PQ (`0x11ec`) + GREASE ECH (`0xfe0d`) + ALPS (`0x44cd`) + Brotli 证书压缩 (`0x001b`) QUIC Initial 握手；未自定义非浏览器 `User-Agent` 时自动附带一致的 `Sec-CH-UA*` 与 `Sec-Fetch-*` 请求头序列。
 
 | 参考字段 | Veilink 行为 |
 | --- | --- |

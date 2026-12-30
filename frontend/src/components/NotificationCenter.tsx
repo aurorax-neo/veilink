@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
-import { attentionReasons, byNameAndId, isOfflineNode, nodeSeenSummary, serverNowMs } from '../format'
+import { attentionReasons, byNameAndId, isOfflineNode, nodeHasInbound, nodeSeenSummary, serverNowMs } from '../format'
 import type { PageId } from '../types'
 import { Badge, Tooltip } from './ui/Badge'
 
@@ -68,18 +68,19 @@ export function NotificationCenter() {
     for (const node of attentionNodes) {
       const reasons = attentionReasons(node, refNow)
       const offline = isOfflineNode(node)
+      const hasIn = nodeHasInbound(node)
       const isBad = !offline && Boolean(node.error)
       const subtitle = !offline && node.error
         ? node.error
-        : `${node.role === 'server' ? '公网网关' : '内网节点'} · ${nodeSeenSummary(node, refNow, true)}`
+        : `${hasIn ? dict.nodes.filterInbound : dict.nodes.pureOutboundBadge} · ${nodeSeenSummary(node, refNow, true)}`
       list.push({
         key: `node:${node.id}:${reasons.join('|')}:${offline ? node.exported_revision || 0 : node.error || ''}`,
         severity: isBad ? 'bad' : 'warn',
-        category: node.role === 'server' ? 'server' : 'client',
+        category: hasIn ? 'server' : 'client',
         title: node.name,
         subtitle,
         reasons,
-        targetPage: node.role === 'server' ? 'servers' : 'clients',
+        targetPage: 'nodes',
         inspectId: node.id,
         actionLabel: offline ? '去导出' : '排查',
       })
@@ -138,7 +139,7 @@ export function NotificationCenter() {
     }
 
     return list
-  }, [nodes, statusError, streamState, trafficError, versionWarning])
+  }, [dict.nodes.filterInbound, dict.nodes.pureOutboundBadge, nodes, statusError, streamState, trafficError, versionWarning])
 
   const dismissedSet = useMemo(() => new Set(dismissedKeys), [dismissedKeys])
   const activeNotices = useMemo(() => allNotices.filter((item) => !dismissedSet.has(item.key)), [allNotices, dismissedSet])

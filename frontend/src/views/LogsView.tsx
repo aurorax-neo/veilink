@@ -288,7 +288,8 @@ export function LogsView() {
         />
         <button
           type="button"
-          className={`btn btn-sm ${autoRefresh ? 'btn-soft' : ''}`}
+          className={`btn btn-sm ${autoRefresh ? 'is-active' : ''}`.trim()}
+          aria-pressed={autoRefresh}
           onClick={() => setAutoRefresh((v) => !v)}
         >
           {autoRefresh ? <Pause size={14} /> : <Play size={14} />}

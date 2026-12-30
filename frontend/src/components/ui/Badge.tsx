@@ -26,9 +26,19 @@ export function Badge({
   )
 }
 
-export function Tooltip({ content, children }: { content: string; children: ReactNode }) {
+export function Tooltip({
+  content,
+  placement = 'vertical',
+  wrapClassName = '',
+  children,
+}: {
+  content: string
+  placement?: 'vertical' | 'inline-end'
+  wrapClassName?: string
+  children: ReactNode
+}) {
   const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState<{ top: number; left: number; placeBelow: boolean } | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; transform: string } | null>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
   const tipRef = useRef<HTMLSpanElement>(null)
   const hoverTimerRef = useRef<number | null>(null)
@@ -57,18 +67,41 @@ export function Tooltip({ content, children }: { content: string; children: Reac
       const rect = wrapRef.current?.getBoundingClientRect()
       if (!rect) return
       const vw = window.innerWidth
+      const vh = window.innerHeight
+      if (placement === 'inline-end') {
+        const isRtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl'
+        const midY = Math.min(vh - 20, Math.max(20, rect.top + rect.height / 2))
+        if (isRtl) {
+          setPos({
+            top: midY,
+            left: Math.max(12, rect.left - 10),
+            transform: 'translate(-100%, -50%)',
+          })
+        } else {
+          setPos({
+            top: midY,
+            left: Math.min(vw - 12, rect.right + 10),
+            transform: 'translate(0, -50%)',
+          })
+        }
+        return
+      }
       const placeBelow = rect.top < 56
       const center = rect.left + rect.width / 2
       const measuredHalf = tipRef.current ? tipRef.current.getBoundingClientRect().width / 2 : 0
       const halfEst = Math.min(Math.max(measuredHalf, 140), (vw - 24) / 2)
       const left = Math.min(vw - halfEst - 12, Math.max(halfEst + 12, center))
       const top = placeBelow ? rect.bottom + 8 : rect.top - 8
-      setPos({ top, left, placeBelow })
+      setPos({
+        top,
+        left,
+        transform: placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+      })
     }
     update()
     const rafId = window.requestAnimationFrame(update)
     return () => window.cancelAnimationFrame(rafId)
-  }, [open, content])
+  }, [open, content, placement])
 
   useEffect(() => {
     if (!open || !content) return
@@ -101,7 +134,7 @@ export function Tooltip({ content, children }: { content: string; children: Reac
   return (
     <span
       ref={wrapRef}
-      className="tooltip-wrap"
+      className={`tooltip-wrap ${wrapClassName}`.trim()}
       aria-describedby={open ? tipId : undefined}
       onMouseEnter={() => {
         clearHoverTimer()
@@ -134,7 +167,7 @@ export function Tooltip({ content, children }: { content: string; children: Reac
             style={{
               top: pos.top,
               left: pos.left,
-              transform: pos.placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+              transform: pos.transform,
             }}
           >
             {content}

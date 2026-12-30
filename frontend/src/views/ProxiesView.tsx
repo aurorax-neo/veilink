@@ -1,9 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeftRight, ArrowRight, Edit3, MoreHorizontal, Plus, Power, Search, Trash2 } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowLeftRight,
+  ArrowRight,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Edit3,
+  MoreHorizontal,
+  Plus,
+  Power,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import {
+  MAX_ROUTE_HOPS,
   byNameAndId,
+  effectiveEgressId,
+  effectiveIngressId,
+  effectiveMappingHops,
   effectiveServerTunnels,
   endpoint,
   formatBytes,
@@ -13,20 +31,27 @@ import {
   isOfflineNode,
   mappingApplyFailed,
   mappingLinked,
+  mappingNodeChain,
+  mappingRouteMode,
+  mappingUpgradeRequired,
+  nodeHasInbound,
   nodeName,
+  resolveHopDirection,
   serverNowMs,
   stripIpBrackets,
   triggerHaptic,
+  tunnelCompactBadges,
   tunnelConfigBadges,
   tunnelConfigShortName,
   tunnelEntryEndpoints,
   tunnelEntryLabel,
-  validateMapping,
+  validatePeerMapping,
+  type PeerHopDraftInput,
   type Tone,
 } from '../format'
 import { compareNullable, cycleSort, sortRows, type SortState } from '../lib/tableSort'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
-import type { Mapping, TrafficRow } from '../types'
+import type { Mapping, MappingHopStatus, Node, RouteHopSpec, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
 import { Checkbox, Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
 import { ActionSheet, AlertDialog, DetailModal, Modal } from '../components/ui/Overlays'
@@ -35,17 +60,25 @@ import { SkeletonTable } from '../components/ui/Skeleton'
 
 type FilterState = 'all' | 'on' | 'off'
 type MappingSortKey = 'name' | 'status' | 'listen_port' | 'traffic'
+type HopDialMode = 'auto' | 'forward' | 'reverse'
 
 const MAPPING_DRAFT_KEY = 'veilink_react_mapping_draft_v1'
 const MAPPING_FILTER_KEY = 'veilink_proxies_filter'
+const MAX_INTERMEDIATE_RELAYS = MAX_ROUTE_HOPS - 1 // 3 relays => 4 hops
+
+interface HopLinkDraft {
+  dialMode: HopDialMode
+  tunnelId: string
+  connectEndpointId: string
+}
 
 interface MappingDraft {
   id: string
   name: string
-  serverId: string
-  clientId: string
-  tunnelId: string
-  connectEndpointId: string
+  ingressNodeId: string
+  relays: string[]
+  egressNodeId: string
+  hopLinks: HopLinkDraft[]
   bandwidthLimit: string
   pool: number
   muxType: '' | 'smux' | 'yamux' | 'h2mux'
@@ -57,19 +90,39 @@ interface MappingDraft {
   enabled: boolean
 }
 
+function emptyHopLink(): HopLinkDraft {
+  return { dialMode: 'auto', tunnelId: '', connectEndpointId: '' }
+}
+
+function normalizeDialMode(raw?: string): HopDialMode {
+  if (raw === 'forward' || raw === 'reverse') return raw
+  return 'auto'
+}
+
 function mappingToDraft(m: Mapping): MappingDraft {
   const limit = m.bandwidth_limit?.match(/^([0-9]+(?:\.[0-9]+)?)(Kbps|Mbps|Gbps)$/)
   const mult = limit ? { Kbps: 0.001, Mbps: 1, Gbps: 1000 }[limit[2]] || 0 : 0
   const bandwidthLimit = limit ? String(Number((Number(limit[1]) * mult).toFixed(6))) : '0'
   const net = (m.network === 'udp' ? 'udp' : 'tcp') as 'tcp' | 'udp'
   const muxType = (net === 'tcp' && m.mux ? m.mux_type || 'smux' : '') as '' | 'smux' | 'yamux' | 'h2mux'
+
+  const ingressNodeId = effectiveIngressId(m)
+  const effHops = effectiveMappingHops(m)
+  const egressNodeId = effectiveEgressId(m)
+  const relays = effHops.length > 1 ? effHops.slice(0, -1).map((h) => h.next_node_id) : []
+  const hopLinks: HopLinkDraft[] = effHops.map((h) => ({
+    dialMode: normalizeDialMode(h.dial_mode),
+    tunnelId: h.tunnel_id || '',
+    connectEndpointId: h.connect_endpoint_id || '',
+  }))
+
   return {
     id: m.id,
     name: m.name,
-    serverId: m.server_id,
-    clientId: m.client_id,
-    tunnelId: m.tunnel_id || '',
-    connectEndpointId: m.connect_endpoint_id || '',
+    ingressNodeId,
+    relays,
+    egressNodeId,
+    hopLinks: hopLinks.length === relays.length + 1 ? hopLinks : Array.from({ length: relays.length + 1 }, emptyHopLink),
     bandwidthLimit,
     pool: m.pool || 1,
     muxType,
@@ -80,6 +133,19 @@ function mappingToDraft(m: Mapping): MappingDraft {
     network: net,
     enabled: m.enabled,
   }
+}
+
+function draftToHopInputs(draft: MappingDraft): PeerHopDraftInput[] {
+  const nextTargets = [...draft.relays, draft.egressNodeId]
+  return nextTargets.map((nextNodeId, idx) => {
+    const link = draft.hopLinks[idx] || emptyHopLink()
+    return {
+      nextNodeId,
+      dialMode: link.dialMode,
+      tunnelId: link.tunnelId,
+      connectEndpointId: link.connectEndpointId,
+    }
+  })
 }
 
 export function ProxiesView() {
@@ -98,6 +164,8 @@ export function ProxiesView() {
     refreshMappingStatuses,
     inspectId,
     setInspectId,
+    createRequested,
+    consumeCreateRequest,
     toast,
     showSnackbar,
     dict,
@@ -110,7 +178,7 @@ export function ProxiesView() {
     } catch { /* ignore */ }
     return 'all'
   })
-  const [gatewayFilter, setGatewayFilter] = useState('')
+  const [peerFilter, setPeerFilter] = useState('')
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<SortState<MappingSortKey>>({ key: null, dir: null })
   const [pageIndex, setPageIndex] = useState(1)
@@ -118,20 +186,21 @@ export function ProxiesView() {
   const [now, setNow] = useState(() => serverNowMs())
 
   const [editorOpen, setEditorOpen] = useState(false)
+  const [expandedHops, setExpandedHops] = useState<Record<number, boolean>>({})
   const [hasSavedDraft, setHasSavedDraft] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Mapping | null>(null)
   const [mobileSheet, setMobileSheet] = useState<Mapping | null>(null)
 
-  const servers = useMemo(() => nodes.filter((n) => n.role === 'server' && !n.revoked).sort(byNameAndId), [nodes])
-  const clients = useMemo(() => nodes.filter((n) => n.role === 'client' && !n.revoked).sort(byNameAndId), [nodes])
+  const activePeers = useMemo(() => nodes.filter((n) => !n.revoked).sort(byNameAndId), [nodes])
+  const inboundPeers = useMemo(() => activePeers.filter((n) => nodeHasInbound(n)), [activePeers])
 
   const [draft, setDraft] = useState<MappingDraft>({
     id: '',
     name: '',
-    serverId: '',
-    clientId: '',
-    tunnelId: '',
-    connectEndpointId: '',
+    ingressNodeId: '',
+    relays: [],
+    egressNodeId: '',
+    hopLinks: [emptyHopLink()],
     bandwidthLimit: '0',
     pool: 1,
     muxType: '',
@@ -154,7 +223,7 @@ export function ProxiesView() {
 
   useEffect(() => {
     setPageIndex(1)
-  }, [filter, gatewayFilter, query, sort.key, sort.dir, pageSize])
+  }, [filter, peerFilter, query, sort.key, sort.dir, pageSize])
 
   useEffect(() => {
     activeRef.current = true
@@ -162,7 +231,7 @@ export function ProxiesView() {
       if (!editorOpenRef.current) setNow(serverNowMs())
     }, 2000)
     const unregister = registerPageRefresh(async () => {
-      const ids = [...new Set(mappingsRef.current.flatMap((m) => [m.server_id, m.client_id]))].filter((id) => {
+      const ids = [...new Set(mappingsRef.current.flatMap((m) => mappingNodeChain(m)))].filter((id) => {
         const n = nodesRef.current.find((x) => x.id === id)
         return !!n && !n.revoked && !isOfflineNode(n)
       })
@@ -204,63 +273,61 @@ export function ProxiesView() {
     } catch { /* ignore */ }
   }, [editorOpen, isDirty, draft])
 
-  const tunnelOptions = useCallback(
-    (serverId: string) => {
-      const srv = servers.find((n) => n.id === serverId)
-      if (!srv) return []
-      return effectiveServerTunnels(srv).filter((e) => e.enabled)
+  const peerMap = useMemo(() => new Map(activePeers.map((n) => [n.id, n])), [activePeers])
+
+  const tunnelOptionsForNode = useCallback(
+    (nodeId: string) => {
+      const peer = peerMap.get(nodeId)
+      if (!peer || !nodeHasInbound(peer)) return []
+      return effectiveServerTunnels(peer).filter((e) => e.enabled)
     },
-    [servers],
+    [peerMap],
   )
 
-  const connectionOptions = useCallback(
-    (serverId: string, tunnelId = '') => {
-      const srv = servers.find((n) => n.id === serverId)
-      if (!srv) return []
-      const entries = effectiveServerTunnels(srv)
+  const connectionOptionsForNode = useCallback(
+    (nodeId: string, tunnelId = '') => {
+      const peer = peerMap.get(nodeId)
+      if (!peer || !nodeHasInbound(peer)) return []
+      const entries = effectiveServerTunnels(peer)
       const selected = tunnelId
         ? entries.find((e) => e.id === tunnelId && e.enabled)
         : entries.find((e) => e.enabled)
       if (!selected) return []
-      return tunnelEntryEndpoints(srv, selected).filter((ep) => ep.enabled)
+      return tunnelEntryEndpoints(peer, selected).filter((ep) => ep.enabled)
     },
-    [servers],
+    [peerMap],
   )
 
-  const selectedServer = useMemo(() => servers.find((n) => n.id === draft.serverId) || null, [servers, draft.serverId])
-  const activeTunnels = useMemo(() => tunnelOptions(draft.serverId), [tunnelOptions, draft.serverId])
-  const effectiveDraftTunnelId = draft.tunnelId || activeTunnels[0]?.id || ''
-  const missingTunnel = !!draft.tunnelId && !activeTunnels.some((t) => t.id === draft.tunnelId)
-  const activeConnections = useMemo(
-    () => connectionOptions(draft.serverId, effectiveDraftTunnelId),
-    [connectionOptions, draft.serverId, effectiveDraftTunnelId],
+  const peerSelectOptions = useMemo(
+    () =>
+      activePeers.map((p) => ({
+        value: p.id,
+        label: nodeHasInbound(p) ? `${p.name} · ${dict.nodes.filterInbound}` : `${p.name} · ${dict.nodes.pureOutboundBadge}`,
+      })),
+    [activePeers, dict.nodes.filterInbound, dict.nodes.pureOutboundBadge],
   )
-  const missingConnection = !!draft.connectEndpointId && !activeConnections.some((c) => c.id === draft.connectEndpointId)
 
   const openEditor = (mapping?: Mapping) => {
+    setExpandedHops({})
     if (mapping) {
       const next = mappingToDraft(mapping)
-      if (!next.tunnelId) {
-        const srv = servers.find((n) => n.id === next.serverId)
-        if (srv?.tunnels?.length) {
-          next.tunnelId = tunnelOptions(next.serverId)[0]?.id || ''
-        }
-      }
       initialDraftRef.current = JSON.stringify(next)
       setDraft(next)
       setHasSavedDraft(false)
     } else {
-      const firstServerObj = servers[0]
-      const firstServer = firstServerObj?.id || ''
-      const firstTunnel = firstServerObj?.tunnels?.length ? tunnelOptions(firstServer)[0]?.id || '' : ''
-      const firstConn = connectionOptions(firstServer, firstTunnel)[0]?.id || ''
+      const firstIngress = inboundPeers[0]?.id || activePeers[0]?.id || ''
+      const firstEgress =
+        activePeers.find((n) => n.id !== firstIngress && !nodeHasInbound(n))?.id ||
+        activePeers.find((n) => n.id !== firstIngress)?.id ||
+        activePeers[0]?.id ||
+        ''
       const fresh: MappingDraft = {
         id: '',
         name: '',
-        serverId: firstServer,
-        clientId: clients[0]?.id || '',
-        tunnelId: firstTunnel,
-        connectEndpointId: firstConn,
+        ingressNodeId: firstIngress,
+        relays: [],
+        egressNodeId: firstEgress,
+        hopLinks: [emptyHopLink()],
         bandwidthLimit: '0',
         pool: 1,
         muxType: '',
@@ -281,13 +348,46 @@ export function ProxiesView() {
     }
     setEditorOpen(true)
   }
+  const openCreateRef = useRef<() => void>(() => {})
+  openCreateRef.current = () => openEditor()
+
+  useEffect(() => {
+    if (!loaded || !createRequested) return
+    consumeCreateRequest()
+    openCreateRef.current()
+  }, [loaded, createRequested, consumeCreateRequest])
 
   const restoreDraft = () => {
     try {
       const raw = globalThis.sessionStorage?.getItem(MAPPING_DRAFT_KEY)
       if (!raw) return
       const parsed = JSON.parse(raw)
-      if (parsed && !parsed.id) setDraft((prev) => ({ ...prev, ...parsed }))
+      if (parsed && !parsed.id) {
+        setDraft((prev) => {
+          const ingressNodeId = parsed.ingressNodeId || parsed.serverId || prev.ingressNodeId
+          const egressNodeId = parsed.egressNodeId || parsed.clientId || prev.egressNodeId
+          const relays = Array.isArray(parsed.relays) ? parsed.relays.slice(0, MAX_INTERMEDIATE_RELAYS) : []
+          const hopLinks: HopLinkDraft[] =
+            Array.isArray(parsed.hopLinks) && parsed.hopLinks.length === relays.length + 1
+              ? parsed.hopLinks
+              : [
+                  {
+                    dialMode: 'auto',
+                    tunnelId: parsed.tunnelId || '',
+                    connectEndpointId: parsed.connectEndpointId || '',
+                  },
+                  ...Array.from({ length: relays.length }, emptyHopLink),
+                ].slice(0, relays.length + 1)
+          return {
+            ...prev,
+            ...parsed,
+            ingressNodeId,
+            egressNodeId,
+            relays,
+            hopLinks,
+          }
+        })
+      }
       setHasSavedDraft(false)
     } catch { /* ignore */ }
   }
@@ -297,9 +397,114 @@ export function ProxiesView() {
     try { globalThis.sessionStorage?.removeItem(MAPPING_DRAFT_KEY) } catch { /* ignore */ }
   }
 
+  // Mutators for node chain & per-hop overrides
+  const updateIngressNode = (ingressNodeId: string) => {
+    setDraft((prev) => {
+      const nextLinks = [...prev.hopLinks]
+      nextLinks[0] = emptyHopLink()
+      return { ...prev, ingressNodeId, hopLinks: nextLinks }
+    })
+  }
+
+  const updateEgressNode = (egressNodeId: string) => {
+    setDraft((prev) => {
+      const nextLinks = [...prev.hopLinks]
+      const lastIdx = nextLinks.length - 1
+      if (lastIdx >= 0) nextLinks[lastIdx] = emptyHopLink()
+      return { ...prev, egressNodeId, hopLinks: nextLinks }
+    })
+  }
+
+  const addRelayHop = () => {
+    setDraft((prev) => {
+      if (prev.relays.length >= MAX_INTERMEDIATE_RELAYS) return prev
+      const used = new Set([prev.ingressNodeId, ...prev.relays, prev.egressNodeId])
+      const candidate =
+        inboundPeers.find((n) => !used.has(n.id))?.id ||
+        activePeers.find((n) => !used.has(n.id))?.id ||
+        inboundPeers[0]?.id ||
+        activePeers[0]?.id ||
+        ''
+      const nextRelays = [...prev.relays, candidate]
+      // Insert a fresh hop link before the final egress hop and reset adjacent links cleanly
+      const beforeLast = prev.hopLinks.slice(0, -1)
+      const nextLinks = [...beforeLast, emptyHopLink(), emptyHopLink()]
+      if (nextLinks.length >= 2) {
+        nextLinks[nextLinks.length - 2] = emptyHopLink()
+      }
+      return { ...prev, relays: nextRelays, hopLinks: nextLinks }
+    })
+  }
+
+  const updateRelayNode = (relayIdx: number, nodeId: string) => {
+    setDraft((prev) => {
+      const nextRelays = [...prev.relays]
+      nextRelays[relayIdx] = nodeId
+      const nextLinks = [...prev.hopLinks]
+      nextLinks[relayIdx] = emptyHopLink()
+      if (relayIdx + 1 < nextLinks.length) nextLinks[relayIdx + 1] = emptyHopLink()
+      return { ...prev, relays: nextRelays, hopLinks: nextLinks }
+    })
+  }
+
+  const removeRelayHop = (relayIdx: number) => {
+    setExpandedHops({})
+    setDraft((prev) => {
+      const nextRelays = prev.relays.filter((_, idx) => idx !== relayIdx)
+      const nextLinks = prev.hopLinks.filter((_, idx) => idx !== relayIdx + 1)
+      if (relayIdx < nextLinks.length) nextLinks[relayIdx] = emptyHopLink()
+      return { ...prev, relays: nextRelays, hopLinks: nextLinks }
+    })
+  }
+
+  const moveRelayHop = (relayIdx: number, delta: -1 | 1) => {
+    setExpandedHops({})
+    setDraft((prev) => {
+      const targetIdx = relayIdx + delta
+      if (targetIdx < 0 || targetIdx >= prev.relays.length) return prev
+      const nextRelays = [...prev.relays]
+      const tmp = nextRelays[relayIdx]
+      nextRelays[relayIdx] = nextRelays[targetIdx]
+      nextRelays[targetIdx] = tmp
+      const minLink = Math.min(relayIdx, targetIdx)
+      const maxLink = Math.max(relayIdx, targetIdx) + 1
+      const nextLinks = prev.hopLinks.map((link, lIdx) => (lIdx >= minLink && lIdx <= maxLink ? emptyHopLink() : link))
+      return { ...prev, relays: nextRelays, hopLinks: nextLinks }
+    })
+  }
+
+  const updateHopLink = (hopIdx: number, patch: Partial<HopLinkDraft>) => {
+    setDraft((prev) => {
+      const nextLinks = [...prev.hopLinks]
+      const cur = nextLinks[hopIdx] || emptyHopLink()
+      nextLinks[hopIdx] = { ...cur, ...patch }
+      return { ...prev, hopLinks: nextLinks }
+    })
+  }
+
   const saveMapping = async (): Promise<boolean> => {
-    const problem = validateMapping(draft, nodes, mappings, draft.id)
+    const hopInputs = draftToHopInputs(draft)
+    const problem = validatePeerMapping(
+      {
+        name: draft.name,
+        ingressNodeId: draft.ingressNodeId,
+        egressNodeId: draft.egressNodeId,
+        hops: hopInputs,
+        bandwidthLimit: draft.bandwidthLimit,
+        pool: draft.pool,
+        listenHost: draft.listenHost,
+        listenPort: draft.listenPort,
+        targetHost: draft.targetHost,
+        targetPort: draft.targetPort,
+        network: draft.network,
+        enabled: draft.enabled,
+      },
+      nodes,
+      mappings,
+      draft.id,
+    )
     if (problem) throw new Error(problem)
+
     const numLimit = Number(draft.bandwidthLimit)
     const formattedLimit =
       numLimit > 0
@@ -307,36 +512,80 @@ export function ProxiesView() {
           ? `${numLimit}Mbps`
           : `${Number((numLimit * 1000).toFixed(3))}Kbps`
         : ''
-    const srv = servers.find((n) => n.id === draft.serverId)
-    const tunnelIdPayload = srv?.tunnels?.length ? effectiveDraftTunnelId : draft.tunnelId
-    const saved = await api<Mapping>(draft.id ? `/mappings/${encodeURIComponent(draft.id)}` : '/mappings', draft.id ? 'PUT' : 'POST', {
-      name: draft.name.trim(),
-      server_id: draft.serverId,
-      client_id: draft.clientId,
-      ...(tunnelIdPayload ? { tunnel_id: tunnelIdPayload } : {}),
-      pool: draft.pool,
-      mux: draft.network === 'tcp' && draft.muxType !== '',
-      mux_type: draft.network === 'tcp' ? draft.muxType : '',
-      connect_endpoint_id: draft.connectEndpointId,
-      bandwidth_limit: formattedLimit,
-      listen_host: stripIpBrackets(draft.listenHost),
-      listen_port: Number(draft.listenPort),
-      target_host: stripIpBrackets(draft.targetHost),
-      target_port: Number(draft.targetPort),
-      network: draft.network,
-      enabled: draft.enabled,
+
+    const chainIds = [draft.ingressNodeId, ...draft.relays, draft.egressNodeId]
+    const hopsPayload: RouteHopSpec[] = hopInputs.map((h, idx) => {
+      const fromNode = peerMap.get(chainIds[idx])
+      const toNode = peerMap.get(chainIds[idx + 1])
+      const resolved = resolveHopDirection(fromNode, toNode, h)
+      const listener = resolved.ok ? resolved.listenerNode : null
+      const tunnelIdVal =
+        listener?.tunnels?.length && resolved.ok
+          ? (h.tunnelId || resolved.tunnelEntry.id || '').trim()
+          : (h.tunnelId || '').trim()
+      return {
+        next_node_id: (h.nextNodeId || '').trim(),
+        dial_mode: (h.dialMode || 'auto') as RouteHopSpec['dial_mode'],
+        ...(tunnelIdVal ? { tunnel_id: tunnelIdVal } : {}),
+        ...(h.connectEndpointId ? { connect_endpoint_id: h.connectEndpointId } : {}),
+      }
     })
+
+    const singleHop = hopsPayload.length === 1 ? hopsPayload[0] : null
+    const saved = await api<Mapping>(
+      draft.id ? `/mappings/${encodeURIComponent(draft.id)}` : '/mappings',
+      draft.id ? 'PUT' : 'POST',
+      {
+        name: draft.name.trim(),
+        server_id: draft.ingressNodeId,
+        client_id: draft.egressNodeId,
+        ingress_node_id: draft.ingressNodeId,
+        egress_node_id: draft.egressNodeId,
+        hops: hopsPayload,
+        ...(singleHop?.tunnel_id ? { tunnel_id: singleHop.tunnel_id } : {}),
+        connect_endpoint_id: singleHop?.connect_endpoint_id || '',
+        pool: draft.pool,
+        mux: draft.network === 'tcp' && draft.muxType !== '',
+        mux_type: draft.network === 'tcp' ? draft.muxType : '',
+        bandwidth_limit: formattedLimit,
+        listen_host: stripIpBrackets(draft.listenHost),
+        listen_port: Number(draft.listenPort),
+        target_host: stripIpBrackets(draft.targetHost),
+        target_port: Number(draft.targetPort),
+        network: draft.network,
+        enabled: draft.enabled,
+      },
+    )
     if (!draft.id) discardDraft()
     upsertMapping(saved)
     void reload({ silent: true }).catch(() => {})
-    toast('端口映射已保存。')
+    toast('转发路由已保存。')
     return true
   }
 
   const toggleMapping = async (mapping: Mapping) => {
     const wasEnabled = mapping.enabled
     if (!wasEnabled) {
-      const problem = validateMapping({ ...mappingToDraft(mapping), enabled: true }, nodes, mappings, mapping.id)
+      const nextDraft = { ...mappingToDraft(mapping), enabled: true }
+      const problem = validatePeerMapping(
+        {
+          name: nextDraft.name,
+          ingressNodeId: nextDraft.ingressNodeId,
+          egressNodeId: nextDraft.egressNodeId,
+          hops: draftToHopInputs(nextDraft),
+          bandwidthLimit: nextDraft.bandwidthLimit,
+          pool: nextDraft.pool,
+          listenHost: nextDraft.listenHost,
+          listenPort: nextDraft.listenPort,
+          targetHost: nextDraft.targetHost,
+          targetPort: nextDraft.targetPort,
+          network: nextDraft.network,
+          enabled: true,
+        },
+        nodes,
+        mappings,
+        mapping.id,
+      )
       if (problem) {
         toast(problem, true)
         return
@@ -344,13 +593,27 @@ export function ProxiesView() {
     }
     triggerHaptic(12)
     try {
-      const saved = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: !wasEnabled })
+      const saved = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', {
+        ...mapping,
+        server_id: effectiveIngressId(mapping),
+        client_id: effectiveEgressId(mapping),
+        ingress_node_id: effectiveIngressId(mapping),
+        egress_node_id: effectiveEgressId(mapping),
+        enabled: !wasEnabled,
+      })
       upsertMapping(saved)
       void reload({ silent: true }).catch(() => {})
       showSnackbar(
-        wasEnabled ? `已停用映射「${mapping.name}」` : `已启用映射「${mapping.name}」`,
+        wasEnabled ? `已停用路由「${mapping.name}」` : `已启用路由「${mapping.name}」`,
         async () => {
-          const reverted = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', { ...mapping, enabled: wasEnabled })
+          const reverted = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', {
+            ...mapping,
+            server_id: effectiveIngressId(mapping),
+            client_id: effectiveEgressId(mapping),
+            ingress_node_id: effectiveIngressId(mapping),
+            egress_node_id: effectiveEgressId(mapping),
+            enabled: wasEnabled,
+          })
           upsertMapping(reverted)
           void reload({ silent: true }).catch(() => {})
           toast(`已撤销「${mapping.name}」的状态变更。`)
@@ -368,73 +631,149 @@ export function ProxiesView() {
     removeMappingLocal(deleteTarget.id)
     if (inspectId === deleteTarget.id) setInspectId('')
     void reload({ silent: true }).catch(() => {})
-    toast(`已永久删除映射「${deleteTarget.name}」。`)
+    toast(`已永久删除路由「${deleteTarget.name}」。`)
   }
+
+  const routeModeInfo = useCallback(
+    (m: Mapping): { mode: 'forward' | 'multihop' | 'reverse'; text: string; tone: Tone } => {
+      const mode = mappingRouteMode(m, nodes)
+      if (mode === 'multihop') return { mode, text: dict.proxies.modeMultihop, tone: 'info' }
+      if (mode === 'forward') return { mode, text: dict.proxies.modeForward, tone: 'accent' }
+      return { mode, text: dict.proxies.modeReverse, tone: 'neutral' }
+    },
+    [nodes, dict.proxies.modeForward, dict.proxies.modeMultihop, dict.proxies.modeReverse],
+  )
+
+  const hopStatusBadge = useCallback(
+    (hop: MappingHopStatus): { text: string; shortText: string; tone: Tone } => {
+      if (hop.reason === 'upgrade_required') {
+        return { text: dict.proxies.upgradeRequired, shortText: dict.proxies.upgradeRequired, tone: 'bad' }
+      }
+      if (hop.reason === 'apply_failed') {
+        return { text: '监听启动失败', shortText: '应用失败', tone: 'bad' }
+      }
+      if (hop.linked) {
+        return { text: '已连通', shortText: '已连通', tone: 'good' }
+      }
+      if (hop.reason === 'offline_exported') {
+        return { text: '脱机已导出', shortText: '脱机就绪', tone: 'info' }
+      }
+      if (hop.reason === 'offline_export_pending') {
+        return { text: '待导出配置', shortText: '待导出', tone: 'warn' }
+      }
+      if (hop.reason === 'disabled') {
+        return { text: '已停用', shortText: '已停用', tone: 'neutral' }
+      }
+      if (hop.reason === 'node_unavailable') {
+        return { text: '节点不可用', shortText: '不可用', tone: 'bad' }
+      }
+      return { text: '待建连', shortText: '待建连', tone: 'warn' }
+    },
+    [dict.proxies.upgradeRequired],
+  )
 
   const tunnelState = useCallback(
     (mapping: Mapping): { text: string; tone: Tone; rank: number } => {
       if (!mapping.enabled) return { text: '已停用', tone: 'neutral', rank: 0 }
-      const srv = nodes.find((n) => n.id === mapping.server_id)
-      const cli = nodes.find((n) => n.id === mapping.client_id)
-      if (!srv || !cli || srv.revoked || cli.revoked) return { text: '节点不可用', tone: 'warn', rank: 2 }
-      if (srv.disabled || cli.disabled) {
-        return { text: srv.disabled && cli.disabled ? '两端已停用' : srv.disabled ? '服务端已停用' : '客户端已停用', tone: 'neutral', rank: 1 }
+      const chainIds = mappingNodeChain(mapping)
+      const chainNodes = chainIds.map((id) => nodes.find((n) => n.id === id))
+      if (chainNodes.length < 2 || chainNodes.some((n) => !n || n.revoked)) {
+        return { text: '节点不可用', tone: 'warn', rank: 2 }
       }
-      const currentNow = Math.max(now, serverNowMs())
-      const srvOffline = isOfflineNode(srv)
-      const cliOffline = isOfflineNode(cli)
-      const st = mappingStatuses[mapping.id]
+      const validNodes = chainNodes as Node[]
+      if (validNodes.some((n) => n.disabled)) {
+        return { text: '节点已停用', tone: 'neutral', rank: 1 }
+      }
 
-      if (srvOffline && cliOffline) {
-        const srvExported = srv.desired_revision > 0 && (srv.exported_revision || 0) >= srv.desired_revision
-        const cliExported = cli.desired_revision > 0 && (cli.exported_revision || 0) >= cli.desired_revision
-        return srvExported && cliExported
+      const st = mappingStatuses[mapping.id]
+      if (mappingUpgradeRequired(st)) {
+        return { text: dict.proxies.upgradeRequired, tone: 'bad', rank: 1 }
+      }
+      if (mappingApplyFailed(st)) {
+        return { text: '监听启动失败', tone: 'bad', rank: 1 }
+      }
+      if (mappingLinked(st)) {
+        return { text: '隧道已连通', tone: 'good', rank: 5 }
+      }
+
+      const currentNow = Math.max(now, serverNowMs())
+      const offlineNodes = validNodes.filter((n) => isOfflineNode(n))
+      const onlineNodes = validNodes.filter((n) => !isOfflineNode(n))
+
+      if (onlineNodes.length === 0) {
+        const allExported = offlineNodes.every(
+          (n) => n.desired_revision > 0 && (n.exported_revision || 0) >= n.desired_revision,
+        )
+        return allExported
           ? { text: '脱机就绪', tone: 'info', rank: 4 }
           : { text: '待导出配置', tone: 'warn', rank: 3 }
       }
 
-      if (srvOffline || cliOffline) {
-        const onlinePeer = srvOffline ? cli : srv
-        const offlinePeer = srvOffline ? srv : cli
-        if (!heartbeatOnline(onlinePeer, currentNow)) {
-          return { text: srvOffline ? '客户端离线' : '服务端离线', tone: 'warn', rank: 2 }
+      const deadOnline = onlineNodes.filter((n) => !heartbeatOnline(n, currentNow))
+      if (deadOnline.length > 0) {
+        return {
+          text: deadOnline.length === onlineNodes.length && offlineNodes.length === 0 ? '两端离线' : '节点离线',
+          tone: 'warn',
+          rank: 2,
         }
-        if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad', rank: 1 }
-        if (mappingLinked(st)) {
-          return { text: '隧道已连通', tone: 'good', rank: 5 }
-        }
-        if ((offlinePeer.exported_revision || 0) === 0) {
-          return { text: '待导出配置', tone: 'warn', rank: 3 }
-        }
-        return { text: '待建连', tone: 'warn', rank: 3 }
       }
 
-      if (mappingApplyFailed(st)) return { text: '监听启动失败', tone: 'bad', rank: 1 }
-      if (mappingLinked(st)) {
-        return { text: '隧道已连通', tone: 'good', rank: 5 }
+      if (
+        offlineNodes.some((n) => n.desired_revision <= 0 || (n.exported_revision || 0) < n.desired_revision) ||
+        st?.hops?.some((h) => h.reason === 'offline_export_pending')
+      ) {
+        return { text: '待导出配置', tone: 'warn', rank: 3 }
       }
-      const sOn = heartbeatOnline(srv, currentNow)
-      const cOn = heartbeatOnline(cli, currentNow)
-      if (!sOn || !cOn) return { text: !sOn && !cOn ? '两端离线' : !sOn ? '服务端离线' : '客户端离线', tone: 'warn', rank: 2 }
-      const sDown = st?.server?.linked !== true
-      const cDown = st?.client?.linked !== true
-      if (sDown && cDown) return { text: '待建连', tone: 'warn', rank: 3 }
-      return { text: sDown ? '服务端未连通' : '客户端未连通', tone: 'warn', rank: 3 }
+
+      if (st?.hops && st.hops.length > 0) {
+        if (st.hops.every((h) => h.linked || h.reason === 'offline_exported')) {
+          return offlineNodes.length > 0
+            ? { text: '脱机就绪', tone: 'info', rank: 4 }
+            : { text: '隧道已连通', tone: 'good', rank: 5 }
+        }
+        const readyCount = st.hops.filter((h) => h.linked || h.reason === 'offline_exported').length
+        if (st.hops.length > 1 && readyCount > 0) {
+          return { text: `部分连通 (${readyCount}/${st.hops.length} 跳)`, tone: 'warn', rank: 3 }
+        }
+      }
+
+      return { text: '待建连', tone: 'warn', rank: 3 }
     },
-    [nodes, mappingStatuses, now],
+    [nodes, mappingStatuses, now, dict.proxies.upgradeRequired],
   )
 
   const trafficMap = useMemo(() => new Map<string, TrafficRow>(traffic.map((r) => [r.mapping_id, r])), [traffic])
 
-  const resolveMappingTunnel = useCallback(
-    (m: Mapping) => {
-      const srv = nodes.find((n) => n.id === m.server_id)
-      if (!srv) return { multi: false, entry: null }
-      const entries = effectiveServerTunnels(srv).filter((e) => e.enabled)
-      const entry = m.tunnel_id ? entries.find((e) => e.id === m.tunnel_id) || null : entries[0] || null
-      return { multi: entries.length > 1, entry }
+  const buildMappingHopStatuses = useCallback(
+    (m: Mapping): MappingHopStatus[] => {
+      const st = mappingStatuses[m.id]
+      if (st?.hops && st.hops.length > 0) return st.hops
+      const effHops = effectiveMappingHops(m)
+      const inId = effectiveIngressId(m)
+      return effHops.map((spec, idx) => {
+        const fromId = idx === 0 ? inId : effHops[idx - 1].next_node_id
+        const toId = spec.next_node_id
+        const resolved = resolveHopDirection(peerMap.get(fromId), peerMap.get(toId), spec)
+        const dir = spec.resolved_direction || (resolved.ok ? resolved.direction : spec.dial_mode === 'forward' ? 'forward' : 'reverse')
+        return {
+          from_node_id: fromId,
+          to_node_id: toId,
+          binding_id: spec.binding_id || '',
+          direction: dir,
+          linked: Boolean(m.enabled && mappingLinked(st)),
+          reason: !m.enabled
+            ? 'disabled'
+            : mappingUpgradeRequired(st)
+              ? 'upgrade_required'
+              : mappingApplyFailed(st)
+                ? 'apply_failed'
+                : mappingLinked(st)
+                  ? 'linked'
+                  : 'unlinked',
+        }
+      })
     },
-    [nodes],
+    [mappingStatuses, peerMap],
   )
 
   const filteredRows = useMemo(() => {
@@ -442,18 +781,18 @@ export function ProxiesView() {
     const base = mappings.filter((m) => {
       if (filter === 'on' && !m.enabled) return false
       if (filter === 'off' && m.enabled) return false
-      if (gatewayFilter && m.server_id !== gatewayFilter) return false
+      const chain = mappingNodeChain(m)
+      if (peerFilter && !chain.includes(peerFilter)) return false
       if (!q) return true
-      const { entry } = resolveMappingTunnel(m)
+      const modeInfo = routeModeInfo(m)
       return [
         m.name,
+        modeInfo.text,
         m.listen_host,
         m.target_host,
         String(m.listen_port),
         String(m.target_port),
-        nodeName(nodes, m.server_id),
-        nodeName(nodes, m.client_id),
-        entry ? `${entry.name || ''} ${tunnelConfigShortName(entry.tunnel)}` : '',
+        ...chain.map((nid) => nodeName(nodes, nid)),
       ]
         .join(' ')
         .toLowerCase()
@@ -477,7 +816,7 @@ export function ProxiesView() {
       },
       byNameAndId,
     )
-  }, [mappings, filter, gatewayFilter, query, nodes, resolveMappingTunnel, sort, tunnelState, trafficMap])
+  }, [mappings, filter, peerFilter, query, nodes, routeModeInfo, sort, tunnelState, trafficMap])
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize))
   const safePage = Math.min(pageIndex, totalPages)
@@ -509,6 +848,137 @@ export function ProxiesView() {
     [],
   )
 
+  const renderHopConnector = (hopIdx: number, fromId: string, toId: string) => {
+    const link = draft.hopLinks[hopIdx] || emptyHopLink()
+    const fromNode = peerMap.get(fromId) || null
+    const toNode = peerMap.get(toId) || null
+    const samePeer = Boolean(fromId && toId && fromId === toId)
+    const resolved = samePeer
+      ? { ok: false as const, error: `跳段起止节点不能相同（${nodeName(nodes, fromId)}）。` }
+      : resolveHopDirection(fromNode, toNode, link)
+
+    const listenerForControls =
+      resolved.ok
+        ? resolved.listenerNode
+        : link.dialMode === 'forward'
+          ? toNode
+          : link.dialMode === 'reverse'
+            ? fromNode
+            : toNode && nodeHasInbound(toNode)
+              ? toNode
+              : fromNode && nodeHasInbound(fromNode)
+                ? fromNode
+                : null
+
+    const listenerTunnels = listenerForControls ? tunnelOptionsForNode(listenerForControls.id) : []
+    const effectiveTunnelId = link.tunnelId || listenerTunnels[0]?.id || ''
+    const missingTunnel = Boolean(link.tunnelId && listenerForControls && !listenerTunnels.some((t) => t.id === link.tunnelId))
+    const listenerConns = listenerForControls
+      ? connectionOptionsForNode(listenerForControls.id, effectiveTunnelId)
+      : []
+    const missingConn = Boolean(
+      link.connectEndpointId && listenerForControls && !listenerConns.some((c) => c.id === link.connectEndpointId),
+    )
+    const isExpanded = Boolean(expandedHops[hopIdx] || missingTunnel || missingConn)
+
+    const dialModeLabel =
+      link.dialMode === 'forward'
+        ? dict.proxies.dialForward
+        : link.dialMode === 'reverse'
+          ? dict.proxies.dialReverse
+          : dict.proxies.dialAuto
+
+    return (
+      <div key={`hop-connector-${hopIdx}`} className={`route-hop-card ${!resolved.ok ? 'is-error' : ''}`.trim()}>
+        <div className="route-hop-bar">
+          <div className="route-hop-summary">
+            {resolved.ok ? (
+              <>
+                <Badge
+                  text={resolved.direction === 'forward' ? dict.proxies.dialForward : dict.proxies.dialReverse}
+                  tone={resolved.direction === 'forward' ? 'accent' : 'info'}
+                  className="badge-sm"
+                />
+                <span>
+                  {resolved.direction === 'forward'
+                    ? `${fromNode?.name || fromId} 主动拨号 → ${toNode?.name || toId}`
+                    : `${toNode?.name || toId} 反向回连 → ${fromNode?.name || fromId}`}
+                </span>
+                {tunnelCompactBadges(resolved.tunnelEntry.tunnel).map((b, i) => (
+                  <Badge key={`${b.text}-${i}`} text={b.text} tone={b.tone} className="badge-sm" />
+                ))}
+              </>
+            ) : (
+              <span style={{ color: 'var(--bad)' }}>{resolved.error}</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            aria-expanded={isExpanded}
+            onClick={() => setExpandedHops((prev) => ({ ...prev, [hopIdx]: !isExpanded }))}
+          >
+            <span>{dialModeLabel}</span>
+            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} className="rtl-flip" />}
+          </button>
+        </div>
+
+        {isExpanded && (
+          <div className="route-hop-expand">
+            <div className="field">
+              <span className="field-label">建连方向</span>
+              <Segmented<HopDialMode>
+                ariaLabel={`第 ${hopIdx + 1} 跳建连方向`}
+                value={link.dialMode}
+                onChange={(dialMode) => updateHopLink(hopIdx, { dialMode, tunnelId: '', connectEndpointId: '' })}
+                options={[
+                  { value: 'auto', label: dict.proxies.dialAuto },
+                  { value: 'forward', label: dict.proxies.dialForward },
+                  { value: 'reverse', label: dict.proxies.dialReverse },
+                ]}
+              />
+            </div>
+
+            {listenerForControls && nodeHasInbound(listenerForControls) && (
+              <div className="form-grid-2">
+                <div className="field">
+                  <span className="field-label">{`协议入口（${listenerForControls.name}）`}</span>
+                  <Select
+                    ariaLabel={`第 ${hopIdx + 1} 跳协议入口`}
+                    value={effectiveTunnelId}
+                    disabled={!listenerTunnels.length}
+                    options={listenerTunnels.map((entry) => ({
+                      value: entry.id,
+                      label: tunnelEntryLabel(entry, listenerForControls.port),
+                    }))}
+                    onChange={(tunnelId) => updateHopLink(hopIdx, { tunnelId, connectEndpointId: '' })}
+                  />
+                  {missingTunnel && <InlineAlert message="原转发协议入口已停用或移除，请重新选择。" />}
+                </div>
+
+                <div className="field">
+                  <span className="field-label">连接地址</span>
+                  <Select
+                    ariaLabel={`第 ${hopIdx + 1} 跳连接地址`}
+                    value={link.connectEndpointId}
+                    disabled={!listenerConns.length}
+                    options={[
+                      { value: '', label: '自动' },
+                      ...listenerConns.map((c) => ({ value: c.id, label: `${c.name} · ${endpoint(c.host, c.port)}` })),
+                    ]}
+                    onChange={(connectEndpointId) => updateHopLink(hopIdx, { connectEndpointId })}
+                  />
+                  {missingConn && <InlineAlert message="原连接地址已停用或删除，请重新选择。" />}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   if (!loaded && loading) {
     return (
       <div className="panel">
@@ -519,6 +989,8 @@ export function ProxiesView() {
   if (!loaded) {
     return <div className="panel"><EmptyState title="加载失败" description={error} /></div>
   }
+
+  const canCreateRoute = activePeers.length >= 2 && inboundPeers.length >= 1
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -531,7 +1003,7 @@ export function ProxiesView() {
 
       <div className="toolbar">
         <Segmented<FilterState>
-          ariaLabel="映射状态筛选"
+          ariaLabel="路由状态筛选"
           value={filter}
           onChange={changeFilter}
           options={[
@@ -541,13 +1013,13 @@ export function ProxiesView() {
           ]}
         />
 
-        {servers.length > 0 && (
+        {activePeers.length > 0 && (
           <div style={{ minWidth: 180, flex: '0 1 220px' }}>
             <Select
-              ariaLabel="按网关筛选"
-              value={gatewayFilter}
-              onChange={setGatewayFilter}
-              options={[{ value: '', label: '全部公网网关' }, ...servers.map((s) => ({ value: s.id, label: s.name }))]}
+              ariaLabel="按参与节点筛选"
+              value={peerFilter}
+              onChange={setPeerFilter}
+              options={[{ value: '', label: '全部参与节点' }, ...activePeers.map((s) => ({ value: s.id, label: s.name }))]}
             />
           </div>
         )}
@@ -557,7 +1029,7 @@ export function ProxiesView() {
           <input
             type="search"
             value={query}
-            aria-label="搜索映射"
+            aria-label="搜索转发路由"
             placeholder={dict.proxies.searchPlaceholder}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -569,6 +1041,7 @@ export function ProxiesView() {
           <EmptyState
             icon={<ArrowLeftRight size={20} />}
             title={dict.proxies.noMappings}
+            description={dict.proxies.noMappingsHint}
             action={
               <button type="button" className="btn btn-sm btn-primary" onClick={() => openEditor()}>
                 <Plus size={14} />
@@ -589,10 +1062,10 @@ export function ProxiesView() {
                         onClick={() => setSort((s) => cycleSort(s, 'name'))}
                       />
                     </th>
-                    <th>网关 → 客户端</th>
+                    <th>对等转发链路</th>
                     <th>
                       <SortHeaderButton
-                        label="转发路径"
+                        label="入口 → 目标"
                         activeDir={sort.key === 'listen_port' ? sort.dir : null}
                         onClick={() => setSort((s) => cycleSort(s, 'listen_port'))}
                       />
@@ -618,6 +1091,9 @@ export function ProxiesView() {
                 <tbody>
                   {pageRows.map((m) => {
                     const st = tunnelState(m)
+                    const modeInfo = routeModeInfo(m)
+                    const chain = mappingNodeChain(m)
+                    const hopStatuses = buildMappingHopStatuses(m)
                     const tRow = trafficMap.get(m.id)
                     const net = (m.network || 'tcp').toUpperCase()
                     const isSelected = inspectedMapping?.id === m.id
@@ -634,47 +1110,40 @@ export function ProxiesView() {
                           <div className="cell-inline-nowrap">
                             <strong className="cell-primary-truncate" title={m.name}>{m.name}</strong>
                             <Badge text={net} tone="neutral" className="badge-sm" />
+                            <Badge text={modeInfo.text} tone={modeInfo.tone} className="badge-sm" />
                           </div>
                           {m.bandwidth_limit && <div className="cell-sub tabular ltr-force cell-nowrap">限速 {m.bandwidth_limit}</div>}
                         </td>
 
                         <td className="cell-nowrap">
-                          {(() => {
-                            const { multi, entry } = resolveMappingTunnel(m)
-                            const conns = connectionOptions(m.server_id, m.tunnel_id)
-                            const pinned = m.connect_endpoint_id ? conns.find((c) => c.id === m.connect_endpoint_id) : null
-                            const fallbackEp = conns[0] || null
-                            const epSummary = m.connect_endpoint_id
-                              ? pinned
-                                ? `${pinned.name} · ${endpoint(pinned.host, pinned.port)}`
-                                : '原入口不可用'
-                              : fallbackEp
-                                ? endpoint(fallbackEp.host, fallbackEp.port)
-                                : '默认入口'
-                            return (
-                              <div className="route-pair-cell">
-                                <div className="cell-inline-nowrap">
-                                  <span className="cell-primary-truncate" title={nodeName(nodes, m.server_id)}>
-                                    {nodeName(nodes, m.server_id)}
-                                  </span>
-                                  <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                                  <span className="cell-primary-truncate" title={nodeName(nodes, m.client_id)}>
-                                    {nodeName(nodes, m.client_id)}
-                                  </span>
-                                </div>
-                                <div className="cell-inline-nowrap" style={{ gap: 6 }}>
-                                  {multi && entry && (
-                                    <Badge
-                                      text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
-                                      tone="neutral"
-                                      className="badge-sm"
-                                    />
+                          <div className="route-pair-cell">
+                            <div className="cell-inline-nowrap">
+                              {chain.map((nid, cIdx) => (
+                                <span key={`${nid}-${cIdx}`} className="cell-inline-nowrap">
+                                  {cIdx > 0 && (
+                                    <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
                                   )}
-                                  <span className="cell-sub mono tabular ltr-force cell-nowrap">{epSummary}</span>
-                                </div>
-                              </div>
-                            )
-                          })()}
+                                  <span className="cell-primary-truncate" title={nodeName(nodes, nid)}>
+                                    {nodeName(nodes, nid)}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                            <div className="cell-inline-nowrap" style={{ gap: 5 }}>
+                              {hopStatuses.map((hs, hIdx) => {
+                                const hb = hopStatusBadge(hs)
+                                const dirText = hs.direction === 'forward' ? '正向' : '反向'
+                                return (
+                                  <Badge
+                                    key={`${hs.from_node_id}-${hs.to_node_id}-${hIdx}`}
+                                    text={hopStatuses.length > 1 ? `H${hIdx + 1} ${dirText} · ${hb.shortText}` : `${dirText} · ${hb.shortText}`}
+                                    tone={hs.reason === 'upgrade_required' || hs.reason === 'apply_failed' ? 'bad' : 'neutral'}
+                                    className="badge-sm"
+                                  />
+                                )
+                              })}
+                            </div>
+                          </div>
                         </td>
 
                         <td className="cell-nowrap">
@@ -743,25 +1212,25 @@ export function ProxiesView() {
                               items={[
                                 {
                                   id: 'inspect',
-                                  label: '查看映射详情',
+                                  label: '查看路由详情',
                                   icon: <ArrowLeftRight size={14} />,
                                   onSelect: () => setInspectId(m.id),
                                 },
                                 {
                                   id: 'edit',
-                                  label: '编辑映射规则',
+                                  label: '编辑转发路由',
                                   icon: <Edit3 size={14} />,
                                   onSelect: () => openEditor(m),
                                 },
                                 {
                                   id: 'toggle',
-                                  label: m.enabled ? '停用映射（可撤销）' : '启用映射',
+                                  label: m.enabled ? '停用路由（可撤销）' : '启用路由',
                                   icon: <Power size={14} />,
                                   onSelect: () => void toggleMapping(m),
                                 },
                                 {
                                   id: 'del',
-                                  label: '永久删除映射…',
+                                  label: '永久删除路由…',
                                   icon: <Trash2 size={14} />,
                                   danger: true,
                                   separatorBefore: true,
@@ -779,9 +1248,12 @@ export function ProxiesView() {
             </div>
 
             {/* Mobile Touch Cards (<= 640px) */}
-            <div className="mobile-cards" role="list" aria-label="端口映射卡片列表">
+            <div className="mobile-cards" role="list" aria-label="转发路由卡片列表">
               {pageRows.map((m) => {
                 const st = tunnelState(m)
+                const modeInfo = routeModeInfo(m)
+                const chain = mappingNodeChain(m)
+                const hopStatuses = buildMappingHopStatuses(m)
                 const tRow = trafficMap.get(m.id)
                 const net = (m.network || 'tcp').toUpperCase()
                 const isSelected = inspectedMapping?.id === m.id
@@ -796,6 +1268,7 @@ export function ProxiesView() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <strong className="node-name">{m.name}</strong>
                           <Badge text={net} tone="neutral" />
+                          <Badge text={modeInfo.text} tone={modeInfo.tone} />
                           <Badge text={`Pool ${m.pool || 1}`} />
                         </div>
                       </button>
@@ -803,20 +1276,29 @@ export function ProxiesView() {
                     </div>
 
                     <div className="mobile-card-meta">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                        <span>{nodeName(nodes, m.server_id)}</span>
-                        {(() => {
-                          const { multi, entry } = resolveMappingTunnel(m)
-                          return multi && entry ? (
-                            <Badge
-                              text={entry.name?.trim() || tunnelConfigShortName(entry.tunnel)}
-                              tone="neutral"
-                            />
-                          ) : null
-                        })()}
-                        <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
-                        <span>{nodeName(nodes, m.client_id)}</span>
+                      <div className="route-chain-inline">
+                        {chain.map((nid, cIdx) => (
+                          <span key={`${nid}-${cIdx}`} className="route-chain-inline">
+                            {cIdx > 0 && <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />}
+                            <span>{nodeName(nodes, nid)}</span>
+                          </span>
+                        ))}
                       </div>
+                      {hopStatuses.length > 1 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                          {hopStatuses.map((hs, hIdx) => {
+                            const hb = hopStatusBadge(hs)
+                            return (
+                              <Badge
+                                key={`${hs.from_node_id}-${hs.to_node_id}-${hIdx}`}
+                                text={`H${hIdx + 1}: ${hb.shortText}`}
+                                tone={hb.tone}
+                                className="badge-sm"
+                              />
+                            )
+                          })}
+                        </div>
+                      )}
                       <div className="mono tabular ltr-force" style={{ fontSize: 'var(--fs-caption)' }}>
                         {endpoint(m.listen_host, m.listen_port)} → {endpoint(m.target_host, m.target_port)}
                       </div>
@@ -832,7 +1314,7 @@ export function ProxiesView() {
                         <Power size={14} style={{ color: m.enabled ? 'var(--good)' : 'var(--text-muted)' }} />
                         <span>{m.enabled ? dict.common.disable : dict.common.enable}</span>
                       </button>
-                      <button type="button" className="btn btn-sm btn-soft" onClick={() => openEditor(m)}>
+                      <button type="button" className="btn btn-sm" onClick={() => openEditor(m)}>
                         <Edit3 size={14} />
                         <span>{dict.common.edit}</span>
                       </button>
@@ -865,7 +1347,7 @@ export function ProxiesView() {
       <DetailModal
         open={!!inspectedMapping}
         onClose={() => setInspectId('')}
-        kicker="端口映射"
+        kicker={dict.pages.proxies.title}
         title={inspectedMapping?.name || ''}
         resetScrollKey={inspectedMapping?.id}
         onStep={inspectedIndex >= 0 ? stepInspect : undefined}
@@ -884,11 +1366,11 @@ export function ProxiesView() {
                 }}
               >
                 <Trash2 size={14} />
-                <span>删除</span>
+                <span>{dict.common.delete}</span>
               </button>
               <button type="button" className="btn btn-sm" onClick={() => void toggleMapping(inspectedMapping)}>
                 <Power size={14} />
-                <span>{inspectedMapping.enabled ? '停用' : '启用'}</span>
+                <span>{inspectedMapping.enabled ? dict.common.disable : dict.common.enable}</span>
               </button>
               <button
                 type="button"
@@ -900,7 +1382,7 @@ export function ProxiesView() {
                 }}
               >
                 <Edit3 size={14} />
-                <span>编辑映射</span>
+                <span>{dict.common.edit}</span>
               </button>
             </>
           ) : undefined
@@ -909,17 +1391,22 @@ export function ProxiesView() {
         {inspectedMapping && (() => {
           const st = tunnelState(inspectedMapping)
           const rawSt = mappingStatuses[inspectedMapping.id]
+          const modeInfo = routeModeInfo(inspectedMapping)
+          const chain = mappingNodeChain(inspectedMapping)
+          const hopSpecs = effectiveMappingHops(inspectedMapping)
+          const hopStatuses = buildMappingHopStatuses(inspectedMapping)
           const tRow = trafficMap.get(inspectedMapping.id)
-          const { entry } = resolveMappingTunnel(inspectedMapping)
-          const conns = connectionOptions(inspectedMapping.server_id, inspectedMapping.tunnel_id)
-          const pinned = inspectedMapping.connect_endpoint_id
-            ? conns.find((c) => c.id === inspectedMapping.connect_endpoint_id)
-            : conns[0] || null
+          const needsUpgrade = inspectedMapping.enabled && mappingUpgradeRequired(rawSt)
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {needsUpgrade && (
+                <Alert tone="bad">{dict.proxies.upgradeRequired}</Alert>
+              )}
+
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
+                  <Badge text={modeInfo.text} tone={modeInfo.tone} />
                   <Badge text={(inspectedMapping.network || 'tcp').toUpperCase()} tone="neutral" />
                   <Badge text={`Pool ${inspectedMapping.pool || 1}`} tone="neutral" />
                 </div>
@@ -929,24 +1416,31 @@ export function ProxiesView() {
               <div className="inspector-card" style={{ padding: 14 }}>
                 <div className="kv-list">
                   <div className="kv-row">
-                    <span className="cell-sub">公网网关</span>
-                    <span>{nodeName(nodes, inspectedMapping.server_id)}</span>
+                    <span className="cell-sub">转发节点链</span>
+                    <span className="route-chain-inline">
+                      {chain.map((nid, idx) => (
+                        <span key={`${nid}-${idx}`} className="route-chain-inline">
+                          {idx > 0 && <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />}
+                          <span>{nodeName(nodes, nid)}</span>
+                        </span>
+                      ))}
+                    </span>
                   </div>
                   <div className="kv-row">
-                    <span className="cell-sub">内网节点</span>
-                    <span>{nodeName(nodes, inspectedMapping.client_id)}</span>
+                    <span className="cell-sub">{dict.proxies.ingressNode}</span>
+                    <span>{nodeName(nodes, effectiveIngressId(inspectedMapping))}</span>
                   </div>
                   <div className="kv-row">
-                    <span className="cell-sub">公网监听入口</span>
+                    <span className="cell-sub">{dict.proxies.egressNode}</span>
+                    <span>{nodeName(nodes, effectiveEgressId(inspectedMapping))}</span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="cell-sub">入口监听地址</span>
                     <code className="ltr-force tabular">{endpoint(inspectedMapping.listen_host, inspectedMapping.listen_port)}</code>
                   </div>
                   <div className="kv-row">
-                    <span className="cell-sub">内网转发目标</span>
+                    <span className="cell-sub">出口转发目标</span>
                     <code className="ltr-force tabular">{endpoint(inspectedMapping.target_host, inspectedMapping.target_port)}</code>
-                  </div>
-                  <div className="kv-row">
-                    <span className="cell-sub">连接入口</span>
-                    <code className="ltr-force tabular">{pinned ? `${pinned.name} · ${endpoint(pinned.host, pinned.port)}` : '默认入口'}</code>
                   </div>
                   <div className="kv-row">
                     <span className="cell-sub">并发 / 多路复用</span>
@@ -961,25 +1455,49 @@ export function ProxiesView() {
                 </div>
               </div>
 
-              {entry && (
-                <div className="inspector-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <span className="form-section-title">隧道协议栈</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {tunnelConfigBadges(entry.tunnel).map((b) => (
-                      <Badge key={b.text} text={b.text} tone={b.tone} />
-                    ))}
-                  </div>
+              <div className="inspector-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <span className="form-section-title">{`逐跳隧道健康状态 (${hopStatuses.length} 跳)`}</span>
+                <div className="hop-status-list">
+                  {hopStatuses.map((hs, idx) => {
+                    const hb = hopStatusBadge(hs)
+                    const spec = hopSpecs[idx]
+                    const resolved = resolveHopDirection(peerMap.get(hs.from_node_id), peerMap.get(hs.to_node_id), spec)
+                    const isBad = hs.reason === 'upgrade_required' || hs.reason === 'apply_failed'
+                    const dirText = hs.direction === 'forward' ? dict.proxies.dialForward : dict.proxies.dialReverse
+                    return (
+                      <div key={`${hs.from_node_id}-${hs.to_node_id}-${idx}`} className={`hop-status-item ${isBad ? 'is-bad' : ''}`.trim()}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                          <div className="route-chain-inline">
+                            <span className="tabular" style={{ fontWeight: 'var(--fw-semibold)' }}>{`#${idx + 1}`}</span>
+                            <span>{nodeName(nodes, hs.from_node_id)}</span>
+                            <ArrowRight size={13} className="rtl-flip" style={{ color: 'var(--text-muted)' }} />
+                            <span>{nodeName(nodes, hs.to_node_id)}</span>
+                            <Badge text={dirText} tone="neutral" className="badge-sm" />
+                          </div>
+                          {resolved.ok && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                              {tunnelConfigBadges(resolved.tunnelEntry.tunnel).map((b, bIdx) => (
+                                <Badge key={`${b.text}-${bIdx}`} text={b.text} tone={b.tone} className="badge-sm" />
+                              ))}
+                              <span className="cell-sub">{tunnelConfigShortName(resolved.tunnelEntry.tunnel)}</span>
+                            </div>
+                          )}
+                        </div>
+                        <Badge text={hb.text} tone={hb.tone} dot />
+                      </div>
+                    )
+                  })}
                 </div>
-              )}
+              </div>
 
               <div className="inspector-card" style={{ padding: 14 }}>
                 <div className="kv-list">
                   <div className="kv-row">
-                    <span className="cell-sub">服务端确认状态</span>
+                    <span className="cell-sub">入口节点确认状态</span>
                     <span className="cell-sub mono ltr-force">{rawSt?.server?.reason || '—'}</span>
                   </div>
                   <div className="kv-row">
-                    <span className="cell-sub">客户端确认状态</span>
+                    <span className="cell-sub">出口节点确认状态</span>
                     <span className="cell-sub mono ltr-force">{rawSt?.client?.reason || '—'}</span>
                   </div>
                   <div className="kv-row">
@@ -1001,118 +1519,230 @@ export function ProxiesView() {
         })()}
       </DetailModal>
 
-      {/* Mapping Editor Centered Modal (md: 680px, Checkbox instead of Switch, numeric/decimal inputMode) */}
+      {/* Route Builder Centered Modal (md: 680px, Checkbox instead of Switch, numeric/decimal inputMode) */}
       <Modal
         open={editorOpen}
         onClose={() => setEditorOpen(false)}
         isForm
         dirty={isDirty}
         size="md"
-        title={draft.id ? `编辑映射 · ${draft.name}` : '新建端口映射'}
-        saveLabel={draft.id ? '保存' : '创建'}
-        disabled={!servers.length || !clients.length}
+        title={draft.id ? `编辑路由 · ${draft.name}` : dict.proxies.newMapping}
+        saveLabel={draft.id ? dict.common.save : '创建'}
+        disabled={!canCreateRoute}
         onSubmit={saveMapping}
       >
         {hasSavedDraft && !draft.id && (
           <div className="draft-banner" role="status">
-            <span>检测到上次未提交的映射草稿</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
+            <span>检测到上次未提交的转发路由草稿</span>
+            <div className="action-group-end">
               <button type="button" className="btn btn-sm btn-ghost" onClick={discardDraft}>忽略</button>
+              <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
             </div>
           </div>
         )}
 
-        {(!servers.length || !clients.length) && (
-          <Alert tone="warn">请先至少创建一个可用的公网网关（Server）与一个内网节点（Client）。</Alert>
+        {!canCreateRoute && (
+          <Alert tone="warn">请先创建至少两个可用的对等节点，且其中至少一个节点开启入站抗审查隧道监听。</Alert>
         )}
 
         <div className="field">
-          <label className="field-label" htmlFor="map-name">映射名称</label>
-          <input id="map-name" type="text" maxLength={128} required value={draft.name} placeholder="例如：办公内网 SSH" onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))} />
-        </div>
-
-        <div className="form-grid-2">
-          <div className="field">
-            <span className="field-label">公网网关（Server）</span>
-            <Select
-              ariaLabel="选择公网网关"
-              value={draft.serverId}
-              disabled={!servers.length}
-              options={servers.map((n) => ({ value: n.id, label: n.name }))}
-              onChange={(serverId) => {
-                const srvObj = servers.find((n) => n.id === serverId)
-                const nextTunnels = tunnelOptions(serverId)
-                const nextTunnelId = srvObj?.tunnels?.length ? nextTunnels[0]?.id || '' : ''
-                const nextConns = connectionOptions(serverId, nextTunnelId)
-                setDraft((p) => ({
-                  ...p,
-                  serverId,
-                  tunnelId: nextTunnelId,
-                  connectEndpointId: nextConns[0]?.id || '',
-                }))
-              }}
-            />
-          </div>
-          <div className="field">
-            <span className="field-label">内网节点（Client）</span>
-            <Select
-              ariaLabel="选择内网节点"
-              value={draft.clientId}
-              disabled={!clients.length}
-              options={clients.map((n) => ({ value: n.id, label: n.name }))}
-              onChange={(clientId) => setDraft((p) => ({ ...p, clientId }))}
-            />
-          </div>
-        </div>
-
-        {(activeTunnels.length > 1 || missingTunnel) ? (
-          <div className="field">
-            <span className="field-label">转发协议入口</span>
-            <Select
-              ariaLabel="选择转发协议入口"
-              value={effectiveDraftTunnelId}
-              disabled={!activeTunnels.length}
-              options={activeTunnels.map((entry) => ({
-                value: entry.id,
-                label: tunnelEntryLabel(entry, selectedServer?.port),
-              }))}
-              onChange={(tunnelId) => {
-                const nextConns = connectionOptions(draft.serverId, tunnelId)
-                setDraft((p) => ({
-                  ...p,
-                  tunnelId,
-                  connectEndpointId: nextConns[0]?.id || '',
-                }))
-              }}
-            />
-            {missingTunnel && <InlineAlert message="原转发协议入口已停用或移除，请重新选择后保存。" />}
-          </div>
-        ) : activeTunnels.length === 1 ? (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <span className="field-help">当前网关转发协议</span>
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-              {tunnelConfigBadges(activeTunnels[0].tunnel).map((b) => (
-                <Badge key={b.text} text={b.text} tone={b.tone} />
-              ))}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="field">
-          <span className="field-label">连接入口</span>
-          <Select
-            ariaLabel="连接入口"
-            value={draft.connectEndpointId}
-            disabled={!activeConnections.length}
-            options={[
-              { value: '', label: '自动' },
-              ...activeConnections.map((c) => ({ value: c.id, label: `${c.name} · ${endpoint(c.host, c.port)}` })),
-            ]}
-            onChange={(connectEndpointId) => setDraft((p) => ({ ...p, connectEndpointId }))}
+          <label className="field-label" htmlFor="map-name">路由名称</label>
+          <input
+            id="map-name"
+            type="text"
+            maxLength={128}
+            required
+            value={draft.name}
+            placeholder="例如：分支办公网 → 东京中转 → 总部 NAS"
+            onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))}
           />
-          {!activeConnections.length && <InlineAlert message="所选服务端没有启用的连接地址，请先编辑服务端。" />}
-          {missingConnection && <InlineAlert message="原连接地址已停用或删除，请重新选择后保存。" />}
+        </div>
+
+        {/* Multi-Hop Peer Route Chain Builder */}
+        <div className="route-builder-chain">
+          {/* Step 1: Ingress Node + Listen IP/Port */}
+          <div className="route-node-card">
+            <div className="route-node-head">
+              <span className="route-step-pill">
+                <span className="route-step-num tabular">1</span>
+                <span>{dict.proxies.ingressNode}</span>
+              </span>
+              {draft.ingressNodeId && (
+                <Badge
+                  text={nodeHasInbound(peerMap.get(draft.ingressNodeId)) ? dict.nodes.filterInbound : dict.nodes.pureOutboundBadge}
+                  tone="neutral"
+                  className="badge-sm"
+                />
+              )}
+            </div>
+
+            <div className="field">
+              <Select
+                ariaLabel={dict.proxies.ingressNode}
+                value={draft.ingressNodeId}
+                disabled={!activePeers.length}
+                options={peerSelectOptions}
+                onChange={updateIngressNode}
+              />
+            </div>
+
+            <div className="form-grid-2">
+              <div className="field">
+                <label className="field-label" htmlFor="map-lhost">入口监听 IP</label>
+                <input
+                  id="map-lhost"
+                  className="mono ltr-force"
+                  type="text"
+                  required
+                  placeholder="0.0.0.0 或 ::"
+                  value={draft.listenHost}
+                  onChange={(e) => setDraft((p) => ({ ...p, listenHost: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="map-lport">入口监听端口</label>
+                <input
+                  id="map-lport"
+                  className="mono tabular ltr-force"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  required
+                  value={draft.listenPort}
+                  onChange={(e) => setDraft((p) => ({ ...p, listenPort: e.target.value.replace(/[^\d]/g, '') }))}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Hop 0 Connector: Ingress -> Relay[0] (or Egress if 0 relays) */}
+          {renderHopConnector(0, draft.ingressNodeId, draft.relays.length > 0 ? draft.relays[0] : draft.egressNodeId)}
+
+          {/* Intermediate Relay Hops (0..3) */}
+          {draft.relays.map((relayId, rIdx) => {
+            const nextTargetId = rIdx + 1 < draft.relays.length ? draft.relays[rIdx + 1] : draft.egressNodeId
+            return (
+              <div key={`relay-block-${rIdx}`} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="route-node-card is-relay">
+                  <div className="route-node-head">
+                    <span className="route-step-pill">
+                      <span className="route-step-num tabular">{rIdx + 2}</span>
+                      <span>{`${dict.proxies.relayHopLabel} #${rIdx + 1}`}</span>
+                    </span>
+                    <div className="action-group-end">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        aria-label={`上移中转节点 ${rIdx + 1}`}
+                        disabled={rIdx === 0}
+                        onClick={() => moveRelayHop(rIdx, -1)}
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        aria-label={`下移中转节点 ${rIdx + 1}`}
+                        disabled={rIdx === draft.relays.length - 1}
+                        onClick={() => moveRelayHop(rIdx, 1)}
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger-ghost"
+                        aria-label={`移除中转节点 ${rIdx + 1}`}
+                        onClick={() => removeRelayHop(rIdx)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <Select
+                      ariaLabel={`${dict.proxies.relayHopLabel} #${rIdx + 1}`}
+                      value={relayId}
+                      disabled={!activePeers.length}
+                      options={peerSelectOptions}
+                      onChange={(val) => updateRelayNode(rIdx, val)}
+                    />
+                  </div>
+                </div>
+
+                {renderHopConnector(rIdx + 1, relayId, nextTargetId)}
+              </div>
+            )
+          })}
+
+          {/* + Add Relay Hop Button (up to 3 intermediate hops) */}
+          {draft.relays.length < MAX_INTERMEDIATE_RELAYS && (
+            <div className="route-add-relay-bar">
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                disabled={activePeers.length < draft.relays.length + 3}
+                onClick={addRelayHop}
+              >
+                <Plus size={14} />
+                <span>{`${dict.proxies.addRelayHop} (${draft.relays.length}/${MAX_INTERMEDIATE_RELAYS})`}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Final Step: Egress Node + Target Host/Port */}
+          <div className="route-node-card">
+            <div className="route-node-head">
+              <span className="route-step-pill">
+                <span className="route-step-num tabular">{draft.relays.length + 2}</span>
+                <span>{dict.proxies.egressNode}</span>
+              </span>
+              {draft.egressNodeId && (
+                <Badge
+                  text={nodeHasInbound(peerMap.get(draft.egressNodeId)) ? dict.nodes.filterInbound : dict.nodes.pureOutboundBadge}
+                  tone="neutral"
+                  className="badge-sm"
+                />
+              )}
+            </div>
+
+            <div className="field">
+              <Select
+                ariaLabel={dict.proxies.egressNode}
+                value={draft.egressNodeId}
+                disabled={!activePeers.length}
+                options={peerSelectOptions}
+                onChange={updateEgressNode}
+              />
+            </div>
+
+            <div className="form-grid-2">
+              <div className="field">
+                <label className="field-label" htmlFor="map-thost">出口转发目标地址</label>
+                <input
+                  id="map-thost"
+                  className="mono ltr-force"
+                  type="text"
+                  required
+                  value={draft.targetHost}
+                  onChange={(e) => setDraft((p) => ({ ...p, targetHost: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="map-tport">出口转发目标端口</label>
+                <input
+                  id="map-tport"
+                  className="mono tabular ltr-force"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  required
+                  value={draft.targetPort}
+                  onChange={(e) => setDraft((p) => ({ ...p, targetPort: e.target.value.replace(/[^\d]/g, '') }))}
+                />
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="form-grid-2">
@@ -1171,57 +1801,20 @@ export function ProxiesView() {
           />
         </div>
 
-        <div className="form-grid-2">
-          <div className="field">
-            <label className="field-label" htmlFor="map-lhost">公网监听 IP</label>
-            <input id="map-lhost" className="mono ltr-force" type="text" required placeholder="0.0.0.0 或 ::" value={draft.listenHost} onChange={(e) => setDraft((p) => ({ ...p, listenHost: e.target.value }))} />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="map-lport">公网监听端口</label>
-            <input
-              id="map-lport"
-              className="mono tabular ltr-force"
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              required
-              value={draft.listenPort}
-              onChange={(e) => setDraft((p) => ({ ...p, listenPort: e.target.value.replace(/[^\d]/g, '') }))}
-            />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="map-thost">内网目标地址</label>
-            <input id="map-thost" className="mono ltr-force" type="text" required value={draft.targetHost} onChange={(e) => setDraft((p) => ({ ...p, targetHost: e.target.value }))} />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="map-tport">内网目标端口</label>
-            <input
-              id="map-tport"
-              className="mono tabular ltr-force"
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              required
-              value={draft.targetPort}
-              onChange={(e) => setDraft((p) => ({ ...p, targetPort: e.target.value.replace(/[^\d]/g, '') }))}
-            />
-          </div>
-        </div>
-
-        <Checkbox checked={draft.enabled} label="保存后立即启用此映射" onChange={(enabled) => setDraft((p) => ({ ...p, enabled }))} />
+        <Checkbox checked={draft.enabled} label="保存后立即启用此路由" onChange={(enabled) => setDraft((p) => ({ ...p, enabled }))} />
       </Modal>
 
       <ActionSheet
         open={!!mobileSheet}
-        title={mobileSheet ? `端口映射 · ${mobileSheet.name}` : undefined}
+        title={mobileSheet ? `${dict.pages.proxies.title} · ${mobileSheet.name}` : undefined}
         onClose={() => setMobileSheet(null)}
         options={
           mobileSheet
             ? [
-                { label: '查看映射详情', icon: <ArrowLeftRight size={16} />, onSelect: () => setInspectId(mobileSheet.id) },
-                { label: '编辑映射规则', icon: <Edit3 size={16} />, onSelect: () => openEditor(mobileSheet) },
-                { label: mobileSheet.enabled ? '停用映射（可撤销）' : '启用映射', icon: <Power size={16} />, onSelect: () => void toggleMapping(mobileSheet) },
-                { label: '永久删除映射', icon: <Trash2 size={16} />, danger: true, onSelect: () => setDeleteTarget(mobileSheet) },
+                { label: '查看路由详情', icon: <ArrowLeftRight size={16} />, onSelect: () => setInspectId(mobileSheet.id) },
+                { label: '编辑转发路由', icon: <Edit3 size={16} />, onSelect: () => openEditor(mobileSheet) },
+                { label: mobileSheet.enabled ? '停用路由（可撤销）' : '启用路由', icon: <Power size={16} />, onSelect: () => void toggleMapping(mobileSheet) },
+                { label: '永久删除路由', icon: <Trash2 size={16} />, danger: true, onSelect: () => setDeleteTarget(mobileSheet) },
               ]
             : []
         }
@@ -1230,10 +1823,10 @@ export function ProxiesView() {
       <AlertDialog
         open={!!deleteTarget}
         onClose={() => setDeleteTarget(null)}
-        title={`删除映射「${deleteTarget?.name || ''}」`}
+        title={`删除路由「${deleteTarget?.name || ''}」`}
         lossSummary={
           deleteTarget
-            ? `将移除 ${endpoint(deleteTarget.listen_host, deleteTarget.listen_port)} → ${endpoint(deleteTarget.target_host, deleteTarget.target_port)} 转发规则。`
+            ? `将移除 ${endpoint(deleteTarget.listen_host, deleteTarget.listen_port)} → ${endpoint(deleteTarget.target_host, deleteTarget.target_port)} 转发路由。`
             : ''
         }
         confirmLabel="确认删除"

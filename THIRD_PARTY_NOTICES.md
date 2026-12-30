@@ -12,7 +12,9 @@ Veilink 原创代码及文档（另有声明者除外）采用 **PolyForm-Noncom
 | :--- | :--- | :--- |
 | `tokio`、`tokio-util`、`tokio-stream` | 异步运行时与 I/O 工具 | MIT |
 | `axum`、`tower`、`http`、`http-body`、`http-body-util` | Web / API 与控制面 HTTP 路由处理 | MIT |
-| `hyper`、`hyper-util`、`h2` | HTTP/1.1 与 HTTP/2 协议栈及 `h2mux` | MIT |
+| `hyper`、`hyper-util` | HTTP/1.1 与 HTTP/2 客户端/服务端适配层 | MIT |
+| `h2`（含 `backend/vendor/h2` 定制补丁） | HTTP/2 协议栈及 `h2mux`（定制 Chromium 伪头顺序与 `PRIORITY` 帧支持） | MIT |
+| `brotli-decompressor`、`alloc-no-stdlib`、`alloc-stdlib` | TLS `compress_certificate` (`0x001b`) 纯 Rust Brotli 证书解压 | BSD-3-Clause |
 | `rustls`、`tokio-rustls`、`hyper-rustls`、`rustls-pemfile`、`rustls-pki-types`、`ring` | TLS 1.2/1.3 协议栈、硬件加速 AEAD 与 PEM 解析 | Apache-2.0 OR ISC OR MIT |
 | `webpki-roots` | Mozilla 根证书集 | MPL-2.0 |
 | `quinn`、`quinn-proto` | QUIC 传输层与状态机实现（用于 Hysteria2 与 HTTP/3） | MIT OR Apache-2.0 |
@@ -20,19 +22,19 @@ Veilink 原创代码及文档（另有声明者除外）采用 **PolyForm-Noncom
 | `x25519-dalek`、`ed25519-dalek` | X25519 密钥交换与 Ed25519 签名 | BSD-3-Clause |
 | `ml-kem`、`fips204` | ML-KEM-768 与 ML-DSA-65 后量子密码算法 | Apache-2.0 OR MIT |
 | `argon2` | Argon2id 密钥派生（用于 Tsubasa v2 密钥派生） | MIT OR Apache-2.0 |
-| `aes`、`aes-gcm`、`chacha20poly1305`、`ctr`、`hkdf`、`hmac`、`sha2`、`subtle` | 对称加密、AEAD、摘要与常时间比较 | Apache-2.0 OR MIT |
+| `aes`、`aes-gcm`、`chacha20poly1305`、`ctr`、`hkdf`、`hmac`、`sha2`、`blake2`、`subtle` | 对称加密、AEAD、摘要与常时间比较 | Apache-2.0 OR MIT |
 | `blake3` | BLAKE3 哈希 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | `p256`、`rcgen` | ECDSA P-256 与自签/CA 证书生成 | Apache-2.0 OR MIT |
 | `yamux` | Yamux 多路复用协议实现 | MIT OR Apache-2.0 |
 | `rust-embed` | 前端静态资源单二进制内嵌 | MIT |
 | `serde`、`serde_json`、`uuid`、`url`、`regex`、`chrono`、`base64`、`hex` | 序列化、编码与通用基础库 | MIT OR Apache-2.0 |
-| `socket2`、`parking_lot`、`rand`、`anyhow`、`thiserror`、`tempfile` | 套接字控制、并发原语与错误处理 | MIT OR Apache-2.0 |
+| `libc`、`socket2`、`parking_lot`、`rand`、`anyhow`、`thiserror`、`tempfile` | 系统调用 FFI、套接字控制、并发原语与错误处理 | MIT OR Apache-2.0 |
 
 ## 2. 协议参考与实现说明
 
 - **Tsubasa v2 协议实现**：Veilink 中的 Tsubasa v2 协议栈参照上游项目 `AFK-in-RL/tsubasa`（`PolyForm-Noncommercial-1.0.0`）的协议设计与线格式在纯 Rust 中独立编写，未嵌入 Go 二进制或 CGO 依赖。任何分发副本必须按 PolyForm Noncommercial 1.0.0 要求保留上游声明：`Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)`。
 - **其他协议设计参考**：VLESS、REALITY、VLESS Encryption、Vision、XHTTP 的握手报文格式与状态机转换对照 `Xray-core`、`clash-rs`、`meow-rs`、`mihomo` 的协议规范在 Rust 中独立编写，未嵌入上述外部项目的二进制或 Go 源码。
-- **多路复用与 QUIC**：`yamux` 与 `h2` 直接使用对应开源 Rust crate；`smux` 与 `XUDP` 帧封装在 `backend/src/tunnel/` 中由 Rust 原生实现；Hysteria2 基于 `quinn` QUIC 传输层与标准 HTTP/3 `/auth` 握手协议实现。
+- **多路复用与 QUIC**：`yamux` 直接使用对应开源 Rust crate；`h2` 基于上游 `hyperium/h2` (`MIT`) 在 `backend/vendor/h2` 中维护本地补丁以支持 Chromium `:method, :authority, :scheme, :path` 伪头序列化顺序与 `PRIORITY` 帧（保留上游原始 `LICENSE` 与版权声明）；`smux`、`PeerRouteHeader` 多跳路由封装与 `XUDP` 帧封装在 `backend/src/tunnel/` 中由纯 Rust 原生实现；Hysteria2 与 XHTTP-H3 基于 `quinn` QUIC 传输层与纯 Rust `ChromeQuicSession` TLS 1.3 引擎实现。
 
 ## 3. 前端依赖与参考资料
 

@@ -147,7 +147,7 @@ pub fn parse_flags_output(
 ) -> Result<Config, ParseFlagsError> {
     let mut c = defaults();
     c.explicit.insert("__parsed".to_string(), true);
-    if !matches!(role, "master" | "server" | "client") {
+    if !matches!(role, "master" | "server" | "client" | "node") {
         return Err(ParseFlagsError::Error("unknown command".to_string()));
     }
     let mut i = 0;
@@ -221,17 +221,24 @@ pub fn parse_flags_output(
                 c.html_dir = next_string(inline_val, &mut i)?;
                 c.explicit.insert("html_dir".to_string(), true);
             }
-            ("master", "state-dir") | ("server", "state-dir") | ("client", "state-dir") => {
+            ("master", "state-dir")
+            | ("server", "state-dir")
+            | ("client", "state-dir")
+            | ("node", "state-dir") => {
                 c.state_dir = next_string(inline_val, &mut i)?;
                 c.explicit.insert("state_dir".to_string(), true);
             }
-            ("master", "control-ca") | ("server", "control-ca") | ("client", "control-ca") => {
+            ("master", "control-ca")
+            | ("server", "control-ca")
+            | ("client", "control-ca")
+            | ("node", "control-ca") => {
                 c.control_ca = next_string(inline_val, &mut i)?;
                 c.explicit.insert("control_ca".to_string(), true);
             }
             ("master", "control-server-name")
             | ("server", "control-server-name")
-            | ("client", "control-server-name") => {
+            | ("client", "control-server-name")
+            | ("node", "control-server-name") => {
                 c.control_server_name = next_string(inline_val, &mut i)?;
                 c.explicit.insert("control_server_name".to_string(), true);
             }
@@ -287,22 +294,28 @@ pub fn parse_flags_output(
                 c.explicit
                     .insert("embedded_server.state_dir".to_string(), true);
             }
-            ("server", "master-addr") | ("client", "master-addr") => {
+            ("server", "master-addr")
+            | ("client", "master-addr")
+            | ("node", "master-addr") => {
                 c.master_addr = next_string(inline_val, &mut i)?;
                 c.explicit.insert("master_addr".to_string(), true);
             }
-            ("server", "node-id") | ("client", "node-id") => {
+            ("server", "node-id") | ("client", "node-id") | ("node", "node-id") => {
                 c.node_id = next_string(inline_val, &mut i)?;
                 c.explicit.insert("node_id".to_string(), true);
             }
-            ("server", "enroll-token") | ("client", "enroll-token") => {
+            ("server", "enroll-token")
+            | ("client", "enroll-token")
+            | ("node", "enroll-token") => {
                 c.enroll_token = next_string(inline_val, &mut i)?;
                 c.explicit.insert("enroll_token".to_string(), true);
             }
             ("server", "bootstrap-state")
             | ("client", "bootstrap-state")
+            | ("node", "bootstrap-state")
             | ("server", "offline-state")
-            | ("client", "offline-state") => {
+            | ("client", "offline-state")
+            | ("node", "offline-state") => {
                 c.bootstrap_state = next_string(inline_val, &mut i)?;
                 c.explicit.insert("bootstrap_state".to_string(), true);
             }
@@ -378,7 +391,7 @@ impl Config {
             }
             return Ok(());
         }
-        if role != "server" && role != "client" {
+        if !matches!(role, "server" | "client" | "node" | "peer") {
             return Err("invalid role".to_string());
         }
         if self.state_dir.is_empty()
@@ -767,4 +780,59 @@ pub fn validate_ca_file(ca_file: &str) -> Result<(), String> {
         return Err("invalid certificate PEM".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_subcommand_accepts_all_node_flags_and_validates() {
+        let args = vec![
+            "-master-addr".to_string(),
+            "https://hub.veilink.io:8443".to_string(),
+            "-node-id".to_string(),
+            "peer-1".to_string(),
+            "-enroll-token".to_string(),
+            "tok-123".to_string(),
+            "-state-dir".to_string(),
+            "/var/lib/veilink".to_string(),
+            "-control-ca".to_string(),
+            "/etc/veilink/ca.pem".to_string(),
+            "-control-server-name".to_string(),
+            "hub.veilink.io".to_string(),
+            "-bootstrap-state".to_string(),
+            "eyJub2RlX2lkIjoicGVlci0xIn0".to_string(),
+        ];
+        let mut out = Vec::new();
+        let cfg = parse_flags_output("node", &args, &mut out).unwrap();
+        assert_eq!(cfg.master_addr, "https://hub.veilink.io:8443");
+        assert_eq!(cfg.node_id, "peer-1");
+        assert_eq!(cfg.enroll_token, "tok-123");
+        assert_eq!(cfg.state_dir, "/var/lib/veilink");
+        assert_eq!(cfg.control_ca, "/etc/veilink/ca.pem");
+        assert_eq!(cfg.control_server_name, "hub.veilink.io");
+        assert_eq!(cfg.bootstrap_state, "eyJub2RlX2lkIjoicGVlci0xIn0");
+        cfg.validate("node").unwrap();
+
+        let offline_args = vec![
+            "-master-addr".to_string(),
+            "offline".to_string(),
+            "-node-id".to_string(),
+            "peer-offline".to_string(),
+            "-state-dir".to_string(),
+            "/var/lib/veilink".to_string(),
+            "-offline-state".to_string(),
+            "/etc/veilink/offline-state.json".to_string(),
+        ];
+        let mut out2 = Vec::new();
+        let off_cfg = parse_flags_output("node", &offline_args, &mut out2).unwrap();
+        assert_eq!(off_cfg.bootstrap_state, "/etc/veilink/offline-state.json");
+        off_cfg.validate("node").unwrap();
+
+        let mut help_out = Vec::new();
+        let help_res = parse_flags_output("node", &["--help".to_string()], &mut help_out);
+        assert_eq!(help_res, Err(ParseFlagsError::Help));
+        assert!(String::from_utf8_lossy(&help_out).contains("Usage: veilink node [flags]"));
+    }
 }

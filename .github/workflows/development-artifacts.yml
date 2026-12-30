@@ -80,7 +80,7 @@ jobs:
           cp target/release/veilink ../bundle/veilink
           cp ../LICENSE ../NOTICE ../THIRD_PARTY_NOTICES.md ../README.md ../bundle/
           printf '%s\n' "Source: https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}" \
-            'Unified executable: master|server|client|admin|keys subcommands; no role-specific packages.' \
+            'Unified executable: master|node|server|client|admin|keys subcommands; no role-specific packages.' \
             'Development archive, not a host production deployment guide.' \
             'Master Web assets (React 19) are embedded in the veilink binary; default management transport is HTTP, TLS is optional.' > ../bundle/BUILD.txt
           mkdir -p ../dist
@@ -166,7 +166,7 @@ jobs:
           printf '%s\n' 'Development artifacts only. This release must remain a draft.' \
             "Source commit: ${GITHUB_SHA}" \
             'All platform archives contain the same role-selectable application plus Web assets.' \
-            'Use master|server|client subcommands. Default HTTP; built-in TLS is optional.' > release-notes.md
+            'Use master|node|server|client subcommands. Default HTTP; built-in TLS is optional.' > release-notes.md
       - name: Create draft only (no publish operation)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

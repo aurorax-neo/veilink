@@ -1,5 +1,15 @@
 # Veilink 本地性能夹具
 
+> **`v0.9.0` 纯 Rust 统一对等节点（Peer）引擎性能演进说明（2026-12）**
+>
+> 自 `v0.4.14` 起后端已 100% 迁移至纯 Rust（Tokio）实现，并在 `v0.9.0` 完成以下关键数据面架构升级（下文早期 `go test` 命令与“HY2 不使用 QUIC DATAGRAM”说明属于 Go 时代历史归档记录）：
+> - **统一对等节点 0-RTT 正向与多跳零端口中继**：单跳正向真转发（`VLESS + REALITY / TLS / Vision / PQ-Enc`）在 Linux 24-vCPU Xeon E5-2678 v3 上单流达 **`2.31–2.52 Gbps`**、8 流达 **`13.53–14.45 Gbps`**（`64B` RTT `p50` `214–246 µs`），双跳无落地链式中转达 **`9.32–9.84 Gbps`**。
+> - **无锁 Vision 直通拼接**：`RustlsSpliceStream::into_split` 消除双向拷贝时的 `Mutex` 锁竞争。
+> - **原生不可靠 UDP Datagram 零队头阻塞中继**：`Hysteria2`（QUIC DATAGRAM）与 `Tsubasa v2`（内置 `AVX2/SSSE3/NEON` `GF(256)` 滑窗 FEC 的原生 UDP Datagram）均已启用基于 `UdpFlowRegistry` 的原生不可靠数据报承载 UDP 路由，并在 `30ms RTT + 5%` 双向有损链路上将双跳复合 `~18.55%` 丢包压降至 `3.76%`（`Tsubasa v2 FEC=on`）。
+> - 当前版本的最新实机基准汇总见仓库根目录 [README.md](../../../README.md#实机性能基准)。
+
+---
+
 2026-10-05 全协议矩阵、Xmux 资源修复与负载统计修正见 [protocol-regression.md](protocol-regression.md)。
 
 2026-10-06 XHTTP 实现对照、滑动窗口修复与同口径前后复测见 [xhttp-optimization.md](xhttp-optimization.md)，包含回环未显著提速的结果与受控响应延迟对照，不代表公网或 Xray 同配置吞吐。

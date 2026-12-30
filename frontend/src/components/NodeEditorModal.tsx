@@ -5,6 +5,7 @@ import { endpoint as formatEndpoint, listenOverlap, PEM_MAX_BYTES, truncateFileN
 import {
   backfillTunnelDraftEntries,
   buildMultiNodeSavePayload,
+  buildPeerNodeSavePayload,
   createNewTunnelDraftEntry,
   effectiveXhttpMode,
   isFlowAllowed,
@@ -22,7 +23,7 @@ import {
   type TunnelDraftEntry,
   type XhttpMode,
 } from '../lib/nodePayload'
-import type { ConnectEndpoint, Node } from '../types'
+import type { ConnectEndpoint, Node, NodeRole } from '../types'
 import { Badge, InlineAlert } from './ui/Badge'
 import { Checkbox, Collapsible, SecretField, Segmented, Select } from './ui/Controls'
 import { Modal } from './ui/Overlays'
@@ -54,23 +55,28 @@ function emptyUploadState(): UploadStateMap {
 
 export const NodeEditorModal = memo(function NodeEditorModal({
   open,
-  role,
+  role = 'peer',
+  defaultEnableInbound = false,
   node,
   defaultName,
   onClose,
   onSaved,
 }: {
   open: boolean
-  role: 'server' | 'client'
+  role?: NodeRole
+  defaultEnableInbound?: boolean
   node: Node | null
   defaultName: string
   onClose: () => void
   onSaved: (saved: Node) => Promise<void>
 }) {
-  const isServer = role === 'server'
+  const isServer = role !== 'client'
   const init = useMemo(() => nodeToMultiDraft(node || undefined, defaultName), [node, defaultName])
 
   const [meta, setMeta] = useState<NodeMetaDraft>(init.meta)
+  const [enableInbound, setEnableInbound] = useState<boolean>(
+    node ? init.enableInbound : Boolean(defaultEnableInbound),
+  )
   const [sharedEndpoints, setSharedEndpoints] = useState<ConnectEndpoint[]>(init.sharedEndpoints)
   const [tunnels, setTunnels] = useState<TunnelDraftEntry[]>(init.tunnels)
   const [activeIdx, setActiveIdx] = useState(0)
@@ -89,7 +95,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   nodeRef.current = node
   const defaultNameRef = useRef(defaultName)
   defaultNameRef.current = defaultName
-  const sessionKey = open ? `${isServer ? 'server' : 'client'}:${node?.id || '__new__'}` : ''
+  const defaultEnableInboundRef = useRef(defaultEnableInbound)
+  defaultEnableInboundRef.current = defaultEnableInbound
+  const sessionKey = open ? `${role}:${node?.id || '__new__'}` : ''
 
   useEffect(() => {
     if (!sessionKey) {
@@ -98,13 +106,16 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     }
     const targetNode = nodeRef.current
     const fresh = nodeToMultiDraft(targetNode || undefined, defaultNameRef.current)
+    const initialInbound = targetNode ? fresh.enableInbound : Boolean(defaultEnableInboundRef.current)
     initialSnapshotRef.current = JSON.stringify({
       meta: fresh.meta,
+      enableInbound: initialInbound,
       sharedEndpoints: fresh.sharedEndpoints,
       tunnels: fresh.tunnels,
     })
     snapshotSessionRef.current = sessionKey
     setMeta(fresh.meta)
+    setEnableInbound(initialInbound)
     setSharedEndpoints(fresh.sharedEndpoints)
     setTunnels(fresh.tunnels)
     setActiveIdx(0)
@@ -126,16 +137,16 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
   const isDirty = useMemo(() => {
     if (!open || !sessionKey || snapshotSessionRef.current !== sessionKey || !initialSnapshotRef.current) return false
-    return JSON.stringify({ meta, sharedEndpoints, tunnels }) !== initialSnapshotRef.current
-  }, [open, sessionKey, meta, sharedEndpoints, tunnels])
+    return JSON.stringify({ meta, enableInbound, sharedEndpoints, tunnels }) !== initialSnapshotRef.current
+  }, [open, sessionKey, meta, enableInbound, sharedEndpoints, tunnels])
 
-  // Spec 2.5: Auto-save draft only after user actually edits a new Server node (never clobber an existing draft on open!)
+  // Spec 2.5: Auto-save draft only after user actually edits a new Peer/Server node (never clobber an existing draft on open!)
   useEffect(() => {
     if (!open || node || !isServer || !isDirty) return
     try {
-      globalThis.sessionStorage?.setItem(NODE_DRAFT_KEY, JSON.stringify({ meta, sharedEndpoints, tunnels }))
+      globalThis.sessionStorage?.setItem(NODE_DRAFT_KEY, JSON.stringify({ meta, enableInbound, sharedEndpoints, tunnels }))
     } catch { /* ignore */ }
-  }, [open, node, isServer, isDirty, meta, sharedEndpoints, tunnels])
+  }, [open, node, isServer, isDirty, meta, enableInbound, sharedEndpoints, tunnels])
 
   const restoreDraft = () => {
     try {
@@ -143,6 +154,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       if (!raw) return
       const parsed = JSON.parse(raw)
       if (parsed?.meta) setMeta(parsed.meta)
+      if (typeof parsed?.enableInbound === 'boolean') setEnableInbound(parsed.enableInbound)
       if (Array.isArray(parsed?.sharedEndpoints) && parsed.sharedEndpoints.length) setSharedEndpoints(parsed.sharedEndpoints)
       if (Array.isArray(parsed?.tunnels) && parsed.tunnels.length) {
         setTunnels(backfillTunnelDraftEntries(parsed.tunnels))
@@ -235,14 +247,14 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
   const effXhttpMode = effectiveXhttpMode(draft)
   const flowAllowed = isFlowAllowed(draft)
-  const pemFields = entryPemFields(isServer, draft)
+  const pemFields = entryPemFields(enableInbound, draft)
 
   const readingPem = Object.values(uploadsById).some((map) => Object.values(map).some((u) => u.busy))
-  const uploadErr = pemFields.map((f) => uploads[f].error).find(Boolean)
+  const uploadErr = enableInbound ? pemFields.map((f) => uploads[f].error).find(Boolean) : undefined
 
   // Live same-gateway port conflict / coexistence feedback for the active tab
   const portConflictHint = useMemo(() => {
-    if (!isServer || !activeEntry.enabled || tunnels.length <= 1) return { conflict: '', coexist: '' }
+    if (!enableInbound || !activeEntry.enabled || tunnels.length <= 1) return { conflict: '', coexist: '' }
     const [start, end] = tunnelDraftPortRange(draft)
     if (start < 1 || start > 65535) return { conflict: '', coexist: '' }
     const net = tunnelDraftNet(draft)
@@ -269,7 +281,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       }
     }
     return { conflict: '', coexist: coexistMsg }
-  }, [isServer, activeEntry.enabled, tunnels, draft, safeIdx])
+  }, [enableInbound, activeEntry.enabled, tunnels, draft, safeIdx])
 
   const activeEffectiveEndpoints = useMemo(() => {
     if (activeEntry.endpointMode === 'custom') {
@@ -311,7 +323,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   }
 
   const handleGenerate = async (kind: GenerateKind) => {
-    if (!isServer || genBusy || readingPem) return
+    if (!enableInbound || genBusy || readingPem) return
     if (kind === 'certificate' && (!Number.isInteger(Number(options.ttl)) || Number(options.ttl) < 1 || Number(options.ttl) > 365)) {
       setGenError('证书有效期须为 1 到 365 天的整数。')
       return
@@ -324,7 +336,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     setGenStatus('')
     try {
       const res = await api<Record<string, string>>('/nodes/generate', 'POST', {
-        role: 'server',
+        role: 'peer',
         kind,
         ...(kind === 'certificate' ? { host: primary?.host.trim() || '', ttl_days: Number(options.ttl) } : {}),
         ...(kind === 'vless' ? { mode: options.mode, authentication: options.authentication } : {}),
@@ -370,31 +382,36 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   const handleSave = async (): Promise<boolean> => {
     if (readingPem) throw new Error('请等待 PEM 文件读取完成。')
     if (genBusy) throw new Error('请等待密钥生成完成。')
-    for (let i = 0; i < tunnels.length; i++) {
-      const entry = tunnels[i]
-      const uMap = uploadsById[entry.id]
-      const activePemFields = entryPemFields(isServer, entry.config)
-      if (uMap && activePemFields.length > 0) {
-        const pErr = activePemFields.map((f) => uMap[f]?.error).find(Boolean)
-        if (pErr) {
-          setActiveIdx(i)
-          throw new Error(pErr)
+    if (enableInbound) {
+      for (let i = 0; i < tunnels.length; i++) {
+        const entry = tunnels[i]
+        const uMap = uploadsById[entry.id]
+        const activePemFields = entryPemFields(true, entry.config)
+        if (uMap && activePemFields.length > 0) {
+          const pErr = activePemFields.map((f) => uMap[f]?.error).find(Boolean)
+          if (pErr) {
+            setActiveIdx(i)
+            throw new Error(pErr)
+          }
         }
-      }
-      if (isServer && entry.config.protocol === 'vless' && entry.config.transport === 'xhttp' && entry.config.xhttpHeaders.trim()) {
-        try {
-          parseXHTTPHeaders(entry.config.xhttpHeaders)
-          if (i === safeIdx) setHeadersError('')
-        } catch (e) {
-          setActiveIdx(i)
-          const msg = e instanceof Error ? e.message : '请求头格式错误'
-          setHeadersError(msg)
-          throw e
+        if (entry.config.protocol === 'vless' && entry.config.transport === 'xhttp' && entry.config.xhttpHeaders.trim()) {
+          try {
+            parseXHTTPHeaders(entry.config.xhttpHeaders)
+            if (i === safeIdx) setHeadersError('')
+          } catch (e) {
+            setActiveIdx(i)
+            const msg = e instanceof Error ? e.message : '请求头格式错误'
+            setHeadersError(msg)
+            throw e
+          }
         }
       }
     }
     const effectiveMeta = node?.embedded ? { ...meta, mode: 'online' as const } : meta
-    const payload = buildMultiNodeSavePayload(role, effectiveMeta, sharedEndpoints, tunnels)
+    const payload =
+      role === 'client'
+        ? buildMultiNodeSavePayload('client', effectiveMeta, sharedEndpoints, tunnels)
+        : buildPeerNodeSavePayload(effectiveMeta, enableInbound, sharedEndpoints, tunnels)
     const saved = await api<Node>(meta.id ? `/nodes/${encodeURIComponent(meta.id)}` : '/nodes', meta.id ? 'PUT' : 'POST', payload)
     if (!node && isServer) discardDraft()
     await onSaved(saved)
@@ -409,18 +426,18 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       onClose={onClose}
       isForm
       dirty={isDirty}
-      size={isServer ? 'lg' : 'md'}
-      title={`${meta.id ? '编辑' : '新建'}${isServer ? '公网网关' : '内网节点'}`}
+      size={enableInbound ? 'lg' : 'md'}
+      title={`${meta.id ? '编辑' : '新建'}节点`}
       saveLabel={meta.id ? '保存' : '创建'}
       disabled={readingPem || !!uploadErr || !!genBusy}
       onSubmit={handleSave}
     >
       {hasSavedDraft && !node && (
         <div className="draft-banner" role="status">
-          <span>检测到未提交的网关草稿，是否继续编辑？</span>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
+          <span>检测到未提交的节点草稿，是否继续编辑？</span>
+          <div className="action-group-end">
             <button type="button" className="btn btn-sm btn-ghost" onClick={discardDraft}>丢弃</button>
+            <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
           </div>
         </div>
       )}
@@ -442,7 +459,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
         <div className="field">
           <div className="field-label">
             <span>节点模式</span>
-            {node?.embedded && <Badge text="内置网关固定在线" tone="accent" />}
+            {node?.embedded && <Badge text="内置节点固定在线" tone="accent" />}
           </div>
           {node?.embedded ? (
             <Segmented<'online'>
@@ -469,9 +486,24 @@ export const NodeEditorModal = memo(function NodeEditorModal({
               : '在线受控：节点通过接入令牌连接 Hub，实时同步修订并上报心跳与链路状态。'}
           </span>
         </div>
+
+        {role !== 'client' && (
+          <div className="subpanel-card" style={{ padding: 12, display: 'grid', gap: 6 }}>
+            <Checkbox
+              checked={enableInbound}
+              label="开启入站抗审查隧道监听（允许其它节点主动连入本节点）"
+              onChange={setEnableInbound}
+            />
+            <span className="field-help">
+              {enableInbound
+                ? '已开启入站监听：可配置公网可达地址与 1–8 套抗审查协议栈，允许其它节点主动连接本节点，同时保留主动出站与多跳中转能力。'
+                : '纯出站模式：无需公网 IP、端口或证书密钥即可一键创建节点，适合内网机器、家宽 NAS 或主动拨号发起端。'}
+            </span>
+          </div>
+        )}
       </div>
 
-      {isServer && (
+      {enableInbound && (
         <>
           {/* Section 2: Gateway Shared Public Host(s) */}
           <div className="form-section">
@@ -1081,8 +1113,8 @@ export const NodeEditorModal = memo(function NodeEditorModal({
             {pemFields.length > 0 && (
               <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 14 }}>
                 {pemFields.includes('cert') && (
-                  <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
-                    <div className="field" style={{ flex: '0 1 160px' }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div className="field" style={{ flex: '1 1 180px' }}>
                       <label className="field-label" htmlFor="cert-ttl">自签有效天数</label>
                       <input
                         id="cert-ttl"
@@ -1222,11 +1254,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   <div className="field">
                     <div className="field-label">
                       <label>ML-DSA-65 验证公钥</label>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('mldsa65')}>
-                          <Sparkles size={13} />
-                          <span>生成 ML-DSA-65</span>
-                        </button>
+                      <div className="action-group-end">
                         {(draft.mldsa65Seed || draft.mldsa65Verify) && (
                           <button
                             type="button"
@@ -1236,6 +1264,10 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                             关闭
                           </button>
                         )}
+                        <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('mldsa65')}>
+                          <Sparkles size={13} />
+                          <span>生成 ML-DSA-65</span>
+                        </button>
                       </div>
                     </div>
                     <input className="mono ltr-force" type="text" placeholder="可选后量子额外验证" value={draft.mldsa65Verify} onChange={(e) => updateDraft('mldsa65Verify', e.target.value)} />
@@ -1288,15 +1320,15 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   onChange={(v) => updateDraft('enc', v)}
                   actions={
                     <>
-                      <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('vless')}>
-                        <Sparkles size={13} />
-                        <span>生成配对配置</span>
-                      </button>
                       {draft.enc && draft.security !== 'encryption' && (
                         <button type="button" className="btn btn-sm btn-ghost" onClick={() => updateDraft('enc', '')}>
                           关闭
                         </button>
                       )}
+                      <button type="button" className="btn btn-sm btn-soft" disabled={!!genBusy} onClick={() => void handleGenerate('vless')}>
+                        <Sparkles size={13} />
+                        <span>生成配对配置</span>
+                      </button>
                     </>
                   }
                 />

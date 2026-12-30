@@ -258,7 +258,7 @@ export function Modal({
           {confirmDiscard && (
             <div className="modal-discard-bar" role="alert">
               <span>有未保存的更改，确定放弃并关闭吗？</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="action-group-end">
                 <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDiscard(false)}>
                   继续编辑
                 </button>

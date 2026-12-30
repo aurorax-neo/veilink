@@ -25,10 +25,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::{Rng, RngCore};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::CertificateDer;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -62,6 +61,12 @@ pub enum ControlError {
     Invalid(String),
     #[error("transport error: {0}")]
     Transport(String),
+}
+
+impl ControlError {
+    fn is_bad_request(&self) -> bool {
+        matches!(self, Self::Invalid(msg) if msg == "bad request")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,10 +157,7 @@ pub struct HttpControlClient {
     host_header: String,
     server_name: String,
     base_path: String,
-    tls_config: Option<Arc<rustls::ClientConfig>>,
-    tls_config_h1: Option<Arc<rustls::ClientConfig>>,
-    tls_config_no_sni: Option<Arc<rustls::ClientConfig>>,
-    prefer_no_sni: Arc<AtomicBool>,
+    tls_verifier: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
     conn_pool: Arc<tokio::sync::Mutex<Option<PooledConn>>>,
 }
 
@@ -231,7 +233,7 @@ impl HttpControlClient {
             default_sni
         };
 
-        let (tls_config, tls_config_h1, tls_config_no_sni) = if scheme == "https" {
+        let tls_verifier = if scheme == "https" {
             let mut root_store = rustls::RootCertStore::empty();
             if !c.control_ca.is_empty() {
                 let pem_bytes =
@@ -262,28 +264,15 @@ impl HttpControlClient {
                     }
                 }
             }
-            let mut cfg_h2 = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store.clone())
-                .with_no_client_auth();
-            cfg_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-            let mut cfg_h1 = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store.clone())
-                .with_no_client_auth();
-            cfg_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-            let mut cfg_no_sni = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            cfg_no_sni.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            cfg_no_sni.enable_sni = false;
-            (
-                Some(Arc::new(cfg_h2)),
-                Some(Arc::new(cfg_h1)),
-                Some(Arc::new(cfg_no_sni)),
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(root_store),
+                crate::tunnel::fast_crypto_provider(),
             )
+            .build()
+            .map_err(|e| format!("build control TLS verifier: {}", e))?;
+            Some(verifier as Arc<dyn rustls::client::danger::ServerCertVerifier>)
         } else {
-            (None, None, None)
+            None
         };
 
         Ok(Self {
@@ -292,10 +281,7 @@ impl HttpControlClient {
             host_header,
             server_name,
             base_path,
-            tls_config,
-            tls_config_h1,
-            tls_config_no_sni,
-            prefer_no_sni: Arc::new(AtomicBool::new(false)),
+            tls_verifier,
             conn_pool: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
@@ -391,21 +377,9 @@ impl HttpControlClient {
             .map_err(|_| ControlError::Transport("request timeout".to_string()))?
     }
 
-    async fn connect_tcp(&self, prefer_clean_dns: bool) -> Result<TcpStream, ControlError> {
+    async fn connect_tcp(&self) -> Result<TcpStream, ControlError> {
         let mut addrs: Vec<SocketAddr> = if let Ok(sa) = self.connect_addr.parse::<SocketAddr>() {
             vec![sa]
-        } else if prefer_clean_dns {
-            match udp_dns_lookup_addrs(&self.connect_addr).await {
-                Ok(v) if !v.is_empty() => v,
-                _ => tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tokio::net::lookup_host(&self.connect_addr),
-                )
-                .await
-                .map_err(|_| ControlError::Transport("dns lookup timeout".to_string()))?
-                .map_err(|e| ControlError::Transport(e.to_string()))?
-                .collect(),
-            }
         } else {
             match tokio::time::timeout(
                 Duration::from_secs(5),
@@ -452,64 +426,27 @@ impl HttpControlClient {
     }
 
     async fn open_pooled_conn(&self, force_h1: bool) -> Result<PooledConn, ControlError> {
-        let use_no_sni_first = self.prefer_no_sni.load(Ordering::Relaxed);
-        let tcp = self.connect_tcp(use_no_sni_first).await?;
-        let tls_opt = if use_no_sni_first {
-            self.tls_config_no_sni.as_ref().or(self.tls_config.as_ref())
-        } else if force_h1 {
-            self.tls_config_h1.as_ref().or(self.tls_config.as_ref())
-        } else {
-            self.tls_config.as_ref()
-        };
-        if let Some(tls_cfg) = tls_opt {
-            let connector = TlsConnector::from(Arc::clone(tls_cfg));
-            let sni = ServerName::try_from(self.server_name.clone())
-                .map_err(|_| ControlError::Transport("invalid control server name".to_string()))?;
-            let first_try = tokio::time::timeout(
-                Duration::from_secs(6),
-                connector.connect(sni.clone(), tcp),
-            )
-            .await;
-            let tls_stream = match first_try {
-                Ok(Ok(s)) => s,
-                first_err => {
-                    // Carrier DPI walls may inject TCP RST when ClientHello contains a blocked SNI.
-                    // Retry with SNI-less ClientHello (or normal SNI if prefer_no_sni was cached) while
-                    // still verifying the server certificate against `sni` and routing via HTTP Host.
-                    let fallback_cfg = if use_no_sni_first {
-                        if force_h1 {
-                            self.tls_config_h1.as_ref().or(self.tls_config.as_ref())
-                        } else {
-                            self.tls_config.as_ref()
-                        }
-                    } else {
-                        self.tls_config_no_sni.as_ref()
-                    };
-                    if let Some(alt_cfg) = fallback_cfg {
-                        let tcp2 = self.connect_tcp(!use_no_sni_first).await?;
-                        let alt_connector = TlsConnector::from(Arc::clone(alt_cfg));
-                        let s = tokio::time::timeout(
-                            Duration::from_secs(6),
-                            alt_connector.connect(sni, tcp2),
-                        )
-                        .await
-                        .map_err(|_| ControlError::Transport("tls handshake timeout".to_string()))?
-                        .map_err(|e| ControlError::Transport(e.to_string()))?;
-                        self.prefer_no_sni
-                            .store(!use_no_sni_first, Ordering::Relaxed);
-                        s
-                    } else {
-                        return match first_err {
-                            Err(_) => Err(ControlError::Transport(
-                                "tls handshake timeout".to_string(),
-                            )),
-                            Ok(Err(e)) => Err(ControlError::Transport(e.to_string())),
-                            Ok(Ok(_)) => unreachable!(),
-                        };
-                    }
-                }
+        let tcp = self.connect_tcp().await?;
+        if let Some(ref verifier) = self.tls_verifier {
+            let alpn = if force_h1 {
+                vec!["http/1.1".to_string()]
+            } else {
+                vec!["h2".to_string(), "http/1.1".to_string()]
             };
-            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let bcfg = crate::tunnel::reality::BrowserTlsClientConfig {
+                server_name: self.server_name.clone(),
+                fingerprint: "chrome".to_string(),
+                alpn,
+                verifier: Arc::clone(verifier),
+            };
+            let tls_stream = tokio::time::timeout(
+                Duration::from_secs(30),
+                crate::tunnel::reality::browser_tls_connect_stream(tcp, &bcfg),
+            )
+            .await
+            .map_err(|_| ControlError::Transport("tls handshake timeout".to_string()))?
+            .map_err(|e| ControlError::Transport(e.to_string()))?;
+            let is_h2 = tls_stream.alpn_protocol() == Some(b"h2");
             let io = TokioIo::new(tls_stream);
             if is_h2 {
                 let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
@@ -850,7 +787,34 @@ pub fn build_heartbeat_request_with_failures(
     ring: Option<&Ring>,
     links: Option<Vec<String>>,
     traffic: Option<(String, u64, HashMap<String, TrafficBytesPayload>)>,
+    failed_mappings: Vec<String>,
+) -> Result<EventsRequest, String> {
+    build_heartbeat_request_with_telemetry(
+        node_id,
+        credential,
+        revision,
+        failed,
+        ring,
+        links,
+        traffic,
+        failed_mappings,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_heartbeat_request_with_telemetry(
+    node_id: &str,
+    credential: &str,
+    revision: i64,
+    failed: bool,
+    ring: Option<&Ring>,
+    links: Option<Vec<String>>,
+    traffic: Option<(String, u64, HashMap<String, TrafficBytesPayload>)>,
     mut failed_mappings: Vec<String>,
+    host_facts: Option<crate::sysmetrics::HostFacts>,
+    host_metrics: Option<crate::sysmetrics::HostMetrics>,
 ) -> Result<EventsRequest, String> {
     failed_mappings.truncate(64);
     let applied_revision = if revision < 0 { 0 } else { revision };
@@ -876,6 +840,8 @@ pub fn build_heartbeat_request_with_failures(
         traffic_seq,
         logs: Vec::new(),
         failed_mappings,
+        host_facts,
+        host_metrics,
     };
     let base_len = serde_json::to_vec(&req)
         .map_err(|e| e.to_string())?
@@ -1066,16 +1032,14 @@ pub async fn run_with_ring(
     let apply_failed = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(false));
     let traffic_seq = Arc::new(AtomicU64::new(0));
-    let traffic_epoch = if role == "server" {
+    let traffic_epoch = {
         let mut ep = [0u8; 16];
         rand::rng().fill_bytes(&mut ep);
         hex::encode(ep)
-    } else {
-        String::new()
     };
 
     if let Some(ref snap) = st.snapshot {
-        if snap.node.id != c.node_id || snap.node.role != role {
+        if snap.node.id != c.node_id || !crate::model::Node::is_valid_role(&snap.node.role) {
             let _ = runtime.close();
             return Err(NodeError::Other(
                 "cached node identity mismatch".to_string(),
@@ -1264,6 +1228,7 @@ pub async fn run_with_ring(
 
 const CONTROL_LONG_POLL_MS: u64 = 15_000;
 const FAILED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const HOST_FACTS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[allow(clippy::too_many_arguments)]
 async fn run_control_cycle(
@@ -1284,6 +1249,12 @@ async fn run_control_cycle(
 ) -> Result<(), ControlError> {
     let mut first = true;
     let mut wait_ms = 0u64;
+    let mut master_supports_telemetry = false;
+    let mut host_collector = crate::sysmetrics::HostCollector::new();
+    let _ = host_collector.collect_metrics();
+    let mut latest_facts: Option<crate::sysmetrics::HostFacts> = None;
+    let mut last_sent_facts: Option<crate::sysmetrics::HostFacts> = None;
+    let mut last_facts_refresh = std::time::Instant::now();
     let mut post_apply_watch = false;
     let mut expected_bindings = 0usize;
     let mut last_failed_pull = std::time::Instant::now() - FAILED_RETRY_INTERVAL;
@@ -1293,13 +1264,13 @@ async fn run_control_cycle(
     while !cancel.is_cancelled() {
         // Isolated mapping bind failures (e.g. a port held by another process) are retried
         // on a fixed cadence without re-pulling or rolling back the rest of the gateway.
-        if role == "server" && last_mapping_retry.elapsed() >= FAILED_RETRY_INTERVAL {
+        if last_mapping_retry.elapsed() >= FAILED_RETRY_INTERVAL {
             last_mapping_retry = std::time::Instant::now();
             if runtime.retry_failed_mappings() {
                 wait_ms = 0;
             }
         }
-        let failed_mappings = if role == "server" { runtime.failed_mappings() } else { Vec::new() };
+        let failed_mappings = runtime.failed_mappings();
         if (!failed_mappings.is_empty() || apply_failed.load(Ordering::SeqCst)) && wait_ms > 0 {
             wait_ms = wait_ms.min(FAILED_RETRY_INTERVAL.as_millis() as u64);
         }
@@ -1311,9 +1282,12 @@ async fn run_control_cycle(
 
         let current_links = runtime.linked_bindings();
         let links = Some(current_links.clone());
-        let traffic_payload = if role == "server" {
+        let traffic_payload = {
             let snap = runtime.traffic().snapshot();
-            if snap.len() <= 128 {
+            let should_report_traffic = role == "server"
+                || !snap.is_empty()
+                || traffic_seq.load(Ordering::Relaxed) > 0;
+            if should_report_traffic && snap.len() <= 128 {
                 let mut map = HashMap::with_capacity(snap.len());
                 for (k, v) in snap {
                     map.insert(
@@ -1329,11 +1303,27 @@ async fn run_control_cycle(
             } else {
                 None
             }
-        } else {
-            None
         };
 
-        let hb_req = build_heartbeat_request_with_failures(
+        let (host_facts, host_metrics) = if master_supports_telemetry {
+            if latest_facts.is_none()
+                || last_facts_refresh.elapsed() >= HOST_FACTS_REFRESH_INTERVAL
+            {
+                latest_facts = Some(host_collector.collect_facts());
+                last_facts_refresh = std::time::Instant::now();
+            }
+            let delta_facts = match (&latest_facts, &last_sent_facts) {
+                (Some(cur), Some(sent)) if cur == sent => None,
+                (Some(cur), _) => Some(cur.clone()),
+                (None, _) => None,
+            };
+            (delta_facts, Some(host_collector.collect_metrics()))
+        } else {
+            (None, None)
+        };
+        let mut sent_facts_this_beat = host_facts.clone();
+
+        let hb_req = build_heartbeat_request_with_telemetry(
             &c.node_id,
             &st.credential,
             applied_revision.load(Ordering::SeqCst),
@@ -1342,13 +1332,15 @@ async fn run_control_cycle(
             links,
             traffic_payload,
             failed_mappings,
+            host_facts,
+            host_metrics,
         )
         .map_err(ControlError::Invalid)?;
 
         let events_path = if wait_ms > 0 {
-            format!("{}?wait_ms={}", PATH_EVENTS, wait_ms)
+            format!("{}?telemetry=1&wait_ms={}&peer=1", PATH_EVENTS, wait_ms)
         } else {
-            PATH_EVENTS.to_string()
+            format!("{}?telemetry=1&peer=1", PATH_EVENTS)
         };
         let timeout_dur = Duration::from_millis(wait_ms + 10_000);
         let allow_local_wakeup = wait_ms >= 2_000;
@@ -1395,6 +1387,37 @@ async fn run_control_cycle(
             res = client.post_json(&events_path, &hb_req, timeout_dur) => {
                 match res {
                     Ok(v) => v,
+                    Err(e)
+                        if e.is_bad_request()
+                            && (hb_req.host_facts.is_some() || hb_req.host_metrics.is_some()) =>
+                    {
+                        master_supports_telemetry = false;
+                        latest_facts = None;
+                        last_sent_facts = None;
+                        sent_facts_this_beat = None;
+                        let mut legacy_req = hb_req;
+                        legacy_req.host_facts = None;
+                        legacy_req.host_metrics = None;
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                if !legacy_req.logs.is_empty() {
+                                    ring.append_batch(&legacy_req.logs);
+                                }
+                                return Ok(());
+                            }
+                            retry_res = client.post_json(&events_path, &legacy_req, timeout_dur) => {
+                                match retry_res {
+                                    Ok(v) => v,
+                                    Err(e2) => {
+                                        if !legacy_req.logs.is_empty() {
+                                            ring.append_batch(&legacy_req.logs);
+                                        }
+                                        return Err(e2);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(e) => {
                         if !hb_req.logs.is_empty() {
                             ring.append_batch(&hb_req.logs);
@@ -1403,6 +1426,23 @@ async fn run_control_cycle(
                     }
                 }
             }
+        };
+
+        if let Some(sent_facts) = sent_facts_this_beat {
+            last_sent_facts = Some(sent_facts);
+        }
+        let mut immediate_telemetry_followup = false;
+        let target_wait_ms = if ev_resp.report_interval_ms > 0 {
+            if !master_supports_telemetry {
+                master_supports_telemetry = true;
+                immediate_telemetry_followup = true;
+            }
+            ev_resp.report_interval_ms.clamp(1_000, 60_000)
+        } else {
+            master_supports_telemetry = false;
+            latest_facts = None;
+            last_sent_facts = None;
+            CONTROL_LONG_POLL_MS
         };
 
         if ev_resp.revision < 0 || ev_resp.revision > 9_007_199_254_740_991 {
@@ -1423,11 +1463,15 @@ async fn run_control_cycle(
                 node_id: c.node_id.clone(),
                 credential: st.credential.clone(),
             };
+            let pull_path = format!("{}?peer=1", PATH_PULL);
             let snap: Snapshot = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                res = client.post_json(PATH_PULL, &pull_req, Duration::from_secs(10)) => res?,
+                res = client.post_json(&pull_path, &pull_req, Duration::from_secs(10)) => res?,
             };
-            if snap.node.id != c.node_id || snap.node.role != role || snap.node.revoked {
+            if snap.node.id != c.node_id
+                || !crate::model::Node::is_valid_role(&snap.node.role)
+                || snap.node.revoked
+            {
                 return Err(ControlError::Rejected);
             }
             if snap.revision < current_rev {
@@ -1502,6 +1546,8 @@ async fn run_control_cycle(
             wait_ms = 0;
         } else if ev_resp.refresh {
             wait_ms = 0;
+        } else if immediate_telemetry_followup {
+            wait_ms = 50;
         } else if post_apply_watch {
             post_apply_watch = false;
             if runtime.linked_bindings().len() < expected_bindings {
@@ -1518,14 +1564,14 @@ async fn run_control_cycle(
             {
                 0
             } else {
-                CONTROL_LONG_POLL_MS
+                target_wait_ms
             };
         } else if runtime.linked_bindings() != current_links
             || (!is_embedded && !ring.is_empty())
         {
             wait_ms = 0;
         } else {
-            wait_ms = CONTROL_LONG_POLL_MS;
+            wait_ms = target_wait_ms;
         }
     }
 
@@ -1611,7 +1657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_control_client_sni_rst_fallback() {
+    async fn test_control_client_uses_browser_tls_and_never_strips_sni() {
         let cert = rcgen::generate_simple_self_signed(vec![
             "*.vekt.cc.cd".to_string(),
             "vekt.cc.cd".to_string(),
@@ -1639,22 +1685,44 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let sni_rst_count = Arc::new( std::sync::atomic::AtomicUsize::new(0) );
-        let sni_rst_clone = Arc::clone(&sni_rst_count);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let no_sni_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_grease = Arc::new(AtomicBool::new(false));
+
+        let attempts_c = Arc::clone(&attempts);
+        let no_sni_c = Arc::clone(&no_sni_attempts);
+        let grease_c = Arc::clone(&saw_grease);
 
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
-                let mut peek_buf = [0u8; 1024];
+                let mut peek_buf = [0u8; 2048];
                 let n = tcp.peek(&mut peek_buf).await.unwrap_or(0);
-                if peek_buf[..n]
+                let has_sni = peek_buf[..n]
                     .windows(b"vl.vekt.cc.cd".len())
-                    .any(|w| w == b"vl.vekt.cc.cd")
-                {
-                    sni_rst_clone.fetch_add(1, Ordering::SeqCst);
-                    // Simulate TCP RST by enabling linger=0 and dropping
+                    .any(|w| w == b"vl.vekt.cc.cd");
+                if !has_sni {
+                    no_sni_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if n > 45 && peek_buf[5] == 0x01 {
+                    let sid_len = peek_buf[43] as usize;
+                    if 44 + sid_len + 4 <= n {
+                        let first_cipher = u16::from_be_bytes([
+                            peek_buf[44 + sid_len + 2],
+                            peek_buf[44 + sid_len + 3],
+                        ]);
+                        if (first_cipher & 0x0f0f) == 0x0a0a
+                            && ((first_cipher >> 8) == (first_cipher & 0xff))
+                        {
+                            grease_c.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let prev = attempts_c.fetch_add(1, Ordering::SeqCst);
+                if prev == 0 {
+                    // Simulate transient TCP RST on attempt 0: client must retry WITH SNI, never stripping SNI!
                     let sock_ref = socket2::SockRef::from(&tcp);
                     let _ = sock_ref.set_linger(Some(Duration::ZERO));
                     drop(tcp);
@@ -1699,8 +1767,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.revision, 42);
-        assert_eq!(sni_rst_count.load(Ordering::SeqCst), 1);
-        assert!(client.prefer_no_sni.load(Ordering::Relaxed));
+        assert_eq!(
+            no_sni_attempts.load(Ordering::SeqCst),
+            0,
+            "HttpControlClient must never emit fingerprintable SNI-stripped fallback ClientHellos"
+        );
+        assert!(
+            saw_grease.load(Ordering::SeqCst),
+            "HttpControlClient must emit Chrome browser-parroted TLS 1.3 ClientHello with GREASE"
+        );
     }
 
     #[tokio::test]
@@ -1873,5 +1948,281 @@ mod tests {
         resp.extend_from_slice(&expected.octets());
         let ips = parse_dns_ip_response(&resp);
         assert_eq!(ips, vec![std::net::IpAddr::V6(expected)]);
+    }
+
+    #[tokio::test]
+    async fn new_node_against_legacy_deny_unknown_fields_master_omits_telemetry_and_recovers_on_400() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use std::sync::atomic::AtomicU8;
+            use axum::extract::State as AxumState;
+            use axum::http::{StatusCode, Uri};
+            use axum::response::IntoResponse;
+            use axum::routing::post;
+
+            #[derive(Debug, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            #[allow(dead_code)]
+            struct LegacyStrictEventsRequest {
+                #[serde(default)]
+                node_id: String,
+                #[serde(default)]
+                credential: String,
+                #[serde(default)]
+                applied_revision: i64,
+                #[serde(default)]
+                error: String,
+                #[serde(default)]
+                software_version: String,
+                #[serde(default)]
+                software_commit: String,
+                #[serde(default)]
+                links: Option<Vec<String>>,
+                #[serde(default)]
+                traffic: Option<HashMap<String, TrafficBytesPayload>>,
+                #[serde(default)]
+                traffic_epoch: String,
+                #[serde(default)]
+                traffic_seq: u64,
+                #[serde(default)]
+                logs: Vec<crate::logring::Entry>,
+                #[serde(default)]
+                failed_mappings: Vec<String>,
+            }
+
+            #[derive(Clone)]
+            struct MockMaster {
+                // 0 = legacy strict (rev 1, no report_interval_ms)
+                // 1 = new master (rev 1, report_interval_ms = 1000)
+                // 2 = new master bumping rev -> 2 (triggers pull + log entry) before rollback
+                // 3 = rolled-back legacy strict (HTTP 400 on unknown fields, rev 2)
+                phase: Arc<AtomicU8>,
+                pull_rev: Arc<AtomicI64>,
+                tx: tokio::sync::mpsc::UnboundedSender<(String, serde_json::Value, StatusCode)>,
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mock = MockMaster {
+                phase: Arc::new(AtomicU8::new(0)),
+                pull_rev: Arc::new(AtomicI64::new(1)),
+                tx,
+            };
+
+            let app = axum::Router::new()
+                .route(
+                    PATH_PULL,
+                    post(|AxumState(m): AxumState<MockMaster>, body: Bytes| async move {
+                        let req: PullRequest = serde_json::from_slice(&body).unwrap();
+                        let rev = m.pull_rev.load(Ordering::SeqCst);
+                        let snap = Snapshot {
+                            revision: rev,
+                            node: crate::model::Node {
+                                id: req.node_id,
+                                name: "cli-mixed".to_string(),
+                                role: "client".to_string(),
+                                desired_revision: rev,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        (StatusCode::OK, axum::Json(snap))
+                    }),
+                )
+                .route(
+                    PATH_EVENTS,
+                    post(
+                        |AxumState(m): AxumState<MockMaster>, uri: Uri, body: Bytes| async move {
+                            let query = uri.query().unwrap_or("").to_string();
+                            let raw_json: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap();
+                            let phase = m.phase.load(Ordering::SeqCst);
+                            if query.contains("wait_ms=") {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            match phase {
+                                0 => {
+                                    if serde_json::from_slice::<LegacyStrictEventsRequest>(&body)
+                                        .is_err()
+                                    {
+                                        let _ = m.tx.send((
+                                            query,
+                                            raw_json,
+                                            StatusCode::BAD_REQUEST,
+                                        ));
+                                        return (
+                                            StatusCode::BAD_REQUEST,
+                                            r#"{"error":"invalid request"}"#.to_string(),
+                                        )
+                                            .into_response();
+                                    }
+                                    let _ = m.tx.send((query, raw_json, StatusCode::OK));
+                                    (StatusCode::OK, r#"{"revision":1}"#.to_string())
+                                        .into_response()
+                                }
+                                1 => {
+                                    let _ = m.tx.send((query, raw_json, StatusCode::OK));
+                                    (
+                                        StatusCode::OK,
+                                        r#"{"revision":1,"report_interval_ms":1000}"#.to_string(),
+                                    )
+                                        .into_response()
+                                }
+                                2 => {
+                                    m.pull_rev.store(2, Ordering::SeqCst);
+                                    m.phase.store(3, Ordering::SeqCst);
+                                    let _ = m.tx.send((query, raw_json, StatusCode::OK));
+                                    (
+                                        StatusCode::OK,
+                                        r#"{"revision":2,"report_interval_ms":1000}"#.to_string(),
+                                    )
+                                        .into_response()
+                                }
+                                _ => {
+                                    if serde_json::from_slice::<LegacyStrictEventsRequest>(&body)
+                                        .is_err()
+                                    {
+                                        let _ = m.tx.send((
+                                            query,
+                                            raw_json,
+                                            StatusCode::BAD_REQUEST,
+                                        ));
+                                        return (
+                                            StatusCode::BAD_REQUEST,
+                                            r#"{"error":"unknown field"}"#.to_string(),
+                                        )
+                                            .into_response();
+                                    }
+                                    let _ = m.tx.send((query, raw_json, StatusCode::OK));
+                                    (StatusCode::OK, r#"{"revision":2}"#.to_string())
+                                        .into_response()
+                                }
+                            }
+                        },
+                    ),
+                )
+                .with_state(mock.clone());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_c = srv_cancel.clone();
+            let srv_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move { srv_cancel_c.cancelled().await })
+                    .await;
+            });
+
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let master_url = format!("http://{}", addr);
+            save_disk_state(
+                &state_dir.join("state.json"),
+                &DiskState {
+                    node_id: "cli-mixed".to_string(),
+                    master: master_url.clone(),
+                    credential: "cred-mixed".to_string(),
+                    snapshot: None,
+                },
+            )
+            .unwrap();
+
+            let cancel = CancellationToken::new();
+            let node_cancel = cancel.clone();
+            let cfg = Config {
+                master_addr: master_url,
+                node_id: "cli-mixed".to_string(),
+                state_dir: state_dir.to_string_lossy().to_string(),
+                ..Default::default()
+            };
+            let node_handle = tokio::spawn(async move { run(node_cancel, cfg, "client").await });
+
+            // Phase 0: Against Legacy Master (#[serde(deny_unknown_fields)]), first beats omit telemetry JSON fields while advertising out-of-band telemetry=1
+            let (ev1_q, ev1_json, st1) = rx.recv().await.unwrap();
+            assert_eq!(st1, StatusCode::OK);
+            assert_eq!(ev1_q, "telemetry=1&peer=1");
+            assert!(ev1_json.get("host_facts").is_none());
+            assert!(ev1_json.get("host_metrics").is_none());
+
+            let (_, ev2_json, st2) = rx.recv().await.unwrap();
+            assert_eq!(st2, StatusCode::OK);
+            assert!(ev2_json.get("host_facts").is_none());
+            assert!(ev2_json.get("host_metrics").is_none());
+
+            // Phase 1: Upgrade mock master to New Master (report_interval_ms = 1000)
+            mock.phase.store(1, Ordering::SeqCst);
+            let mut saw_initial_facts_and_metrics = false;
+            let mut saw_delta_metrics_without_facts = false;
+            for _ in 0..8 {
+                let (q, j, st) = rx.recv().await.unwrap();
+                assert_eq!(st, StatusCode::OK);
+                if j.get("host_facts").is_some() && j.get("host_metrics").is_some() {
+                    saw_initial_facts_and_metrics = true;
+                } else if saw_initial_facts_and_metrics
+                    && j.get("host_facts").is_none()
+                    && j.get("host_metrics").is_some()
+                {
+                    assert_eq!(q, "telemetry=1&wait_ms=1000&peer=1");
+                    saw_delta_metrics_without_facts = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_initial_facts_and_metrics,
+                "node must send host_facts + host_metrics once master advertises report_interval_ms > 0"
+            );
+            assert!(
+                saw_delta_metrics_without_facts,
+                "steady-state telemetry beats must omit unchanged host_facts and use wait_ms=1000"
+            );
+
+            // Phase 2 -> 3: Bump revision to 2 (so node pulls & logs revision=2) and roll master back to strict legacy (400 on telemetry)
+            mock.phase.store(2, Ordering::SeqCst);
+            let mut saw_400_on_telemetry = false;
+            let mut saw_200_fallback_with_preserved_log = false;
+            let mut saw_clean_followup_beat = false;
+            for _ in 0..10 {
+                let (q, j, st) = rx.recv().await.unwrap();
+                if st == StatusCode::BAD_REQUEST {
+                    assert!(j.get("host_metrics").is_some());
+                    saw_400_on_telemetry = true;
+                } else if saw_400_on_telemetry && !saw_200_fallback_with_preserved_log {
+                    assert_eq!(st, StatusCode::OK);
+                    assert!(j.get("host_facts").is_none());
+                    assert!(j.get("host_metrics").is_none());
+                    let logs = j["logs"].as_array().unwrap();
+                    assert!(
+                        logs.iter().any(|l| l["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("revision=2")),
+                        "logs drained on the 400 request must be preserved on immediate legacy retry, got: {logs:?}"
+                    );
+                    saw_200_fallback_with_preserved_log = true;
+                } else if saw_200_fallback_with_preserved_log {
+                    assert_eq!(st, StatusCode::OK);
+                    assert!(j.get("host_facts").is_none());
+                    assert!(j.get("host_metrics").is_none());
+                    assert_eq!(q, "telemetry=1&wait_ms=15000&peer=1");
+                    saw_clean_followup_beat = true;
+                    break;
+                }
+            }
+            assert!(saw_400_on_telemetry, "expected HTTP 400 when master rolled back");
+            assert!(
+                saw_200_fallback_with_preserved_log,
+                "expected immediate HTTP 200 retry omitting telemetry while preserving logs"
+            );
+            assert!(
+                saw_clean_followup_beat,
+                "expected subsequent beats to stay legacy-clean at 15s cadence"
+            );
+
+            cancel.cancel();
+            srv_cancel.cancel();
+            let _ = node_handle.await;
+            let _ = srv_handle.await;
+        })
+        .await
+        .expect("mixed-version fallback test timed out");
     }
 }

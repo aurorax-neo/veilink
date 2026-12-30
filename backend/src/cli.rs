@@ -31,7 +31,7 @@ pub async fn run_with_input<R: Read, W: Write>(
 ) -> Result<(), String> {
     if raw_args.is_empty() {
         return Err(
-            "usage: veilink master|server|client|admin|keys|x25519|mldsa65|vlessenc|version [flags]"
+            "usage: veilink master|node|server|client|admin|keys|x25519|mldsa65|vlessenc|version [flags]"
                 .to_string(),
         );
     }
@@ -41,7 +41,7 @@ pub async fn run_with_input<R: Read, W: Write>(
         if args.len() == 1 {
             writeln!(
                 out,
-                "Usage: veilink master|server|client|admin|keys|x25519|mldsa65|vlessenc|version [flags]\nUse veilink help <command> for command help."
+                "Usage: veilink master|node|server|client|admin|keys|x25519|mldsa65|vlessenc|version [flags]\nUse veilink help <command> for command help."
             )
             .map_err(|e| e.to_string())?;
             return Ok(());
@@ -122,11 +122,11 @@ pub async fn run_with_input<R: Read, W: Write>(
 
     if cmd.starts_with('-') {
         return Err(
-            "missing role: put master, server or client before role flags (example: veilink master -database /data/veilink.db)"
+            "missing role: put master, node, server or client before role flags (example: veilink master -database /data/veilink.db)"
                 .to_string(),
         );
     }
-    if cmd != "master" && cmd != "server" && cmd != "client" {
+    if !matches!(cmd, "master" | "node" | "server" | "client") {
         return Err("unknown command".to_string());
     }
 
@@ -138,6 +138,9 @@ pub async fn run_with_input<R: Read, W: Write>(
 
     match cmd {
         "master" => master::run(cancel, cfg).await,
+        "node" => node::run(cancel, cfg, "node")
+            .await
+            .map_err(|e| e.to_string()),
         "server" => node::run(cancel, cfg, "server")
             .await
             .map_err(|e| e.to_string()),
@@ -377,4 +380,102 @@ pub fn run_admin<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[tokio::test]
+    async fn veilink_node_subcommand_parses_and_help_works() {
+        for help_args in [
+            vec!["help".to_string(), "node".to_string()],
+            vec!["node".to_string(), "--help".to_string()],
+            vec!["node".to_string(), "-h".to_string()],
+            vec!["node".to_string(), "help".to_string()],
+        ] {
+            let mut out = Vec::new();
+            run(CancellationToken::new(), &help_args, &mut out)
+                .await
+                .unwrap_or_else(|e| panic!("help args {help_args:?} failed: {e}"));
+            let text = String::from_utf8_lossy(&out);
+            assert!(
+                text.contains("Usage: veilink node [flags]"),
+                "expected Usage: veilink node [flags], got: {text}"
+            );
+        }
+
+        let mut root_help = Vec::new();
+        run(
+            CancellationToken::new(),
+            &["--help".to_string()],
+            &mut root_help,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&root_help).contains("node"),
+            "top-level usage must advertise `node` subcommand"
+        );
+
+        let parsed = config::parse_flags(
+            "node",
+            &[
+                "-master-addr".to_string(),
+                "https://hub.example.com:8443".to_string(),
+                "-node-id".to_string(),
+                "peer-cli-1".to_string(),
+                "-enroll-token".to_string(),
+                "tok-xyz".to_string(),
+            ],
+        )
+        .expect("parse veilink node flags");
+        assert_eq!(parsed.master_addr, "https://hub.example.com:8443");
+        assert_eq!(parsed.node_id, "peer-cli-1");
+        assert_eq!(parsed.enroll_token, "tok-xyz");
+
+        // Also run `veilink node -master-addr offline -bootstrap-state ...` with a peer Snapshot
+        // and pre-cancelled token to verify end-to-end CLI -> node::run("node") dispatch.
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = crate::model::Snapshot {
+            revision: 1,
+            node: crate::model::Node {
+                id: "peer-cli-1".to_string(),
+                name: "peer-cli-1".to_string(),
+                role: crate::model::ROLE_PEER.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let boot = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&node::DiskState {
+                node_id: "peer-cli-1".to_string(),
+                master: "offline".to_string(),
+                credential: String::new(),
+                snapshot: Some(snap),
+            })
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut out = Vec::new();
+        run(
+            cancel,
+            &[
+                "node".to_string(),
+                "-master-addr".to_string(),
+                "offline".to_string(),
+                "-node-id".to_string(),
+                "peer-cli-1".to_string(),
+                "-state-dir".to_string(),
+                tmp.path().join("state").to_string_lossy().into_owned(),
+                "-bootstrap-state".to_string(),
+                boot,
+            ],
+            &mut out,
+        )
+        .await
+        .expect("veilink node offline bootstrap run must succeed");
+    }
 }

@@ -9,11 +9,17 @@ import {
 import { AlertTriangle, ArrowRight, ChevronDown, ChevronRight, Laptop, Server } from 'lucide-react'
 import {
   attentionReasons,
+  effectiveIngressId,
+  effectiveMappingHops,
   effectiveServerTunnels,
   endpoint,
   heartbeatOnline,
   isOfflineNode,
+  mappingApplyFailed,
   mappingLinked,
+  mappingUpgradeRequired,
+  nodeHasInbound,
+  nodeRouteBreakdown,
   presence,
   serverNowMs,
   truncateVisualText,
@@ -47,6 +53,10 @@ export interface TopologyZoomCommand {
 export interface TopologyCanvasLabels {
   serversHeader?: string
   clientsHeader?: string
+  ingressLayerHeader?: string
+  relayLayerHeader?: string
+  egressLayerHeader?: string
+  pureOutboundBadge?: string
   isolatedSection?: string
   healthyGroup?: string
   standalone?: string
@@ -77,6 +87,20 @@ const MAX_SCALE = 1.8
 
 function clampScale(s: number): number {
   return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(s.toFixed(4))))
+}
+
+interface HopEdgeAggregate {
+  key: string
+  fromId: string
+  toId: string
+  fromName: string
+  toName: string
+  count: number
+  enabled: number
+  linked: number
+  abnormal: boolean
+  forceAbnormal: boolean
+  direction: 'forward' | 'reverse' | 'mixed' | ''
 }
 
 export function TopologyCanvas({
@@ -189,92 +213,121 @@ export function TopologyCanvas({
     [refNow],
   )
 
-  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
-  const allServers = useMemo(() => nodes.filter((n) => n.role === 'server' && !n.revoked), [nodes])
-  const allClients = useMemo(() => nodes.filter((n) => n.role === 'client' && !n.revoked), [nodes])
+  const activePeers = useMemo(() => nodes.filter((n) => !n.revoked), [nodes])
+  const nodeMap = useMemo(() => new Map(activePeers.map((n) => [n.id, n])), [activePeers])
 
-  const pairList = useMemo(() => {
-    const serverIds = new Set(allServers.map((s) => s.id))
-    const clientIds = new Set(allClients.map((c) => c.id))
-    const map = new Map<
-      string,
-      {
-        key: string
-        serverId: string
-        clientId: string
-        serverName: string
-        clientName: string
-        count: number
-        enabled: number
-        linked: number
-        abnormal: boolean
-      }
-    >()
+  const hopLinks = useMemo(() => {
+    const map = new Map<string, HopEdgeAggregate>()
 
     for (const m of mappings) {
-      if (!serverIds.has(m.server_id) || !clientIds.has(m.client_id)) continue
-      const key = `${m.server_id}->${m.client_id}`
-      const srv = nodeMap.get(m.server_id)
-      const cli = nodeMap.get(m.client_id)
-      const existing = map.get(key) || {
-        key,
-        serverId: m.server_id,
-        clientId: m.client_id,
-        serverName: srv?.name || m.server_id,
-        clientName: cli?.name || m.client_id,
-        count: 0,
-        enabled: 0,
-        linked: 0,
-        abnormal: false,
-      }
-      existing.count += 1
-      if (m.enabled) {
-        existing.enabled += 1
-        const offlinePair = Boolean((srv && isOfflineNode(srv)) || (cli && isOfflineNode(cli)))
-        if (mappingLinked(statuses[m.id]) || offlinePair) {
-          existing.linked += 1
+      const effHops = effectiveMappingHops(m)
+      const inId = effectiveIngressId(m)
+      const st = statuses[m.id]
+
+      for (let idx = 0; idx < effHops.length; idx++) {
+        const fromId = idx === 0 ? inId : effHops[idx - 1].next_node_id
+        const toId = effHops[idx].next_node_id
+        if (!fromId || !toId || fromId === toId) continue
+        const fromNode = nodeMap.get(fromId)
+        const toNode = nodeMap.get(toId)
+        if (!fromNode || !toNode) continue
+
+        const key = `${fromId}->${toId}`
+        const hopSt =
+          st?.hops?.[idx] && st.hops[idx].from_node_id === fromId && st.hops[idx].to_node_id === toId
+            ? st.hops[idx]
+            : st?.hops?.find((h) => h.from_node_id === fromId && h.to_node_id === toId)
+
+        let hopLinked = false
+        let hopProblem = false
+        let hopDir: 'forward' | 'reverse' = 'reverse'
+
+        if (hopSt) {
+          const isUpgrade = hopSt.reason === 'upgrade_required'
+          const isFailed = hopSt.reason === 'apply_failed'
+          hopProblem = isUpgrade || isFailed
+          hopLinked = m.enabled && !hopProblem && (hopSt.linked || hopSt.reason === 'offline_exported')
+          hopDir = hopSt.direction === 'forward' ? 'forward' : 'reverse'
+        } else {
+          const offlinePair = Boolean(isOfflineNode(fromNode) || isOfflineNode(toNode))
+          hopProblem = mappingUpgradeRequired(st) || mappingApplyFailed(st)
+          hopLinked = m.enabled && !hopProblem && (mappingLinked(st) || offlinePair)
+          const spec = effHops[idx]
+          hopDir =
+            spec.resolved_direction === 'forward' ||
+            spec.dial_mode === 'forward' ||
+            (!spec.resolved_direction && spec.dial_mode !== 'reverse' && nodeHasInbound(toNode))
+              ? 'forward'
+              : 'reverse'
         }
+
+        const existing = map.get(key) || {
+          key,
+          fromId,
+          toId,
+          fromName: fromNode.name || fromId,
+          toName: toNode.name || toId,
+          count: 0,
+          enabled: 0,
+          linked: 0,
+          abnormal: false,
+          forceAbnormal: false,
+          direction: '',
+        }
+        existing.count += 1
+        if (m.enabled) {
+          existing.enabled += 1
+          if (hopLinked) existing.linked += 1
+          if (hopProblem) existing.forceAbnormal = true
+        }
+        if (!existing.direction) existing.direction = hopDir
+        else if (existing.direction !== hopDir) existing.direction = 'mixed'
+        map.set(key, existing)
       }
-      map.set(key, existing)
     }
 
-    for (const pair of map.values()) {
-      const srv = nodeMap.get(pair.serverId)
-      const cli = nodeMap.get(pair.clientId)
-      const nodeIssue = Boolean((srv && isAbnormal(srv)) || (cli && isAbnormal(cli)))
-      pair.abnormal = nodeIssue || (pair.enabled > 0 && pair.linked < pair.enabled)
+    for (const item of map.values()) {
+      const fn = nodeMap.get(item.fromId)
+      const tn = nodeMap.get(item.toId)
+      const nodeIssue = Boolean((fn && isAbnormal(fn)) || (tn && isAbnormal(tn)))
+      item.abnormal = item.forceAbnormal || nodeIssue || (item.enabled > 0 && item.linked < item.enabled)
     }
+
     return [...map.values()]
-  }, [allServers, allClients, mappings, statuses, nodeMap, isAbnormal])
+  }, [mappings, statuses, nodeMap, isAbnormal])
 
   const layout = useMemo(() => {
     return buildTopologyLayout({
-      servers: allServers.map((s) => ({ id: s.id, name: s.name, abnormal: isAbnormal(s) })),
-      clients: allClients.map((c) => ({ id: c.id, name: c.name, abnormal: isAbnormal(c) })),
-      pairs: pairList,
-      nodeWidth: 268,
+      peers: activePeers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        abnormal: isAbnormal(p),
+        hasInbound: nodeHasInbound(p),
+      })),
+      links: hopLinks,
+      nodeWidth: 264,
       nodeHeight: 56,
       rowGap: 10,
-      columnGap: 400,
+      columnGap: 380,
       paddingX: 40,
       paddingY: 46,
     })
-  }, [allServers, allClients, pairList, isAbnormal])
+  }, [activePeers, hopLinks, isAbnormal])
 
   const fitToView = useCallback(() => {
     const next = computeFitTransform(layout.boundsWidth, layout.boundsHeight, viewportSize.w, viewportSize.h, 24)
     setTransform(next)
   }, [layout.boundsWidth, layout.boundsHeight, viewportSize.w, viewportSize.h])
 
-  // Auto-fit when graph dimensions or viewport first settle
+  // Auto-fit when graph dimensions, column count, or viewport first settle
   useEffect(() => {
     if (isMobile) return
-    const key = `${layout.orderedServers.length}:${layout.orderedClients.length}:${layout.edges.length}:${viewportSize.w}x${viewportSize.h}`
+    const key = `${layout.columns.length}:${layout.nodes.length}:${layout.edges.length}:${viewportSize.w}x${viewportSize.h}`
     if (hasFittedKeyRef.current !== key) {
       hasFittedKeyRef.current = key
       fitToView()
     }
-  }, [isMobile, layout.orderedServers.length, layout.orderedClients.length, layout.edges.length, viewportSize.w, viewportSize.h, fitToView])
+  }, [isMobile, layout.columns.length, layout.nodes.length, layout.edges.length, viewportSize.w, viewportSize.h, fitToView])
 
   // Respond to external toolbar zoom commands
   useEffect(() => {
@@ -312,7 +365,6 @@ export function TopologyCanvas({
     if (!el) return
     const onWheel = (e: WheelEvent) => {
       if (e.deltaY === 0) return
-      // Allow trackpad horizontal swipe-back naturally; zoom on vertical wheel / pinch
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey) return
       e.preventDefault()
       const rect = el.getBoundingClientRect()
@@ -377,35 +429,50 @@ export function TopologyCanvas({
     setPanning(false)
   }
 
-  const pairByKey = useMemo(() => new Map(pairList.map((p) => [p.key, p])), [pairList])
+  const linkByKey = useMemo(() => new Map(hopLinks.map((p) => [p.key, p])), [hopLinks])
+
+  const portSides = useMemo(() => {
+    const leftPortIds = new Set<string>()
+    const rightPortIds = new Set<string>()
+    for (const edge of layout.edges) {
+      if (edge.backEdge) {
+        leftPortIds.add(edge.fromId)
+        rightPortIds.add(edge.toId)
+      } else {
+        rightPortIds.add(edge.fromId)
+        leftPortIds.add(edge.toId)
+      }
+    }
+    return { leftPortIds, rightPortIds }
+  }, [layout.edges])
 
   // Connected subgraph highlighting
   const activeNodeId = hoverNodeId || (selection?.kind === 'node' ? selection.nodeId || '' : '')
   const activeEdgeKey = hoverEdgeKey || (selection?.kind === 'edge' ? `${selection.serverId}->${selection.clientId}` : '')
-  const activeEdge = activeEdgeKey ? pairByKey.get(activeEdgeKey) || null : null
+  const activeEdge = activeEdgeKey ? linkByKey.get(activeEdgeKey) || null : null
   const hasFocus = Boolean(activeNodeId || activeEdge)
 
   const connectedToActive = useMemo(() => {
     const set = new Set<string>()
     if (activeNodeId) {
       set.add(activeNodeId)
-      for (const p of pairList) {
-        if (p.serverId === activeNodeId) set.add(p.clientId)
-        if (p.clientId === activeNodeId) set.add(p.serverId)
+      for (const p of hopLinks) {
+        if (p.fromId === activeNodeId) set.add(p.toId)
+        if (p.toId === activeNodeId) set.add(p.fromId)
       }
     } else if (activeEdge) {
-      set.add(activeEdge.serverId)
-      set.add(activeEdge.clientId)
+      set.add(activeEdge.fromId)
+      set.add(activeEdge.toId)
     }
     return set
-  }, [activeNodeId, activeEdge, pairList])
+  }, [activeNodeId, activeEdge, hopLinks])
 
-  const isEdgeHighlighted = (edge: { key: string; serverId: string; clientId: string }) => {
+  const isEdgeHighlighted = (edge: { key: string; fromId: string; toId: string }) => {
     if (activeEdge) return edge.key === activeEdge.key
-    if (activeNodeId) return edge.serverId === activeNodeId || edge.clientId === activeNodeId
+    if (activeNodeId) return edge.fromId === activeNodeId || edge.toId === activeNodeId
     return false
   }
-  const isEdgeMuted = (edge: { key: string; serverId: string; clientId: string }) => hasFocus && !isEdgeHighlighted(edge)
+  const isEdgeMuted = (edge: { key: string; fromId: string; toId: string }) => hasFocus && !isEdgeHighlighted(edge)
   const isNodeMuted = (id: string) => hasFocus && !connectedToActive.has(id)
 
   const nodeSelection = (node: Node): TopologySelection => ({
@@ -415,13 +482,13 @@ export function TopologyCanvas({
   })
 
   const edgeSelection = (edgeKey: string): TopologySelection | null => {
-    const pair = pairByKey.get(edgeKey)
-    if (!pair) return null
+    const link = linkByKey.get(edgeKey)
+    if (!link) return null
     return {
       kind: 'edge',
-      serverId: pair.serverId,
-      clientId: pair.clientId,
-      label: `${pair.serverName} → ${pair.clientName}`,
+      serverId: link.fromId,
+      clientId: link.toId,
+      label: `${link.fromName} → ${link.toName}`,
     }
   }
 
@@ -448,14 +515,25 @@ export function TopologyCanvas({
     onContextMenu?.({ x, y, target })
   }
 
+  const columnHeaderText = (colIndex: number, count: number): string => {
+    const total = layout.columns.length
+    if (colIndex === 0) {
+      return `${labels?.ingressLayerHeader || labels?.serversHeader || '入口节点'} (${count})`
+    }
+    if (colIndex === total - 1) {
+      return `${labels?.egressLayerHeader || labels?.clientsHeader || '出口节点'} (${count})`
+    }
+    const relayBase = labels?.relayLayerHeader || '中转节点'
+    return total === 3 ? `${relayBase} (${count})` : `${relayBase} #${colIndex} (${count})`
+  }
+
   // Mobile (<= 768px): clean touch list + centered DetailModal (NO side/bottom drawer)
   if (isMobile) {
-    const allItems = [...allServers, ...allClients]
-    const abnormalNodes = allItems.filter((n) => isAbnormal(n))
-    const healthyNodes = allItems.filter((n) => !isAbnormal(n))
+    const abnormalNodes = activePeers.filter((n) => isAbnormal(n))
+    const healthyNodes = activePeers.filter((n) => !isAbnormal(n))
     const inspectedNode = mobileInspectId ? nodeMap.get(mobileInspectId) || null : null
-    const inspectedPairs = inspectedNode
-      ? pairList.filter((p) => p.serverId === inspectedNode.id || p.clientId === inspectedNode.id)
+    const inspectedLinks = inspectedNode
+      ? hopLinks.filter((p) => p.fromId === inspectedNode.id || p.toId === inspectedNode.id)
       : []
 
     return (
@@ -498,7 +576,7 @@ export function TopologyCanvas({
               {mobileHealthyOpen &&
                 healthyNodes.map((node) => {
                   const st = presence(node, refNow)
-                  const linkCount = pairList.filter((p) => p.serverId === node.id || p.clientId === node.id).length
+                  const linkCount = hopLinks.filter((p) => p.fromId === node.id || p.toId === node.id).length
                   return (
                     <button
                       key={node.id}
@@ -507,7 +585,7 @@ export function TopologyCanvas({
                       onClick={() => openMobileInspect(node)}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                        {node.role === 'server' ? (
+                        {nodeHasInbound(node) ? (
                           <Server size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
                         ) : (
                           <Laptop size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
@@ -528,7 +606,7 @@ export function TopologyCanvas({
         <DetailModal
           open={!!inspectedNode}
           onClose={closeMobileInspect}
-          kicker={inspectedNode?.role === 'server' ? labels?.serversHeader || '公网网关' : labels?.clientsHeader || '内网节点'}
+          kicker={inspectedNode && nodeHasInbound(inspectedNode) ? labels?.serversHeader || '入站监听节点' : labels?.clientsHeader || '纯出站节点'}
           title={inspectedNode?.name || ''}
           footer={
             inspectedNode ? (
@@ -543,7 +621,7 @@ export function TopologyCanvas({
                     const target = inspectedNode
                     setMobileInspectId('')
                     pushedMobileSheetRef.current = false
-                    onNavigate(target.role === 'server' ? 'servers' : 'clients', { inspect: target.id })
+                    onNavigate('nodes', { inspect: target.id })
                   }}
                 >
                   <span>{labels?.manageNode || '前往节点详情'}</span>
@@ -567,12 +645,12 @@ export function TopologyCanvas({
               )}
               <div className="kv-row">
                 <span className="cell-sub">关联链路</span>
-                <span className="tabular">{inspectedPairs.length} 条</span>
+                <span className="tabular">{inspectedLinks.length} 条</span>
               </div>
-              {inspectedPairs.map((p) => (
+              {inspectedLinks.map((p) => (
                 <div key={p.key} className="kv-row">
                   <span className="cell-sub">
-                    {inspectedNode.role === 'server' ? p.clientName : p.serverName}
+                    {p.fromId === inspectedNode.id ? `→ ${p.toName}` : `${p.fromName} →`}
                   </span>
                   <Badge
                     text={`${p.linked}/${p.enabled || p.count} 就绪`}
@@ -606,7 +684,11 @@ export function TopologyCanvas({
         width="100%"
         height="100%"
         role="img"
-        aria-label={labels?.serversHeader ? `${labels.serversHeader} → ${labels.clientsHeader || ''}` : '实时反向隧道拓扑画布'}
+        aria-label={
+          labels?.ingressLayerHeader
+            ? `${labels.ingressLayerHeader} → ${labels.egressLayerHeader || ''}`
+            : '实时对等隧道拓扑画布'
+        }
       >
         <defs>
           <linearGradient
@@ -642,28 +724,32 @@ export function TopologyCanvas({
             <stop offset="0%" stopColor="var(--warn)" stopOpacity="0.9" />
             <stop offset="100%" stopColor="var(--bad)" stopOpacity="0.9" />
           </linearGradient>
+
+          <marker id="topo-arrow-normal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--accent)" fillOpacity="0.85" />
+          </marker>
+          <marker id="topo-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--good)" />
+          </marker>
+          <marker id="topo-arrow-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--bad)" fillOpacity="0.9" />
+          </marker>
         </defs>
 
         <g transform={`translate(${transform.x}, ${transform.y}) scale(${transform.scale})`}>
-          {/* Column Headers */}
-          <text
-            x={layout.leftX}
-            y="26"
-            fill="var(--text-muted)"
-            fontSize="12"
-            fontWeight="600"
-          >
-            {`${labels?.serversHeader || '公网网关'} (${layout.orderedServers.length})`}
-          </text>
-          <text
-            x={layout.rightX}
-            y="26"
-            fill="var(--text-muted)"
-            fontSize="12"
-            fontWeight="600"
-          >
-            {`${labels?.clientsHeader || '内网节点'} (${layout.orderedClients.length})`}
-          </text>
+          {/* Dynamic Multi-Layer DAG Column Headers (2..=5 columns) */}
+          {layout.columns.map((col) => (
+            <text
+              key={`col-header-${col.index}`}
+              x={col.x}
+              y="26"
+              fill="var(--text-muted)"
+              fontSize="12"
+              fontWeight="600"
+            >
+              {columnHeaderText(col.index, col.nodes.length)}
+            </text>
+          ))}
 
           {/* Optional isolated section divider */}
           {layout.isolatedSectionY !== null && (
@@ -697,7 +783,7 @@ export function TopologyCanvas({
             </g>
           )}
 
-          {/* Layer 1: Bezier Tunnel Edges */}
+          {/* Layer 1: Bezier Directed Hop Edges */}
           <g className="topology-edges">
             {layout.edges.map((edge) => {
               const highlighted = isEdgeHighlighted(edge)
@@ -707,6 +793,11 @@ export function TopologyCanvas({
                 : highlighted
                   ? 'url(#topo-edge-active)'
                   : 'url(#topo-edge-normal)'
+              const markerEnd = edge.abnormal
+                ? 'url(#topo-arrow-warn)'
+                : highlighted
+                  ? 'url(#topo-arrow-active)'
+                  : 'url(#topo-arrow-normal)'
               return (
                 <g key={edge.key} data-topo-interactive="true">
                   <path
@@ -733,9 +824,10 @@ export function TopologyCanvas({
                     d={edge.path}
                     fill="none"
                     stroke={stroke}
-                    strokeWidth={highlighted ? 2.4 : edge.abnormal ? 1.65 : 1.35}
+                    markerEnd={markerEnd}
+                    strokeWidth={highlighted ? 2.4 : edge.abnormal ? 1.65 : 1.4}
                     strokeDasharray={edge.abnormal ? '6 4' : undefined}
-                    strokeOpacity={muted ? 0.14 : highlighted ? 1 : edge.abnormal ? 0.78 : 0.65}
+                    strokeOpacity={muted ? 0.14 : highlighted ? 1 : edge.abnormal ? 0.8 : 0.68}
                     style={{ transition: 'stroke-opacity 140ms ease, stroke-width 140ms ease', pointerEvents: 'none' }}
                   />
                 </g>
@@ -746,7 +838,7 @@ export function TopologyCanvas({
           {/* Layer 2: Collision-Free Edge Count Pills */}
           <g className="topology-pills">
             {layout.edges.map((edge) => {
-              const pair = pairByKey.get(edge.key)
+              const link = linkByKey.get(edge.key)
               const highlighted = isEdgeHighlighted(edge)
               const muted = isEdgeMuted(edge)
               const pillStroke = edge.abnormal
@@ -765,7 +857,7 @@ export function TopologyCanvas({
                   data-topo-interactive="true"
                   role="button"
                   tabIndex={0}
-                  aria-label={pair ? `${pair.serverName} → ${pair.clientName}` : edge.key}
+                  aria-label={link ? `${link.fromName} → ${link.toName}` : edge.key}
                   transform={`translate(${edge.pillX}, ${edge.pillY})`}
                   opacity={muted ? 0.18 : 1}
                   style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
@@ -823,12 +915,11 @@ export function TopologyCanvas({
             })}
           </g>
 
-          {/* Layer 3: Public Gateway Cards */}
-          {layout.orderedServers.map((item) => {
-            const node = nodeMap.get(item.id)
-            const pos = layout.serverCoords.get(item.id)
-            if (!node || !pos) return null
-            const abnormal = item.abnormal
+          {/* Layer 3: Unified Peer Node Cards across all columns & isolated section */}
+          {layout.nodes.map((pos) => {
+            const node = nodeMap.get(pos.id)
+            if (!node) return null
+            const abnormal = pos.abnormal
             const offline = isOfflineNode(node)
             const online = !node.disabled && heartbeatOnline(node, refNow)
             const dotColor = node.disabled
@@ -843,38 +934,52 @@ export function TopologyCanvas({
                       ? 'var(--good)'
                       : 'var(--warn)'
             const isSelected = selection?.kind === 'node' && selection.nodeId === node.id
-            const isFocused = isSelected || activeNodeId === node.id || activeEdge?.serverId === node.id
+            const isFocused =
+              isSelected ||
+              activeNodeId === node.id ||
+              activeEdge?.fromId === node.id ||
+              activeEdge?.toId === node.id
             const muted = isNodeMuted(node.id)
-            const activeEntries = effectiveServerTunnels(node).filter((e) => e.enabled)
+
+            const hasInbound = nodeHasInbound(node)
+            const activeEntries = hasInbound ? effectiveServerTunnels(node).filter((e) => e.enabled) : []
             const protoLabels = (() => {
               const seen = new Set<string>()
-              const labels: string[] = []
+              const list: string[] = []
               for (const entry of activeEntries) {
                 const badges = tunnelCompactBadges(entry.tunnel)
                 const primary = badges[0]?.text
                 if (primary && !seen.has(primary)) {
                   seen.add(primary)
-                  labels.push(primary)
+                  list.push(primary)
                 }
               }
-              return labels.slice(0, 2)
+              return list.slice(0, 2)
             })()
             const extraProtoCount = Math.max(0, activeEntries.length - protoLabels.length)
             const joinedProto = protoLabels.join(' · ')
-            const protoText =
-              protoLabels.length === 0
+            const protoText = !hasInbound
+              ? labels?.pureOutboundBadge || '纯出站'
+              : protoLabels.length === 0
                 ? ''
                 : extraProtoCount > 0 || (protoLabels.length > 1 && joinedProto.length > 12)
                   ? `${protoLabels[0]} +${activeEntries.length - 1}`
                   : joinedProto
+
             const cardUnits = Math.max(14, Math.floor((pos.width - 28) / 8.2))
             const protoReserveUnits = protoText ? Math.ceil(visualTextUnits(protoText) * 0.96) + 2 : 0
             const nameBudgetUnits = Math.max(6, cardUnits - protoReserveUnits)
+            const bd = nodeRouteBreakdown(node.id, mappings)
             const sub = abnormal
               ? attentionReasons(node, refNow)[0] || labels?.attention || '需关注'
-              : node.address
+              : hasInbound && node.address
                 ? endpoint(node.address, node.port)
-                : '—'
+                : offline
+                  ? `${labels?.standalone || '脱机独立'} · ${bd.total} ${labels?.mappingsUnit || '映射'}`
+                  : `${bd.total} · ${labels?.mappingsUnit || '映射'}`
+
+            const hasLeftPort = portSides.leftPortIds.has(node.id)
+            const hasRightPort = portSides.rightPortIds.has(node.id)
 
             return (
               <g
@@ -937,116 +1042,26 @@ export function TopologyCanvas({
                   y="40"
                   fill={abnormal ? 'var(--bad)' : 'var(--text-muted)'}
                   fontSize="12"
-                  fontFamily={abnormal ? 'var(--font-sans)' : 'var(--font-mono)'}
+                  fontFamily={abnormal || !hasInbound ? 'var(--font-sans)' : 'var(--font-mono)'}
                 >
-                  {truncateVisualText(sub, 31)}
+                  {truncateVisualText(sub, 30)}
                 </text>
-                {/* Neutral protocol summary badge at top-right */}
                 {protoText && (
                   <g transform={`translate(${pos.width - 12}, 21)`}>
                     <text
                       x="0"
                       y="0"
                       textAnchor="end"
-                      fill="var(--text-secondary)"
+                      fill={hasInbound ? 'var(--text-secondary)' : 'var(--text-muted)'}
                       fontSize="12"
-                      fontFamily="var(--font-mono)"
+                      fontFamily={hasInbound ? 'var(--font-mono)' : 'var(--font-sans)'}
                     >
                       {protoText}
                     </text>
                   </g>
                 )}
-                {/* Port hub dot */}
-                {pos.connected && (
-                  <circle
-                    cx={pos.width}
-                    cy={pos.height / 2}
-                    r="4"
-                    fill={isFocused ? 'var(--accent-strong)' : abnormal ? 'var(--bad)' : 'var(--surface-4)'}
-                    stroke="var(--surface-0)"
-                    strokeWidth="1.5"
-                  />
-                )}
-              </g>
-            )
-          })}
-
-          {/* Layer 4: Intranet Client Cards */}
-          {layout.orderedClients.map((item) => {
-            const node = nodeMap.get(item.id)
-            const pos = layout.clientCoords.get(item.id)
-            if (!node || !pos) return null
-            const abnormal = item.abnormal
-            const offline = isOfflineNode(node)
-            const online = !node.disabled && heartbeatOnline(node, refNow)
-            const dotColor = node.disabled
-              ? 'var(--text-muted)'
-              : node.error
-                ? 'var(--bad)'
-                : abnormal
-                  ? 'var(--warn)'
-                  : offline
-                    ? 'var(--info)'
-                    : online
-                      ? 'var(--good)'
-                      : 'var(--warn)'
-            const isSelected = selection?.kind === 'node' && selection.nodeId === node.id
-            const isFocused = isSelected || activeNodeId === node.id || activeEdge?.clientId === node.id
-            const muted = isNodeMuted(node.id)
-            const routeCount = mappings.filter((m) => m.client_id === node.id).length
-            const sub = abnormal
-              ? attentionReasons(node, refNow)[0] || labels?.attention || '需关注'
-              : offline
-                ? `${labels?.standalone || '脱机独立'} · ${routeCount} ${labels?.mappingsUnit || '映射'}`
-                : `${routeCount} · ${labels?.mappingsUnit || '映射'}`
-
-            return (
-              <g
-                key={node.id}
-                data-topo-interactive="true"
-                role="button"
-                tabIndex={0}
-                aria-label={node.name}
-                transform={`translate(${pos.x}, ${pos.y})`}
-                opacity={muted ? 0.22 : 1}
-                style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
-                onMouseEnter={() => setHoverNodeId(node.id)}
-                onMouseLeave={() => setHoverNodeId('')}
-                onFocus={(e) => {
-                  if (e.currentTarget.matches(':focus-visible')) setHoverNodeId(node.id)
-                }}
-                onBlur={() => setHoverNodeId('')}
-                onClick={() => toggleNodeSelection(node)}
-                onDoubleClick={(e) => {
-                  e.stopPropagation()
-                  onInspectSelection?.(nodeSelection(node))
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  openContextForTarget(e.clientX, e.clientY, nodeSelection(node))
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    toggleNodeSelection(node)
-                  } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
-                    e.preventDefault()
-                    const r = e.currentTarget.getBoundingClientRect()
-                    openContextForTarget(Math.round(r.left + r.width / 2), Math.round(r.bottom + 4), nodeSelection(node))
-                  }
-                }}
-              >
-                <rect
-                  width={pos.width}
-                  height={pos.height}
-                  rx="10"
-                  fill={isSelected ? 'var(--surface-3)' : abnormal ? 'var(--bad-soft)' : isFocused ? 'var(--surface-3)' : 'var(--surface-1)'}
-                  stroke={isSelected ? 'var(--accent)' : abnormal ? 'var(--bad-border)' : isFocused ? 'var(--accent-border)' : 'var(--line-subtle)'}
-                  strokeWidth={isSelected ? 1.75 : isFocused || abnormal ? 1.25 : 1}
-                />
-                {/* Port hub dot */}
-                {pos.connected && (
+                {/* Incoming left port hub dot */}
+                {hasLeftPort && (
                   <circle
                     cx="0"
                     cy={pos.height / 2}
@@ -1056,24 +1071,17 @@ export function TopologyCanvas({
                     strokeWidth="1.5"
                   />
                 )}
-                <text
-                  x="16"
-                  y="22"
-                  fill="var(--text-primary)"
-                  fontSize="14"
-                  fontWeight="600"
-                >
-                  {truncateVisualText(node.name, 27)}
-                </text>
-                <text
-                  x="16"
-                  y="40"
-                  fill={abnormal ? 'var(--bad)' : 'var(--text-muted)'}
-                  fontSize="12"
-                >
-                  {truncateVisualText(sub, 30)}
-                </text>
-                <circle cx={pos.width - 16} cy={pos.height / 2} r="4" fill={dotColor} />
+                {/* Outgoing right port hub dot */}
+                {hasRightPort && (
+                  <circle
+                    cx={pos.width}
+                    cy={pos.height / 2}
+                    r="4"
+                    fill={isFocused ? 'var(--accent-strong)' : abnormal ? 'var(--bad)' : 'var(--surface-4)'}
+                    stroke="var(--surface-0)"
+                    strokeWidth="1.5"
+                  />
+                )}
               </g>
             )
           })}

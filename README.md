@@ -1,63 +1,138 @@
+<div align="center">
+
+<img src="frontend/public/favicon.svg" width="56" height="56" alt="Veilink" />
+
 # Veilink
 
-用 Web 管理的私有反向隧道系统，将 Server 的 TCP/UDP 入口转发到 Client 可访问的目标服务。
+**面向跨境专线中转与内网穿透的纯 Rust 私有抗审查对等（Peer）转发系统**
 
-Veilink 使用 Rust (Tokio 异步运行时) 实现高性能节点与反向多路复用隧道，React 19 提供全分辨率跨平台单页管理控制台。**单二进制打包内嵌 Web，一个 Docker 镜像承载三种运行角色**，控制面全 HTTP REST/长轮询架构，对 Nginx 等标准反代友好，无需 gRPC。
+单文件静态二进制 · 内嵌 React 19 管理控制台 · 0-RTT 正向真转发 · 多跳无落地链式中转 · 双 NAT 桥接 · 原生反向穿透
 
-[发布版本](https://github.com/aurorax-neo/veilink/releases) · [问题反馈](https://github.com/aurorax-neo/veilink/issues) · [许可证](LICENSE)
+<p align="center">
+  <a href="https://github.com/aurorax-neo/veilink/releases"><img src="https://img.shields.io/github/v/release/aurorax-neo/veilink?style=flat-square&label=release&labelColor=555555&color=5e6ad2" alt="release" /></a>
+  <a href="https://github.com/aurorax-neo/veilink/stargazers"><img src="https://img.shields.io/github/stars/aurorax-neo/veilink?style=flat-square&label=stars&labelColor=555555&color=e6b450" alt="stars" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/static/v1?label=license&message=PolyForm-Noncommercial-1.0.0&labelColor=555555&color=7c8ba1&style=flat-square" alt="license" /></a>
+  <br />
+  <a href="#架构与四种转发拓扑"><img src="https://img.shields.io/static/v1?label=control%20api&message=v1%20http%20%2B%20sse&labelColor=555555&color=16a97a&style=flat-square" alt="control api" /></a>
+  <a href="https://github.com/aurorax-neo/veilink/pkgs/container/veilink"><img src="https://img.shields.io/static/v1?label=docker&message=amd64%20%2F%20arm64&labelColor=555555&color=2b90d9&style=flat-square" alt="docker" /></a>
+  <a href="backend/Cargo.toml"><img src="https://img.shields.io/static/v1?label=built%20with&message=Rust%20%2B%20React%2019&labelColor=555555&color=38bdf8&style=flat-square" alt="built with" /></a>
+</p>
 
-## 目录
+[核心特性](#核心特性) · [架构与四种转发拓扑](#架构与四种转发拓扑) · [60 秒快速启动](#60-秒快速启动) · [对等节点接入](#对等节点接入veilink-node) · [抗审查协议栈与 CLI 参考](#抗审查协议栈与-cli-参考) · [实机性能基准](#实机性能基准) · [生产运维与升级](#生产运维与升级) · [故障排查](#故障排查)
 
-- [功能与架构](#功能与架构)
-- [部署准备](#部署准备)
-- [启动 Master](#启动-master)
-- [配置管理入口](#配置管理入口)
-- [首次配置与映射](#首次配置与映射)
-- [接入独立 Server](#接入独立-server)
-- [接入 Client](#接入-client)
-- [协议与配置参考](#协议与配置参考)
-- [性能实测与基准](#性能实测与基准)
-- [日常运维](#日常运维)
-- [故障排查](#故障排查)
-- [开发与验证](#开发与验证)
-- [许可证与第三方组件](#许可证与第三方组件)
+</div>
 
-## 功能与架构
+---
 
-- **集中管理**：在 Web 中管理节点、连接入口、映射和配置修订。
-- **实时推送**：管理面内置 HTTP SSE（`/api/v1/events`）实时事件流，节点控制面采用长轮询即时唤醒，前后端统一 `UTC+8` 时区并自动校准服务端时钟偏移。
-- **反向连接**：Client 主动连接 Server，将业务转发到授权目标，无需为 Client 开放入站端口。
-- **TCP/UDP 映射**：映射直接选择 Server 和 Client，连接池大小 Pool 为 `1–32`。
-- **多种传输与单网关多协议**：支持私有 VLESS（REALITY / Vision / Encryption / XHTTP）、Hysteria2、Tsubasa（`obfs` / `quic` 1-RTT 混合后量子伪装、GF(256) FEC 与 `1–16` 多端口/多路径 UDP）、TCP mux 和 XUDP；单个公网网关可同时启用多达 8 路协议监听（支持如 `TCP REALITY :443` 与 `UDP Hysteria2 :443` 或 `UDP Tsubasa :443–446` 同端口并存），按端口映射自由指定承载协议，具体组合见[协议参考](#协议与配置参考)。
-- **统一部署**：同一镜像包含二进制与 Web 静态资源，用 `master`、`server`、`client` 子命令选择角色。
+## 简介
 
-| 角色 | 职责 | 容器网络 |
-| --- | --- | --- |
-| Master | 提供 Web/API、管理授权配置，可运行内置 Server | Host |
-| Server | 提供隧道接入和业务映射监听 | Host |
-| Client | 主动建立反向隧道，访问授权目标 | 默认 Bridge |
+**Veilink** 是一套由 Web 集中编排、零外部代理内核依赖的**私有加密中转与内网穿透系统**。与传统将节点硬性割裂为 `Server / Client` 且仅支持单向反向回连的穿透工具不同，Veilink 将所有数据面节点统一为能力对称的**对等节点（Equal Peer，`veilink node`）**，将「底层抗审查隧道的建连方向」与「上层业务流量的转发方向」彻底解耦。
 
-```text
-控制面：浏览器 ── Web/API ── Master ←── HTTP ── Server / Client
+只需分发**同一个静态编译单文件二进制**（或统一多架构 Docker 镜像），即可在 Web 控制台中可视化编排 **单跳 0-RTT 正向真转发、最多 4 跳异构协议无落地链式中转、双 NAT 无公网桥接** 与 **传统 FRP 反向穿透**，同时在控制台实时观测各节点的主机硬件配置、CPU/内存负载与物理网卡网速。
 
-业务面：访问者 ── Server 映射入口 ══ 反向隧道 ══ Client ── 目标服务
-                                  ↑
-                         隧道连接由 Client 发起
+> [!NOTE]
+> **定位与安全边界**：Veilink 是面向自有基础设施的**私有授权四层（TCP/UDP）端口中转与内网穿透系统**，所有中转跳点与落地目标均由 Master 签发快照白名单严格钉死（防横向越权扫描）。它**不是**三层虚拟网卡组网工具（不创建 TUN/TAP 虚拟内网 IP），**不是**开放式正向代理（SOCKS/HTTP Proxy），也不承诺与外部第三方 Xray、mihomo、Hysteria2 或独立 Tsubasa CLI 客户端直接混连互通。
+
+---
+
+## 核心特性
+
+- **统一对等节点（Equal Peer）与四种流量拓扑**：
+  - 每个节点既可纯出站运行于 NAT/Bridge 环境，也可按需开启 `0–8` 路抗审查入站监听（支持同端口 `TCP REALITY :443` + `UDP Hysteria2 / Tsubasa :443` 并存），在同一进程内同时充当业务入口、无落地中间中继与出口节点。
+- **零外部二进制的 100% 纯 Rust 抗审查协议栈**：
+  - **VLESS + REALITY / TLS 1.3 + Vision**：支持 `xtls-rprx-vision` 无锁直通拼接（`RustlsSpliceStream::into_split`）、可选 `ML-DSA-65` 后量子证书签名扩展与 SpiderX/Y 爬虫回落伪装；
+  - **VLESS PQ-Encryption**：内置 `mlkem768x25519plus`（`native` / `xorpub` / `random`）混合后量子内层加密与 0-RTT 会话票据恢复；
+  - **Hysteria2（Chrome 158 PQ+ECH QUIC）**：纯 Rust 实现 `quinn::crypto::Session`，完整对齐 Chrome 158 QUIC v1 Initial 指纹（`0x11ec` `X25519MLKEM768`、GREASE ECH `0xfe0d`、ALPS `0x44cd`、纯 Rust Brotli 证书压缩 `0x001b` 与洗牌传输参数），支持 `TunnelBbr` / `TunnelBrutal` 与 Salamander UDP 混淆；
+  - **Tsubasa v2 原生抗劣化 UDP**：1-RTT `X25519 + ML-KEM-768` 混合后量子握手（`quic` `1250B` Initial 伪装 + DNS `ProbeRelay` 回落，或 `obfs` 1-flight Cauchy KEM 升级），内置 `AVX2 / SSSE3 / NEON` 硬件加速的 `GF(256)` RREF 滑窗前向纠错（FEC）、`1–16` 多端口条带化调度与包长黑洞自适应分片规避；
+  - **XHTTP（H1 / H2 / H3）**：覆盖 `packet-up`、`stream-up`、`stream-one`、`auto` 与上下行双入口分离；内置定制 `h2` 补丁严格对齐 Chromium `:method, :authority, :scheme, :path` 伪头顺序与 `PRIORITY` 帧。
+- **零明文落地中继与原生 UDP Datagram 零队头阻塞桥接**：
+  - 多跳路由在中间节点内存中直接流式桥接，无需在中间机暴露任何明文业务监听端口；`Hysteria2` 与 `Tsubasa` 跳采用原生不可靠 Datagram 承载 UDP 业务，并与 `VLESS / XHTTP` 跳上的 `XUDP` 自动无损互转。
+- **单二进制内嵌控制台、纯 HTTP 控制面与脱机独立模式**：
+  - `rust-embed` 单二进制内嵌 React 19 + TypeScript 控制台（支持多跳 Peer DAG 拓扑画布、7 语种含阿拉伯语 RTL、深浅双主题）；
+  - 控制面全 HTTP REST / SSE（`/api/v1/stream`）与长轮询（`/api/control/*`），标准 Nginx `proxy_pass` 即插即用，无需 `grpc_pass`；
+  - **按需主机遥测（Viewer-Gated Telemetry）**：打开控制台时自动唤醒节点以 `2s` 周期上报硬件配置、CPU/内存/磁盘与实时上下行网速，关闭页面后自动休眠零开销；
+  - **Air-Gapped 脱机独立运行**：支持一键导出加密授权的 `offline-state.json`，节点无需连接 Master 即可在隔离网络独立承载单跳或多跳路由。
+
+| 能力维度 | 传统反向穿透 (`frp` / `rathole`) | 手工拼装多跳代理 (`Xray` / `sing-box`) | **Veilink `v0.9.0`** |
+| :--- | :--- | :--- | :--- |
+| **建连与流量方向** | 仅支持 `Client -> Server` 反向穿透 | 支持正向/链式，但无内建集中编排 | **正向真转发 + 多跳链式 + 双 NAT 桥接 + 反向穿透全统一** |
+| **抗审查协议指纹** | 普通 TLS / Noise，易被主动探测识别 | 完整抗审查协议，但需手写多端 JSON | **纯 Rust 原生 REALITY / Chrome 158 PQ QUIC / Tsubasa FEC / XHTTP MASP** |
+| **配置与密钥分发** | 双端手动同步 TOML/INI | 每跳手工维护 UUID / 公私钥 / 端口 | **Web 集中编排，自动派生最小权限快照，服务端私钥永不下发** |
+| **多跳中间节点安全** | 需逐跳开明文端口串联 | 可链式转发但缺少路由级目标钉死 | **内存零端口直通 + 路由后缀与 `FinalTarget` 全链路白名单校验** |
+| **主机负载与拓扑可观测** | 仅基础连接计数 | 需额外部署探针面板 | **内置多跳 Peer DAG 拓扑工作台 + 按需零闲置开销实时主机遥测** |
+| **交付与隔离部署** | 双二进制，无内嵌控制台 | 无中心控制台 | **单静态二进制内嵌 Web / 单 Docker 镜像 / 支持完全脱机独立运行** |
+
+---
+
+## 架构与四种转发拓扑
+
+### 控制面与角色划分
+
+同一可执行文件（及统一 Docker 镜像）通过子命令切换运行模式；只有 `master` 提供 Web 控制台与配置权威存储：
+
+| 子命令 | 角色说明 | 推荐容器网络 |
+| :--- | :--- | :--- |
+| `veilink master` | 提供内嵌 Web 控制台、REST/SSE 管理 API 与节点控制面，可选运行内置对等节点（`default`） | `--network host` |
+| `veilink node` | **统一对等节点（推荐）**：按 Web 下发快照动态启用 `0–8` 路入站隧道监听、本地业务入口端口、多跳内存转发或主动出站拨号 | 需监听入站/业务端口时用 `--network host`；纯出站拨号用默认 Bridge |
+| `veilink server` / `client` | 向后兼容别名，底层运行同一对等节点引擎，100% 平滑兼容 `v0.8` 既有脚本与滚动升级 | 同上 |
+
+### 四种业务转发拓扑
+
+在 Web 控制台「转发与中转路由（`/proxies`）」中，可根据两端网络可达性自由选择四种拓扑（底层建连箭头与业务流量箭头独立解耦）：
+
+```mermaid
+flowchart LR
+    subgraph Mode1["① 单跳 0-RTT 正向真转发 (Forward True Transit)"]
+        direction LR
+        V1["访问者"] -->|"本地业务端口"| A1["Peer A (入口节点)"]
+        A1 ===|"A 主动拨号 B (0-RTT 携带目标)"| B1["Peer B (远端落地)"]
+        B1 --> T1["目标服务"]
+    end
 ```
 
-只有 Master 提供 Web。Master 内置 Server 与独立 Server 职责相同，可先使用内置节点，再按需增加独立节点。
+```mermaid
+flowchart LR
+    subgraph Mode2["② 多跳无落地链式中转 (1~4 跳同构/异构协议混合)"]
+        direction LR
+        V2["访问者"] --> A2["Peer A (入口)"]
+        A2 ===|"例如 REALITY"| B2["Peer B (中继 · 零明文端口)"]
+        B2 ===|"例如 Hysteria2 / Tsubasa"| C2["Peer C (落地出口)"]
+        C2 --> T2["目标服务"]
+    end
+```
 
-> Veilink 是双端私有隧道，不是开放代理，也不承诺与 Xray、mihomo、原生 Hysteria2 或独立 Tsubasa 对端互通。项目不嵌入 Xray 代理内核；第三方源码依赖及其许可单独列在[第三方声明](THIRD_PARTY_NOTICES.md)。
+```mermaid
+flowchart LR
+    subgraph Mode3["③ 双 NAT 无公网桥接 (Dual-NAT Relay Bridge)"]
+        direction LR
+        V3["访问者"] --> A3["Peer A (内网入口 · 无公网 IP)"]
+        A3 ===|"A 主动拨号 B"| B3["Peer B (公网中继节点)"]
+        C3["Peer C (内网出口 · 无公网 IP)"] ===|"C 主动拨号 B"| B3
+        B3 -.->|"内存跨会话桥接"| C3
+        C3 --> T3["内网目标服务"]
+    end
+```
 
-## 部署准备
+```mermaid
+flowchart LR
+    subgraph Mode4["④ 传统反向内网穿透 (Reverse FRP Penetration)"]
+        direction LR
+        V4["访问者"] -->|"公网映射端口"| A4["Peer A (公网入口节点)"]
+        B4["Peer B (内网节点 · 无公网 IP)"] ===|"B 主动拨号 A (预建连接池)"| A4
+        A4 -.->|"反向复用流唤醒"| B4
+        B4 --> T4["内网目标服务"]
+    end
+```
 
-### 快速启动（零配置）
+---
+
+## 60 秒快速启动
+
+### 1. 一行命令启动 Master 控制中心
 
 ```sh
-# 拉取统一镜像
 docker pull ghcr.io/aurorax-neo/veilink:latest
 
-# Docker 一行启动
 docker run -itd --restart unless-stopped --name veilink-master \
   -e TZ=Asia/Shanghai \
   --network host \
@@ -65,81 +140,34 @@ docker run -itd --restart unless-stopped --name veilink-master \
   ghcr.io/aurorax-neo/veilink:latest master
 ```
 
-首次启动自动完成：
-- 使用镜像内置 React 19 前端界面，前后端随统一镜像一起更新
-- 数据目录自动初始化，无需手动 `mkdir`/`chown`
-- 自动启用**防访客抢注安装锁（Install Lock）**，生成一次性初始化安全令牌 `/data/.install_secret`（权限 `0600`），避免未授权访客抢先注册管理员
+容器启动时由 `docker-entrypoint.sh` 自动完成 `/data` 权限修复并降权至 `UID/GID 65532` 运行，同时自动启用**防访客抢注安装锁（Install Lock）**，生成一次性初始化安全令牌 `/data/.install_secret`（权限 `0600`）。
 
-查看一次性初始化安全令牌并在 Web 向导中手工注册唯一管理员（用户名须为有效电子邮箱）：
-```sh
-docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
-```
-
-### 镜像与版本
-
-- **统一 Docker 镜像**：`ghcr.io/aurorax-neo/veilink:latest`（包含全功能二进制与预置 Web 前端，通过 `master|server|client` 子命令选择角色）
-- **Web 前端**：直接通过 `rust-embed` 内嵌在单个 `veilink` 可执行文件中，不再单独发布 `html/` 目录或运行时拉取
-
-### 目录与网络
-
-- 容器 entrypoint 自动修复 `/data` 及其子目录权限，无需手动 `mkdir`/`chown`
-- Master、Server 使用 Host 网络承载动态入站端口，**不要添加 `-p`**；Client 使用默认 Bridge
-- 宿主机挂载统一以 `/opt/docker/<app_name>/data:/data` 为持久化根目录
-
-| 端口示例 | 用途 | 放行范围 |
-| --- | --- | --- |
-| `127.0.0.1:2545/TCP` | Master 默认 HTTP/h2c | 默认仅本机 |
-| `8843/TCP` | 本文 nginx 外部 HTTPS 示例 | 管理员和节点来源 |
-| `8444` | 内置 Server 首次默认隧道监听 | 按传输放行 TCP 或 UDP |
-| Web 中设置的映射端口 | 业务访问入口 | 实际业务访问来源 |
-
-首次启动前建议限制管理入口来源。完成首次管理员邮箱与密码注册后，`.install_secret` 文件会自动销毁，公开注册入口永久锁定（当前版本仅支持唯一管理员账户）。
-
-## 启动 Master
-
-### 1. 启动容器（零配置）
-
-```sh
-docker run -itd \
-  --name veilink-master --restart unless-stopped --network host \
-  -e TZ=Asia/Shanghai \
-  -v /opt/docker/veilink-master/data:/data \
-  ghcr.io/aurorax-neo/veilink:latest master
-```
-
-entrypoint 自动处理 `/data` 权限，无需手动 `mkdir`/`chown`。宿主机映射目录 `/opt/docker/veilink-master/data` 保存 SQLite 数据库与凭据（`veilink.db`）。Web 直接从 `veilink` 二进制内嵌资源提供服务，不读取或创建 `/data/web`，也不支持前端跳转地址、pull 模式、在线拉取版本或 GitHub 加速。旧 Web 文件不会覆盖新内嵌资源，升级不会自动删除旧文件或数据库。已发布的 schema 5 数据库自动升级：先备份数据库与部署密钥，再事务化清理已知旧 Web 字段、修复旧版缺失的 ML-DSA 验证公钥；未知结构或损坏配置仍拒绝启动，不删库。
-
-### 2. 完成首次安装引导（注册唯一管理员）
+### 2. 获取一次性安全令牌并注册唯一管理员
 
 ```sh
 docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
+# 也可直接查看容器启动横幅：docker logs veilink-master
 ```
 
-也可以通过 `docker logs veilink-master` 查看启动横幅中的一次性 `Install Secret`（`VLK-XXXX-XXXX-XXXX-XXXX`）。在浏览器打开管理入口，按首次安装向导依次输入 `Install Secret`、管理员电子邮箱和登录密码即可完成初始化；完成后令牌文件自动删除，注册接口永久返回 `403` 锁定。
+默认情况下 Master 仅监听本机 `http://127.0.0.1:2545`（跨公网部署请先按[配置生产管理入口](#配置生产管理入口)配置 Nginx HTTPS 或内置 TLS）。打开浏览器进入首次安装向导，输入 `VLK-XXXX-XXXX-XXXX-XXXX` 安全令牌、管理员电子邮箱与高强度登录密码；注册完成后 `.install_secret` 自动销毁，公开注册入口永久锁定（返回 `403`）。
 
-镜像名后必须先写 `master`，再写 flags。内置 Server 首次默认显示名为 `default`，端口为 `8444`；已有稳定身份和自定义名称保持不变。无需内置节点时，将 `-embedded-server-enabled` 改为 `false`。
+### 3. 在 Web 控制台编排节点与转发路由
 
-Master 会保留 SQLite 已存设置：显式 flags 覆盖已存值，缺省 flags 不清空旧设置。已有 HTTPS 配置切回 HTTP 时，除 `-scheme http` 外还应显式清空 `-control-server-name= -control-ca=`，不要删库。
+1. **创建对等节点（`/nodes`）**：点击「新建节点」（名称默认自动生成随机 `UUIDv4`，可自定义备注名）：
+   - **纯出站节点**（如国内拨号机或内网穿透客户端）：保持「开启入站隧道监听」未勾选，直接保存即可；
+   - **可被连入的中转 / 落地 / 公网网关节点**：勾选「开启入站隧道监听」，配置 `1–8` 路协议（支持在弹窗内一键生成 X25519 / ML-DSA-65 / VLESS PQ-Enc / Tsubasa 密钥或自签 TLS 证书）及对外连接入口（`Connect Endpoints`）。
+2. **一键复制接入命令**：在节点行点击「快捷接入」，填写 Master 外部可达 URL，直接复制自动生成的 Docker 或单二进制启动命令在目标机器执行。
+3. **创建转发或中转路由（`/proxies`）**：点击「新建路由」，选择**正向真转发**、**反向穿透**或**多跳链式中转 / 双 NAT 桥接**，依次指定入口节点、中间跳（可选）、出口节点、监听端口、目标地址与连接池大小（`Pool 1–32`），保存后秒级热下发零重启生效。
 
-### 3. 确认启动
+---
 
-```sh
-docker ps -a --filter name=veilink-master
-docker logs --tail=200 veilink-master
-curl -fsS http://127.0.0.1:2545/healthz
-```
+## 配置生产管理入口
 
-返回容器 ID 不代表启动成功。默认监听只同机可达；远程浏览器和节点需使用下一节的 HTTPS 入口，或受访问控制的可信内网地址。
+Master 与节点之间的控制面（`/api/control/*`）及管理面（`/api/v1/*`）均为纯 HTTP JSON / SSE 流量。生产环境按实际场景三选一：
 
-## 配置管理入口
+### 方式一：Nginx 终止 HTTPS（推荐跨公网部署）
 
-选择一种方式即可。
-
-### 方式一：nginx 终止 HTTPS
-
-适合跨不可信网络访问。示例拓扑为同机 nginx `https://panel.example.com:8843` → Master `http://127.0.0.1:2545`。
-
-Master 与节点之间的控制面（`/api/control/*`）及管理面（`/api/v1/*`）均采用纯 HTTP JSON 接口，直接使用标准 `proxy_pass` 即可，无需 `grpc_pass`。下面的 `server` 段放入 nginx 的 `http {}` 中，替换域名和实际证书路径；证书文件路径不能用 `*`。首次开放入口前，用防火墙或反代访问控制限制来源。
+将以下 `server` 段加入 Nginx `http {}` 配置（替换域名与实际证书路径；首次开放公网前请确认防火墙或访问控制已就绪）：
 
 ```nginx
 server {
@@ -147,7 +175,8 @@ server {
     listen [::]:8843 ssl;
     http2 on;
     server_name panel.example.com;
-    ssl_certificate /etc/nginx/ssl/panel.example.com/fullchain.cer;
+
+    ssl_certificate     /etc/nginx/ssl/panel.example.com/fullchain.cer;
     ssl_certificate_key /etc/nginx/ssl/panel.example.com/private.key;
 
     if ($host != $server_name) {
@@ -173,384 +202,335 @@ nginx -t && nginx -s reload
 curl -fsS https://panel.example.com:8843/api/version
 ```
 
-部署时注意：
+- **无需 `grpc_pass`**：控制面与管理面统一走标准 HTTP `proxy_pass`。
+- **必须保留 `proxy_buffering off;` 与原始 `Host: $host:$server_port`**：确保 `/api/v1/stream`（Web 实时 SSE 事件与遥测流）和 `/api/control/events`（节点长轮询）零缓冲即时推送，同时通过服务端针对 Cookie 写请求的 `Sec-Fetch-Site` 与 `Origin/Host` CSRF 校验。
+- **非回环反代信任**：若 Nginx 运行在独立 Bridge 容器而非 `127.0.0.1`，请在 Master 容器设置环境变量 `VEILINK_TRUSTED_PROXIES=<nginx容器IP>`。
+- **端口职责分离**：该反代仅承载 Web 与控制面；业务入站隧道端口与映射监听端口须按协议（TCP/UDP）直通或四层透传。
 
-- Web/API 与节点控制面（`/api/control/*`）统一走 HTTP `proxy_pass`，兼容 HTTP/1.1 与 HTTP/2，无需配置 `grpc_pass`。
-- `proxy_buffering off;` 同时保障 `/api/v1/events`（SSE 实时事件流，每 25 秒发送保活心跳）与 `/api/control/events`（节点长轮询）即时透传，不产生反代缓冲延迟。
-- nginx 如果运行在独立 Bridge 容器，`127.0.0.1` 是 nginx 自己，必须换成能到达的受限回源地址；若需让 Master 信任非回环反代转发的 `X-Forwarded-For` 与 `X-Forwarded-Proto`，可在 Master 容器设置环境变量 `VEILINK_TRUSTED_PROXIES=<nginx容器IP>`。
-- Web 会话同时携带 `Bearer` 令牌与 `HttpOnly; SameSite=Lax` Cookie，服务端对 Cookie 写请求强制校验 `Sec-Fetch-Site` 与 `Origin/Host` 一致性，反代须保留原始 `Host: $host:$server_port`。
-- 此反代仅处理管理面和控制面；业务隧道端口需按传输直达或 L4 透传。它不是 XHTTP 业务反代配置。
+### 方式二：Master 内置原生 HTTPS
 
-### 方式二：可信内网直接 HTTP
-
-将 Master 的 `-listen-addr` 改为节点可达的可信内网地址，例如 `192.168.10.2:2545`，并限制来源。Web「快捷接入」填写 `http://192.168.10.2:2545`。
-
-手工节点命令使用 `-master-addr 192.168.10.2:2545`，省略 `-control-server-name` 与 `-control-ca`。HTTP/h2c 会明文传输凭据，不适合跨不可信网络。
-
-### 方式三：Master 内置 HTTPS
-
-将证书与私钥放入已挂载的只读 `/config`，确保 UID `65532` 可读取；在 Master 启动命令中替换或补充以下参数：
-
-```text
--listen-addr 0.0.0.0:2545
--scheme https
--cert-file /config/cert.pem
--key-file /config/key.pem
--control-server-name panel.example.com
-```
-
-限制该监听地址的访问来源。内置 Server 也会验证 Master 证书；私有 CA 额外设置 `-control-ca /config/master-ca.pem`。外部 Server、Client 同样配置控制面证书名称和 CA。
-
-证书由实际终止 TLS 的组件管理。nginx 证书续期后先检查新证书，再执行 `nginx -t && nginx -s reload`。
-
-## 首次配置与映射
-
-1. **初始化唯一管理员**：首次访问 Web 自动进入安装向导，输入 `veilink admin show-install-secret`（或 `/data/.install_secret`）中的一次性安全令牌，手工注册唯一管理员邮箱与密码。
-2. **配置 Server**：使用内置 `default` 或创建独立 Server。在 Web 保存隧道、连接入口和本地监听配置；客户端模板由 Server 配置自动派生。
-3. **创建 Client**：获取节点 ID 和接入令牌，按下文或 Web「快捷接入」生成的命令启动。生成命令和手工命令二选一。
-4. **创建映射**：选择 Server、Client、TCP/UDP、Server 监听地址与端口、Client 可达的目标地址与端口，以及 Pool（`1–32`）。没有独立的公开绑定管理。
-5. **选择连接入口**：固定入口只用所选启用入口；“自动”按启用入口顺序尝试。NAT 对外连接端口可以与 Server 本地隧道监听端口不同。
-6. **验证业务**：等待节点应用配置，从 Server 映射监听地址发起符合目标协议的实际请求。
-
-Pool 是同一 Server/Client 授权下共享连接池的目标大小，启用映射取最大值；不同 Mux 类型分别维护连接池。普通 TCP 使用独立业务连接，Pool 控制备用连接数；Mux 优先使用空闲的已授权底层连接，再按活动流数量分配，不对单条 TCP 流做带宽聚合，也不提供断线无损续传。smux 的同一底层连接内仍可能因慢读者耗尽共享接收缓冲而阻塞；Pool 为 1 或所有底层连接都繁忙时不能保证慢流隔离。调整 Pool 会增量扩缩容：缩容停止为退休连接分配新业务，已有业务排空后再关闭。目标、协议或授权变更仍会关闭对应的受影响连接；一条 Mux 底层连接故障会中断其承载的流，其他底层连接不因此重建。
-
-例如，Client 能访问 `192.168.10.20:8080` 的 HTTP 服务时，可建立 TCP 映射到 Server 的空闲业务端口。验证该映射应发送 HTTP 请求，而不是只确认 TCP 握手成功。目标必须从 Client 容器网络可达；容器内的 `127.0.0.1` 不是宿主机。
-
-### 管理员账户与密码恢复
-
-Web 控制台「系统与账户」页支持修改唯一管理员邮箱、修改登录密码（可选同步吊销其他设备会话）及查看/注销活跃会话。若忘记管理员密码，可在宿主机通过 CLI 重置（重置后所有旧会话立即失效）：
+将证书与私钥挂载至只读 `/config`（确保 `UID 65532` 可读），在 `master` 子命令后附加参数（设置会自动持久化至 SQLite）：
 
 ```sh
-# 自动生成高强度新密码并打印（明文仅显示一次）
-docker exec veilink-master /usr/local/bin/veilink admin reset-password
-
-# 或指定新邮箱 / 新密码
-docker exec veilink-master /usr/local/bin/veilink admin reset-password -email admin@example.com -password 'YourStrongPassword!'
+docker run -itd --restart unless-stopped --name veilink-master \
+  -e TZ=Asia/Shanghai --network host \
+  -v /opt/docker/veilink-master/config:/config:ro \
+  -v /opt/docker/veilink-master/data:/data \
+  ghcr.io/aurorax-neo/veilink:latest master \
+  -listen-addr 0.0.0.0:2545 \
+  -scheme https \
+  -cert-file /config/cert.pem \
+  -key-file /config/key.pem \
+  -control-server-name panel.example.com
 ```
 
-如需供自动化脚本调用管理 API，仍可使用 CLI 维护的编程式 `veilink keys list|create|revoke`。
+> 若使用私有自签 CA，请为 Master（含内置节点）及外部节点同时挂载 CA 并追加 `-control-ca /config/master-ca.pem`。已有 HTTPS 实例切回纯 HTTP 时，除 `-scheme http` 外需显式清空 `-control-server-name= -control-ca=`。
 
-### 系统与账户页
+### 方式三：可信内网直接 HTTP
 
-Web 控制台「系统与账户」页集中管理：
+在纯隔离内网或 WireGuard/Tailscale 管理网内，可将 `-listen-addr` 设为内网 IP（如 `192.168.10.2:2545`），节点通过 `-master-addr 192.168.10.2:2545` 直连。HTTP 明文传输控制凭据，**严禁直接暴露于不可信公网**。
 
-- **运行态概览**：只读显示内置版本、监听端点、安装锁状态与活跃会话数
-- **唯一管理员账户与会话安全**：修改管理员邮箱、修改登录密码、一键吊销其他设备会话
-- **服务配置**：监听地址、协议、证书（修改后需重启）
-- **多平台外观与语言**：深/浅色外观、7 种语言（含阿拉伯语 RTL）与功能导览
+---
 
-### 如何理解状态
+## 对等节点接入（`veilink node`）
 
-| 信号 | 能说明什么 | 不能说明什么 |
-| --- | --- | --- |
-| Master `/healthz` | 管理进程健康接口可响应 | 隧道或目标服务可用 |
-| Server/Client Docker `healthy` | PID 1 存活 | 节点已认证或配置已应用 |
-| 节点上报时间 | 控制面近期收到上报 | 目标服务可达 |
-| 配置“最新” | 节点已应用期望修订 | 业务请求必然成功 |
-| 映射“待业务验证” | 节点近期上报且配置已应用 | 已完成业务探针 |
-| 上行/下行流量 | Server 公网侧有实际载荷 | 应用认证和请求成功 |
+在 Web 控制台 `/nodes` 创建节点后，推荐使用弹窗内「快捷接入」自动生成的命令。手工编写命令时，根据节点是否需要监听端口选择网络模式：
 
-期望修订与已应用修订分开记录；Apply 失败不会报成功，旧修订或相同修订对应不同配置会被拒绝，节点保留最后成功快照。刷新按钮只是请求节点刷新，以实际上报为准。流量计数在进程重启后重新开始。
+### 1. 承载入站隧道或本地业务入口的对等节点（Host 网络）
 
-## 接入独立 Server
-
-使用内置 Server 可跳过。先在 Web 创建 Server，获取节点 ID 和接入令牌。
-
-以下连接到前述 nginx HTTPS 入口：
+适用于：**公网落地机、中转中继机、本地正向转发入口机、公网反向穿透入口机**（需要动态绑定隧道入站端口或映射监听端口，使用 `--network host`，无需 `-p`）：
 
 ```sh
 docker run -itd \
-  --name veilink-server --restart unless-stopped --net host \
+  --name veilink-node --restart unless-stopped --network host \
   -e TZ=Asia/Shanghai \
-  -v /opt/docker/veilink-server/config:/config:ro \
-  -v /opt/docker/veilink-server/data:/data \
-  ghcr.io/aurorax-neo/veilink:latest server \
+  -v /opt/docker/veilink-node/config:/config:ro \
+  -v /opt/docker/veilink-node/data:/data \
+  ghcr.io/aurorax-neo/veilink:latest node \
   -master-addr panel.example.com:8843 \
   -control-server-name panel.example.com \
-  -node-id '<Server 节点 ID>' -enroll-token '<接入令牌>' \
+  -node-id '<节点 ID>' \
+  -enroll-token '<一次性或限时接入令牌>' \
   -state-dir /data/state
 ```
 
-## 接入 Client
+### 2. 纯出站拨号的内网节点（默认 Bridge 网络）
 
-先在 Web 创建 Client，获取节点 ID 和接入令牌。
-
-Client 保持默认 Bridge，不添加 `--net host` 或 `-p`：
+适用于：**仅作为反向穿透出口或双 NAT 桥接出口、不监听任何入站/映射入口端口的内网节点**（保持默认 Bridge 网络，不暴露宿主机网络命名空间；注意容器内 `127.0.0.1` 为容器自身，访问宿主机或局域网目标请填实际内网 IP）：
 
 ```sh
 docker run -itd \
-  --name veilink-client --restart unless-stopped \
+  --name veilink-edge --restart unless-stopped \
   -e TZ=Asia/Shanghai \
-  -v /opt/docker/veilink-client/config:/config:ro \
-  -v /opt/docker/veilink-client/data:/data \
-  ghcr.io/aurorax-neo/veilink:latest client \
+  -v /opt/docker/veilink-edge/config:/config:ro \
+  -v /opt/docker/veilink-edge/data:/data \
+  ghcr.io/aurorax-neo/veilink:latest node \
   -master-addr panel.example.com:8843 \
   -control-server-name panel.example.com \
-  -node-id '<Client 节点 ID>' -enroll-token '<接入令牌>' \
+  -node-id '<节点 ID>' \
+  -enroll-token '<接入令牌>' \
   -state-dir /data/state
 ```
 
-两种节点若连接私有 CA 签发的 Master，将 CA 放到只读 `/config`，追加 `-control-ca /config/master-ca.pem`。该参数只影响 Master 控制面信任，不影响业务隧道证书。
+### 3. 脱机独立模式（Air-Gapped / 零控制面运行）
 
-### 首次接入后的令牌清理
-
-令牌在有效期内可重复使用，撤销或过期后失效；它可能留在 shell 历史和 `docker inspect` 中。
-
-确认首次接入成功且 `/data/state` 已保存凭据后，停止并删除原节点容器，**保留数据目录**，用去掉 `-enroll-token` 的相同命令重建，再撤销不再需要的令牌。撤销令牌不会清除 inspect 或历史中的文本残留，不要公开完整启动命令。
-
-## 协议与配置参考
-
-### 配置归属
-
-| 设置 | 配置位置 |
-| --- | --- |
-| Master 监听、数据库、deployment key、内置 HTTPS | Master 角色 flags；部分设置持久化于 SQLite |
-| 节点 Master 地址、ID、首次令牌、状态目录、控制面 TLS 信任 | Server/Client 角色 flags |
-| 隧道协议、证书 PEM、密钥、入口和映射 | Master Web |
-| Client 公共隧道模板 | 从 Server 私有配置自动派生，Client 不本地覆盖 |
-
-不接受 YAML 配置文件、`-config` 或 `VEILINK_CONFIG`。Server 证书私钥、REALITY 私钥和 VLESS decryption 材料不会进入 Client 快照。
-
-### 传输组合
-
-| 传输 | 安全要求与边界 |
-| --- | --- |
-| VLESS TCP + TLS | 校验证书及名称；可选 Encryption、Vision |
-| VLESS TCP + REALITY | 公私钥、Short ID、Server Name 匹配；可选 Encryption、Vision、ML-DSA-65 后量子验证、SpiderX/Y 伪装 |
-| VLESS TCP + plain | 必须启用 Encryption；禁止 Vision |
-| Hysteria2 | 独立 UDP/QUIC + TLS；需要证书、私钥和密码；不叠加 VLESS Encryption、REALITY、XHTTP、Vision |
-| Tsubasa | 独立 UDP 1-RTT 混合后量子隧道（支持 `obfs` 首包 `plain`/`tls` 伪装或 `quic` 域名伪装与可选 `fallback_site`、`GF(256)` FEC、可选 `max_rate`、`1–16` 连续端口与并发多路径）；共享密码鉴权（`quic` 伪装需填写伪装域名），支持与同端口 TCP 监听共存；不叠加证书 PEM、TLS、REALITY、XHTTP、VLESS Encryption、Vision |
-| XHTTP | Veilink 双端业务通道；HTTP 版本与模式须符合下表和能力矩阵 |
-
-ML-DSA-65 新配置使用独立的 32 字节种子（Base64）生成签名密钥，不能复用 REALITY 的 X25519 私钥。v0.4.2 生成的 4032 字节展开私钥经严格校验后兼容读取，升级保留原密钥身份，无需重新生成。只填写私有材料时自动派生验证公钥；同时填写公钥时必须配对。回落目标须支持 TLS 1.3，且其证书握手记录需要容纳额外的 3309 字节签名，过短的证书链可能导致握手失败。私有材料只保存在服务端，不下发客户端。关闭时清空种子和验证公钥，或使用“关闭 ML-DSA-65”后保存。TLS / REALITY 下可清空可选 VLESS Encryption；无 TLS 的 plain / HTTP 仍须保留 Encryption，不能关闭全部传输保护。
-
-TCP 映射可选择关闭 mux 或使用 `smux`、`yamux`、`h2mux`；UDP 业务使用授权 XUDP，不启用 TCP mux，也不代表原生 Hysteria2 datagram 互通。
-
-Vision 只用于 TCP + TLS/REALITY。只有独立已认证连接上的内层 TLS 1.3 满足结构和记录边界条件才可能直拷；mux、控制和 UDP 不裸传，Encryption 或无法安全识别的流保留加密回退。不宣称内核零拷贝。
-
-### XHTTP
-
-| 模式 | 行为 |
-| --- | --- |
-| `packet-up`（默认） | 分片上行，GET 流式下行 |
-| `stream-up` | 同会话流式上行与 GET 下行 |
-| `stream-one` | 单条双向请求，不使用会话 ID |
-| `auto` | 自动协商（对齐 Xray-core）：无 REALITY 时选 `packet-up`；有 REALITY 时选 `stream-one`；有 REALITY 且配置下载端点时选 `stream-up` |
-
-- 显式 HTTP/1.1 仅支持 `packet-up`。HTTP/2、HTTP/3 流模式仅支持直连 HTTPS 与 TLS 回源。
-- h2c 仅限直连 HTTP、plain 回源且启用 VLESS Encryption 的 `packet-up`；显式版本不降级。普通 HTTP 链路或回源段必须启用 Encryption；REALITY 外层保护的 XHTTP 按独立安全组合校验。
-- HTTP/3 需要 UDP 直连和端到端 QUIC/TLS。上行默认 POST，可选 PUT，前置代理须放行并禁用请求缓冲。不承诺通用 CDN 支持。
-- `host` 仅覆写业务 HTTP Host，限小写 DNS 名或 IPv4、无端口；不改变授权拨号地址或证书校验名称。反代须保留 Host。
-- 默认分片为 32768 字节、无额外间隔、逐片确认背压。随机分片、并发缓冲、padding、xmux、元数据位置和独立下行入口等高级参数见[XHTTP 能力边界](tests/deployment/xhttp-capability-matrix.md)，避免在两处重复维护字段范围。
-- 半关闭与上传确认是 Veilink 私有扩展；业务 Cookie 元数据不是 Master 的登录 Cookie。
-
-## 性能实测与基准
-
-Veilink 后端全量重构为基于 Rust Tokio 的全异步架构，以下为 Linux x86_64（Ubuntu 7.0 内核）实机真实部署与三端压测数据：
-
-### 1. 延迟与往返开销（RTT）
-
-在真实代理链路中，数据面套接字开启 `TCP_NODELAY` 并优化多路复用帧头与载荷的内存紧凑拼接（单缓冲网络下发），彻底消除 Nagle 算法与 Delayed ACK 导致的 80ms 延迟陷阱：
-
-- **直接 TCP 回环基准（直连 Target）**：平均 0.072ms（p50: 0.069ms，p99: 0.087ms）
-- **Veilink 反向隧道穿透（通过 Proxy）**：平均 0.264ms（p50: 0.256ms，p99: 0.520ms）
-- **纯隧道协议引入处理开销**：仅 **0.19ms**
-
-### 2. 吞吐能力与带宽（iperf3 测量）
-
-- **单连接吞吐**：**2.80 Gbits/sec**（~350 MB/s，5秒传输 1.63 GB）
-- **4 并发流吞吐**：**3.44 Gbits/sec**（~430 MB/s，5秒传输 2.00 GB）
-- **8 并发流吞吐**：**4.89 Gbits/sec**（~611 MB/s，5秒传输 2.85 GB）
-- **短连接性能**：50 次连续短连接仅 0.74s（平均 14.8ms/次）；10 线程并发 30 次请求仅 0.06s（60ms）
-- **大数据流完整性**：5 MB 随机二进制流 POST 上传回显，SHA-256 毫秒级完全一致
-
-### 3. 全协议矩阵三端实机性能（120 项组合 100% 通过）
-
-涵盖 24 种外层传输/安全/加密/流控组合 × 5 种映射模式（`off` / `smux` / `yamux` / `h2mux` / `udp` XUDP）共 **120 项组合**全部通过实机三端（`master` + `server` + `client`）往返校验（优化后总耗时由 31.83s 降至 **15.30s ~ 18.96s**）。单流 32 MiB 双向回显吞吐与短连接 RTT 实测如下：
-
-| 协议与传输配置 | 映射模式 | 32 MiB 单流吞吐 | 折合带宽 | 短连接 Avg RTT |
-| --- | --- | ---: | ---: | ---: |
-| `vless-tcp-tls` | `off` / `smux` / `yamux` / `h2mux` | 151.0 - 194.7 MiB/s | 1.27 - 1.63 Gbps | 0.71 - 0.90 ms |
-| `vless-tcp-tls-vision` | `off` | 157.5 - 182.0 MiB/s | 1.32 - 1.53 Gbps | 0.75 - 0.91 ms |
-| `vless-tcp-tls-pq` (ML-KEM-768) | `off` | 156.7 - 183.3 MiB/s | 1.31 - 1.54 Gbps | 0.80 - 1.01 ms |
-| `vless-tcp-reality` / `vision` / `mldsa65` | `off` | 118.5 - 164.9 MiB/s | 0.99 - 1.38 Gbps | 0.72 - 0.98 ms |
-| `vless-tcp-plain-enc` (X25519) | `off` | 154.1 - 216.8 MiB/s | 1.29 - 1.82 Gbps | 0.76 - 0.90 ms |
-| `hysteria2` (QUIC) | `off` / `smux` | 75.2 - 87.8 MiB/s | 0.63 - 0.74 Gbps | 0.79 - 0.94 ms |
-| `xhttp-https` (`packet-up` / `stream-one` / `stream-up` / `auto`) | `off` | 130.5 - 177.3 MiB/s | 1.09 - 1.49 Gbps | 0.78 - 0.97 ms |
-| `xhttp-reality-auto` | `off` | 117.7 - 138.0 MiB/s | 0.99 - 1.16 Gbps | 0.77 - 0.94 ms |
-| `xhttp-http-auto` | `off` | 167.1 - 199.3 MiB/s | 1.40 - 1.67 Gbps | 0.81 - 0.96 ms |
-
-### 4. 内存与资源消耗（高并发与 4.89 Gbps 压测下）
-
-- **Master 控制面进程常驻内存（RSS）**：约 11.9 MB
-- **Server 隧道接入节点进程常驻内存（RSS）**：约 12.6 MB
-- **Client 隧道反向客户端进程常驻内存（RSS）**：约 10.6 MB
-- **长稳表现**：高带宽传输数十 GB 数据流后，内存始终稳定在 10~13 MB 区间，无句柄或流对象泄漏。
-
-## 日常运维
-
-### 备份
-
-从源码仓库根目录执行 [备份工具](tools/backup-master.sh)，需要宿主机 Python 3，以及读取源目录、保留数字 UID/GID 的权限。该工具只支持离线备份，目标必须是**尚不存在的新目录**，父目录须存在。
-
-Master 数据库、deployment key 和内置节点状态须成套保存：
+若目标环境无法访问 Master（或希望数据面节点在物理隔离环境中零控制面运行）：在控制台将节点模式设为「脱机独立」，配置好全部关联路由后点击「导出脱机配置」，将导出的 `offline-state.json` 挂载进节点即可独立运行：
 
 ```sh
+veilink node \
+  -master-addr 'offline' \
+  -node-id '<节点 ID>' \
+  -state-dir '/var/lib/veilink' \
+  -offline-state '/etc/veilink/offline-state.json'
+```
+
+### 4. 首次注册后的令牌安全清理
+
+节点首次使用 `-enroll-token` 连接 Master 成功后，会将独立长期节点凭据持久化至 `/data/state`。由于命令行参数会残留在 shell 历史与 `docker inspect` 中，生产环境建议在确认节点上线后：**保留 `/opt/docker/.../data` 目录**，删除容器并用去掉 `-enroll-token` 的命令重建，随后在控制台撤销接入令牌。
+
+---
+
+## 抗审查协议栈与 CLI 参考
+
+### 1. 传输协议与安全组合矩阵
+
+单台对等节点最多可同时启用 **8 路入站协议栈**（支持 TCP 与 UDP 共享同一端口号，例如 `REALITY TCP :443` + `Hysteria2 UDP :443` 或 `Tsubasa UDP :443–446`）。所有服务端私钥（TLS 私钥、REALITY 私钥、ML-DSA-65 种子、VLESS 解密材料）**仅保存在该入站节点快照中**，绝不下发至拨号对端。
+
+| 协议栈 | 底层承载 | 核心特性与安全边界 |
+| :--- | :--- | :--- |
+| **VLESS + REALITY** | TCP | X25519 + ShortID 隐式认证与真实目标站回落；支持叠加 **Vision**（无锁 TLS 1.3 直通拼接）、**ML-DSA-65** 后量子证书扩展签名、**VLESS PQ-Encryption** 与 SpiderX/Y |
+| **VLESS + TLS 1.3** | TCP | 标准 X.509 SAN 证书校验（客户端侧使用纯 Rust 浏览器指纹 TLS + Brotli `0x001b` 证书压缩）；可选叠加 **Vision** 与 **VLESS PQ-Encryption** |
+| **VLESS + Plain** | TCP | 无外层 TLS，**强制要求启用 VLESS Encryption**（推荐 `mlkem768x25519plus`）；禁止启用 Vision |
+| **XHTTP** | TCP / QUIC | 支持 `packet-up`、`stream-up`、`stream-one`、`auto` 及上下行双入口分离；覆盖 `HTTP/1.1`、`HTTP/2`（定制 Chromium `m,a,s,p` 伪头顺序与 `PRIORITY`）与 `HTTP/3`（Chrome 158 PQ+ECH QUIC），详参 [XHTTP 能力边界](backend/tests/deployment/xhttp-capability-matrix.md) |
+| **Hysteria2** | UDP (QUIC) | 纯 Rust Chrome 158 PQ+ECH QUIC v1 Initial 指纹，HMAC-SHA256 绑定级 `/auth` 鉴权，支持 `TunnelBbr` / `TunnelBrutal` 拥塞控制、Salamander BLAKE2b 包混淆与**原生不可靠 QUIC Datagram 零队头阻塞 UDP 转发** |
+| **Tsubasa v2** | UDP (`1–16` 端口) | 1-RTT `Argon2id + HKDF + X25519 + ML-KEM-768` 混合后量子隧道；支持 `quic`（`1250B` Initial + DNS `ProbeRelay` `<= 3x` 防放大回落）与 `obfs`（`plain`/`tls` + 1-flight Cauchy KEM 升级），内置 SIMD `GF(256)` 滑窗 FEC、多路径轮转、黑洞分片自动规避与**原生 Datagram UDP 转发** |
+
+- **连接池（Pool `1–32`）与多路复用**：TCP 路由在 `VLESS` 上可选关闭 Mux（独立连接/热备池）或启用 `smux` / `yamux` / `h2mux`；`Hysteria2` 与 `Tsubasa v2` 原生内置多流无队头阻塞复用。
+- **跨协议 UDP 自动桥接**：在多跳异构路由（如 `Peer A ──REALITY──> Peer B ──Hysteria2──> Peer C <──Tsubasa── Peer D`）中，节点自动在 `XUDP` 流帧与原生 `QUIC / Tsubasa Datagram` 之间完成无损协议转换。
+
+### 2. CLI 子命令与参数速查
+
+Veilink **不使用任何本地 YAML/TOML 业务配置文件**（拒绝 `-config` / `VEILINK_CONFIG`），所有隧道与路由策略均由 Master 集中签发。
+
+<details>
+<summary><b>展开查看完整 CLI 子命令与 Flags 参数表（<code>master</code> / <code>node</code> / <code>admin</code> / <code>keys</code> / 密钥工具）</b></summary>
+
+#### `veilink master [flags]`
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `-listen-addr` | `127.0.0.1:2545` | Web 控制台、管理 API 与节点控制面监听地址（持久化至 SQLite） |
+| `-scheme` | `http` | 监听协议：`http`（h2c/HTTP1.1）或 `https`（内置 TLS） |
+| `-cert-file` / `-key-file` | 空 | `-scheme https` 时的服务端证书与私钥 PEM 路径 |
+| `-database` | `/data/veilink.db` | SQLite 主数据库路径 |
+| `-deployment-key` | `/data/veilink.key` | 主控数据库敏感凭据（AES-256-GCM）密封主密钥路径 |
+| `-state-dir` | `/data/state` | 内置对等节点的默认运行状态目录 |
+| `-control-server-name` | 空 | 内置节点校验 Master HTTPS 证书时使用的 SNI / SAN 名称 |
+| `-control-ca` | 空 | 内置节点信任的私有 Master 控制面根证书 PEM 路径 |
+| `-embedded-server-enabled` | `true` | 是否启用 Master 同进程内置对等节点（默认名称 `default`，首次默认端口 `8444`） |
+| `-embedded-server-name` | `default` | 首次初始化时内置对等节点的显示名称 |
+| `-embedded-server-address` | 空 | 首次初始化时内置对等节点的默认对外连接地址 |
+| `-embedded-server-port` | `0`（自动 `8444`） | 首次初始化时内置对等节点的默认隧道端口 |
+| `-embedded-server-state-dir` | 空（继承 `-state-dir`） | 内置对等节点独立状态目录 |
+
+#### `veilink node [flags]`（兼容别名：`veilink server` / `veilink client`）
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `-master-addr` | 必填 | Master 控制面 `host:port`（脱机独立模式固定填 `offline`） |
+| `-node-id` | 必填 | Web 控制台生成的节点唯一 ID |
+| `-enroll-token` | 空 | 首次接入注册令牌（凭据落盘后可移除） |
+| `-state-dir` | `/data/state` | 节点长期凭据与最后成功快照缓存目录 |
+| `-control-server-name` | 空 | 开启控制面 HTTPS：指定校验 Master 证书的域名（留空则使用 HTTP 控制面） |
+| `-control-ca` | 空 | Master 使用私有 CA 时指定的控制面根证书 PEM（仅作用于控制面，不影响业务隧道） |
+| `-offline-state` | 空 | 脱机独立模式（或离线冷启动引导）快照文件路径或 Base64URL 字符串（同 `-bootstrap-state`） |
+
+#### 运维与离线密钥生成子命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `veilink admin show-install-secret` | 读取未完成首次安装实例的一次性 `Install Secret` |
+| `veilink admin reset-password [-email ...] [-password ...]` | 重置唯一管理员密码（可选更新邮箱），并立即吊销所有既有登录会话 |
+| `veilink keys list \| create [name] \| revoke <id>` | 管理供自动化脚本调用管理 API 的编程式 `Bearer` API Key |
+| `veilink x25519` / `veilink mldsa65` / `veilink vlessenc` | 离线生成 REALITY X25519 密钥对、ML-DSA-65 种子与公钥、VLESS 后量子加密配置对 |
+| `veilink version` | 输出二进制编译版本号与 Git Commit 摘要 |
+
+</details>
+
+---
+
+## 实机性能基准
+
+以下数据在 Linux `x86_64` 实机（`Linux 7.0.0-48-generic`，24 vCPU Intel Xeon E5-2678 v3，静态 `x86_64-unknown-linux-musl` `--release --locked` LTO 单二进制）上采用独立多进程（`veilink master` + 2~4 个 `veilink node` 进程）与逐字节校验 C 压测器严格**串行**实测（全量 33 组常规组合 + 8 组弱网有损组合 `0` 字节错误通过）：
+
+- **同机裸 TCP / UDP 直连物理基线**：单流 TCP `4,573.9 Mbps` · 8 流 TCP `36,691.0 Mbps` · `64B` RTT `p50 64.1 µs` · 无损 UDP `713.2 Mbps`
+
+### 1. 代表性单跳与多跳拓扑实测吞吐、延迟与内存开销
+
+| 拓扑架构 | 链路协议组合 | 节点进程数 | TCP 单流 | TCP 8 并发流 | 8 流每核效率 | `64B` RTT `p50` | 无损 UDP 吞吐 | 集群总稳态内存 |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **单跳正向真转发** | `VLESS + REALITY (raw)` | 2 | **2.37 Gbps** | **13.83 Gbps** | 1.14 Gbps/core | 246.1 µs | 192.5 Mbps (`XUDP`) | 25.0 MiB |
+| **单跳反向穿透** | `VLESS + REALITY (raw)` | 2 | **2.28 Gbps** | **13.52 Gbps** | 1.13 Gbps/core | 225.1 µs | 579.7 Mbps (`XUDP`) | 25.4 MiB |
+| **单跳正向 0-RTT 直通** | `VLESS + TLS 1.3 + Vision` | 2 | **2.50 Gbps** | **14.19 Gbps** | **1.20 Gbps/core** | **214.3 µs** | — | 25.3 MiB |
+| **单跳正向后量子加密** | `VLESS PQ-Enc (mlkem768 xorpub)` | 2 | **2.48 Gbps** | **14.45 Gbps** | 1.17 Gbps/core | 224.9 µs | — | 25.5 MiB |
+| **单跳正向 / 反向** | `XHTTP (H2 + REALITY stream-one)` | 2 | 0.87–1.09 Gbps | **2.82–3.61 Gbps** | 400–478 Mbps/core | 237.6 µs | — | 38.4 MiB |
+| **单跳正向 QUIC** | `Hysteria2 (Chrome 158 + Brutal 1G)` | 2 | 773.8 Mbps | **1.00 Gbps** | 273.9 Mbps/core | 295.3 µs | **199.7 Mbps** (`Dgram`) | 30.1 MiB |
+| **单跳正向抗劣化 UDP** | `Tsubasa v2 (quic, GF256 FEC=on)` | 2 | 411.3 Mbps | 358.8 Mbps | 60.1 Mbps/core | 279.7 µs | **233.2 Mbps** (`Dgram`) | 26.1 MiB\* |
+| **双跳无落地链式正向** | `A ──REALITY──> B ──REALITY──> C` | 3 | **1.91 Gbps** | **9.32 Gbps** | 663.1 Mbps/core | 312.3 µs | 150.4 Mbps (`XUDP`) | 38.7 MiB |
+| **双跳无落地链式正向** | `A ──PQ-Enc──> B ──PQ-Enc──> C` | 3 | **1.93 Gbps** | **9.84 Gbps** | 698.9 Mbps/core | 317.6 µs | — | 39.2 MiB |
+| **双跳异构链式正向** | `A ──REALITY──> B ──Hysteria2──> C` | 3 | 696.5 Mbps | 756.6 Mbps | 185.0 Mbps/core | 356.1 µs | **161.0 Mbps** (`混合`) | 42.4 MiB |
+| **双 NAT 无公网桥接** | `A ──REALITY──> B <──REALITY── C` | 3 | 652.2 Mbps | **4.14 Gbps** | 410.7 Mbps/core | 318.5 µs | 184.5 Mbps (`XUDP`) | 44.1 MiB |
+| **三跳四节点异构中转** | `A ──REALITY──> B ──Hy2──> C <──Tsubasa── D` | **4** | **388.9 Mbps** | **345.4 Mbps** | 46.7 Mbps/core | 485.3 µs | **153.7 Mbps** (`3跳混合`) | **58.4 MiB** |
+
+> \*注：`Tsubasa v2` 在首次密钥派生阶段会按设计申请每节点 `64 MiB` 的一次性 `Argon2id` KDF 硬化内存，派生完成后立即释放，双节点稳态常驻内存合计仅 `26.1 MiB`（单节点 `~13 MiB`）。
+
+### 2. 恶劣跨境弱网有损实测（`tc netem` `30ms RTT + 5%` 双向随机丢包）
+
+在底层 UDP 链路上注入双向各 `15ms` 延迟与 `5%` 随机丢包（单跳往返复合路径丢包率 `~9.75%`，双跳 4 段有损链路复合丢包率 `~18.55%`）：
+
+| 拓扑与协议组合 | 理论复合路径丢包 | 单流 TCP 实测有效吞吐 | `20 Mbps` 实时 UDP 实到速率 | 端到端 UDP 残余丢包率 |
+| :--- | :---: | ---: | ---: | ---: |
+| 单跳正向 `Hysteria2 (TunnelBbr)` | `9.75%` | **183.1 Mbps** | 17.53 Mbps | `12.46%` |
+| 单跳反向 `Hysteria2 (TunnelBbr)` | `9.75%` | **176.8 Mbps** | 18.05 Mbps | `9.85%` |
+| 单跳正向 `Tsubasa v2 (quic, GF256 FEC=on)` | `9.75%` | **159.8 Mbps** | **19.66 Mbps** | **`1.84%`（FEC 消除 >80% 丢包）** |
+| 双跳链式 `Hysteria2 -> Hysteria2` | `18.55%` | **97.4 Mbps** | 16.18 Mbps | `19.20%` |
+| 双跳链式 `Tsubasa -> Tsubasa (FEC=on)` | `18.55%` | **113.1 Mbps** | **19.27 Mbps** | **`3.76%`（逐跳 FEC 压降 5 倍）** |
+| 双 NAT 桥接 `Hysteria2 -> B <- Tsubasa (FEC=on)` | `18.55%` | **99.0 Mbps** | **17.73 Mbps** | `11.47%` |
+
+---
+
+## 生产运维与升级
+
+### 1. 状态信号语义与映射带宽限速
+
+| 观测信号 | 代表的确切含义 | **不代表**的含义 |
+| :--- | :--- | :--- |
+| Master `/healthz` 返回 `200` | 管理进程与 SQLite 响应正常 | 数据面隧道已连通或目标服务可达 |
+| 节点容器 Docker `healthy` | 容器内 `veilink node`（或 `server`/`client`）PID 1 存活 | 节点已完成控制面认证或配置应用成功 |
+| 配置状态「已同步」 | 节点已确认应用最新期望修订（`applied == desired`） | 远端目标业务端口本身无故障 |
+| 路由链路「已连通」 | 该跳两端对等节点隧道握手/会话池已就绪（脱机跳为已导出最新修订） | 已完成端到端应用层业务探针校验 |
+
+- **映射带宽限速（令牌桶双向独立限速）**：Web 表单「带宽上限（Mbps）」支持 `0`（不限速）或 `0.001–100000`（API 字段 `bandwidth_limit` 支持 `1Kbps–100Gbps`）；同一路由的所有连接与 Pool 通道共享该限额，修改后实时热生效、不断开存量连接。仅统计业务净荷（不含外层 TLS/QUIC/FEC 开销）。
+- **空闲保活**：业务 TCP 连接默认启用 OS TCP Keepalive（空闲 `60s`、探测间隔 `60s`、重试 `3` 次），握手与单次阻塞写保护期限为 `15s`（不影响长连接空闲存活寿命）。
+
+### 2. 离线成套备份与隔离恢复
+
+使用仓库提供的零依赖校验备份脚本 [tools/backup-master.sh](tools/backup-master.sh)（需宿主机 Python 3；**必须先停机离线备份**，目标路径必须是尚不存在的新目录，Master 数据库、`veilink.key` 与内置节点 `state` 必须成套保存）：
+
+```sh
+# 备份 Master
 docker stop veilink-master
 mkdir -p /opt/docker/veilink-master/backups
 tools/backup-master.sh backup master \
   /opt/docker/veilink-master/data \
   /opt/docker/veilink-master/backups/$(date +%Y%m%d-%H%M%S)
 docker start veilink-master
-```
 
-检查工具退出状态与 `backup complete` 输出；失败的目录不可作为有效备份。备份含凭据，限制读取权限并加密存放。修改过数据库文件名或将状态放到 `/data` 外时，先确认工具要求与完整备份范围，不能直接套用默认示例。
-
-独立节点同样先停机，在对应节点主机执行：
-
-```sh
-docker stop veilink-server
-mkdir -p /opt/docker/veilink-server/backups
+# 备份独立对等节点
+docker stop veilink-node
+mkdir -p /opt/docker/veilink-node/backups
 tools/backup-master.sh backup node \
-  /opt/docker/veilink-server/data \
-  /opt/docker/veilink-server/backups/$(date +%Y%m%d-%H%M%S)
-docker start veilink-server
+  /opt/docker/veilink-node/data \
+  /opt/docker/veilink-node/backups/$(date +%Y%m%d-%H%M%S)
+docker start veilink-node
 ```
 
-Client 备份将路径及容器名中的 `veilink-server` 替换为 `veilink-client`。
-
-### 恢复
-
-工具会校验 `manifest.json` 与备份文件内容。恢复到尚不存在的新目录，**不要覆盖生产目录**；将示例时间戳替换为实际备份目录名：
+恢复时校验 `manifest.json` 与 SHA-256 清单，恢复至**全新的隔离目录**验证无误后再切换挂载（严禁新旧两个 Master 同时对同一套节点提供写服务）：
 
 ```sh
 tools/backup-master.sh restore master \
-  /opt/docker/veilink-master/backups/20260930-120000 \
+  /opt/docker/veilink-master/backups/20261231-010000 \
   /opt/docker/veilink-master/recovery-data
 ```
 
-先在隔离环境验证登录、节点身份、上报和业务探针，再切换正式挂载。保留原数据副本，禁止旧、新 Master 同时提供写服务。已知已发布 schema 自动备份后迁移；未知 schema 不自动迁移或删库，任何数据删除都须先备份并得到明确授权。
+### 3. 从 `v0.8.x` 平滑滚动升级至 `v0.9.0`
 
-### 管理员维护与自动化凭据 CLI
+- **完全支持「先升 Master、后逐台滚动升节点」**：
+  - Master 升级至 `v0.9.0` 后，尚未升级的 `v0.8.x` `server` / `client` 节点拉取配置时会自动收到严格向后兼容的 `v0.8` 投影快照（保留既有单跳反向穿透业务零中断）；
+  - 当旧节点原地替换镜像为 `v0.9.0`（即使保持原有 `server` 或 `client` 启动子命令无需改脚本），首次连入 Master 通过凭据认证后会自动提权为完整对等节点能力（`peer_capable`），立即解锁**正向真转发、多跳链式中转、双 NAT 桥接与实时主机遥测**；
+  - 既有 `v0.8` 脱机节点在未绑定 `0.9` 新路由前继续导出 `v0.8` 兼容快照；一旦将其加入任何正向或多跳路由并重新导出，系统将自动升级为 `v0.9` `veilink node` 对等快照。
 
-管理员日常通过 Web 控制台使用邮箱与密码登录；运维应急恢复在宿主机执行：
+<details>
+<summary><b>查看早期历史版本（<code>v0.4.x</code> / <code>v0.5.x</code> / <code>v0.7.x</code>）跨代升级说明</b></summary>
 
-```sh
-# 查看未初始化实例的一次性安装安全令牌
-docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
+- **从 `v0.7.x` 升级至 `v0.8.0+`**：`Hysteria2` 在 `v0.8.0` 起将网关密码通过 HMAC-SHA256 绑定进 `/auth` 握手头以支持即时密码轮换吊销，使用 `Hysteria2` 的两端节点需同步升至 `>= v0.8.0`。
+- **从 `v0.4.23` 及更早版本升级至 `v0.5.0+`**：节点、映射与长期凭据 100% 无损保留；Web 登录升级为唯一管理员邮箱 + 密码，升级启动后执行 `docker exec veilink-master /usr/local/bin/veilink admin show-install-secret` 获取一次性安全令牌完成管理员认领即可。
+- **从 `v0.4.13`（早期 Go 版）升级至 Rust 版（`v0.4.14+`）**：SQLite Schema v1–v6 自动备份并事务迁移，`veilink.key`（AES-256-GCM）与节点 `state.json` 完全兼容；因控制面已由 gRPC 迁移至纯 HTTP `/api/control/*`，请将 Master 与节点二进制一并升级（Nginx 反代中旧的 `grpc_pass` 段落可直接移除）。
 
-# 重置唯一管理员密码（同时立即吊销全部既有登录会话）
-docker exec veilink-master /usr/local/bin/veilink admin reset-password
-```
+</details>
 
-使用自定义数据库路径时补充 `-database`、`-deployment-key` 参数。编程式 API Key CLI（`veilink keys list|create|revoke`）保留向下兼容供脚本自动化使用。
-
-### 升级与回滚
-
-1. 记录当前镜像版本和运行参数，敏感令牌不要写入公开日志。
-2. 停机备份 Master 数据和独立节点状态，确认备份有效。
-3. 拉取目标版本镜像，保留数据挂载，以原有角色和 flags 重建容器。
-4. 检查日志、健康接口、节点应用状态及实际业务请求。
-5. 回滚前备份当前状态，确认旧版本兼容性；不兼容时用匹配旧版本的成套备份在新目录验证，不直接覆盖数据库。
-
-**从 `v0.4.23` 及更早版本升级至 `v0.5.0+`**：
-
-- **节点、映射与隧道凭证 100% 无损保留**：原有 `veilink.db` 中的全部节点、连接入口、端口映射、审计日志与各节点 `state.json` 长期凭证完全兼容，升级无需重新接入节点。
-- **首次管理员认领（防访客抢注）**：`v0.5.0` 起 Web 控制台登录升级为**唯一管理员邮箱 + 密码**。旧实例升级重启后会自动生成 `/data/.install_secret`（可执行 `docker exec veilink-master /usr/local/bin/veilink admin show-install-secret` 读取），打开 Web 按引导输入该令牌注册管理员邮箱与密码即可锁定安装入口。
-
-**从 `v0.4.13` 及更早 Go 版本无痛升级至 Rust 版（`v0.4.14+`）**：
-
-- **数据与永久凭证 100% 兼容**：Master 的 `veilink.db`（Schema v1~v6 自动迁移）、`master.key`（AES-256-GCM 密文格式一致）、各 Server/Client 的 `state.json`（永久节点凭证与快照）、CLI 启动参数及 Docker `/data` 挂载目录均无需改动，升级后节点直接复用既有永久凭证自动重连，无需重新签发令牌或重建映射。
-- **三端同步更新**：因控制面已从 gRPC 升级为纯 HTTP（`/api/control/*`），升级时请将 **Master、Server、Client 三端镜像或单二进制一并替换**。若只升级一端，未升级节点会因协议差异进入退避重试（不会误删本地永久凭证），待三端全部更新后即刻恢复。
-- **Nginx 反代无需额外改动**：新版控制面直接复用现有的 `location / { proxy_pass ...; }`；旧 Nginx 配置中针对 `/veilink.control.v1.Control/` 的 `grpc_pass` 段落不再需要，可在升级后移除。
-
-**从更早期（用户名密码）版本升级**：执行 `docker exec veilink-master /usr/local/bin/veilink keys list`。存在旧 `admin` 表且还没有 API Key 时，命令生成 `migrated-admin` 并只在这次输出里显示明文；输出失败则回滚，不会留下无人知道的 Key。旧用户名密码即刻失效。老 `/api/*` 路径自动重定向到 `/api/v1/*`（`GET/HEAD` 为 301，其余方法为 308 保留方法与请求体）。数据（节点、映射、配置）完整保留。
+---
 
 ## 故障排查
 
-按“容器 → 控制面 → 配置应用 → 业务目标”的顺序检查，不以删库或关闭校验代替排障。
+请按 **「容器存活 → 控制面连通 → 快照修订同步 → 目标服务可达」** 顺序逐层定位，切勿以删库或关闭证书校验代替排障：
 
-| 现象 | 优先检查 |
-| --- | --- |
-| 镜像拉取 `DENIED: invalid token` | GHCR 或镜像代理的鉴权、路径；这不是 Veilink 启动错误 |
-| 容器返回 ID 后退出 | `docker ps -a` 和容器日志；角色是否写在 flags 前、目录权限、端口占用 |
-| 内置 Server 与 Master 端口冲突 | 用另一个 Master 端口启动，再到 Web 调整内置节点；不要删库 |
-| `flag provided but not defined` | 使用当前角色 `--help`；没有 `-embedded-server-server-name` 或 `-config` |
-| 远端无法访问 `127.0.0.1:2545` | 该地址仅本机可达；使用反代或受限内网监听 |
-| 反代连接超时或长轮询中断 | 检查 nginx `proxy_pass`、`proxy_http_version 1.1` 与 `proxy_read_timeout` |
-| 登录或会话返回 401 | 核对管理员邮箱与密码；若忘记密码执行 `veilink admin reset-password`；反代部署确认保留了 `Host` 头 |
-| 节点未上报 | 节点日志、Master 地址、证书名称/CA、端口、节点 ID、令牌和状态目录 |
-| 配置待应用或应用失败 | 对比期望/已应用修订，查看节点错误；刷新请求不是成功确认 |
-| 配置已应用但业务失败 | Server 业务端口、Client 容器目标可达性、TCP/UDP 协议、防火墙/NAT、目标认证 |
+| 常见现象 | 排查要点与解决方案 |
+| :--- | :--- |
+| 容器启动返回 ID 后立即退出 | 执行 `docker logs veilink-master`（或节点容器）；确认角色子命令（`master` / `node`）写在所有 `-flag` 之前，检查监听端口是否被宿主机占用 |
+| 远端浏览器打不开 `:2545` | Master 默认仅绑定 `127.0.0.1:2545`；跨机访问请配置 Nginx HTTPS 反代或修改 `-listen-addr` |
+| Web 实时状态不更新或节点频繁重连 | 检查 Nginx 反代是否漏配 `proxy_buffering off;`、`proxy_http_version 1.1;` 或 `proxy_read_timeout 60s;` |
+| 登录成功但保存配置报 `401 / 403` | 服务端对 Cookie 写操作强制执行 CSRF 源校验；确认 Nginx 保留了 `proxy_set_header Host $host:$server_port;` 与 `X-Forwarded-Proto $scheme;` |
+| 路由提示「需升级节点（`upgrade_required`）」 | 该路由使用了 `v0.9.0` 正向转发或多跳中转特性，但路径上存在仍运行 `v0.8.x` 旧二进制的在线节点；升级该节点镜像后自动解除 |
+| 路由「已同步 / 已连通」但业务不通 | ① 检查入口节点防火墙是否放行映射监听端口（TCP/UDP）；② 若出口节点运行在 Docker Bridge 模式，确认目标地址不是填了容器自身的 `127.0.0.1`；③ 核对目标服务协议（TCP vs UDP）与自身访问控制 |
 
-常用诊断命令（按角色选择已存在的容器）：
-
-```sh
-docker logs --tail=200 veilink-master
-docker logs --tail=200 veilink-server
-docker logs --tail=200 veilink-client
-docker exec veilink-master /usr/local/bin/veilink version
-docker exec veilink-master /usr/local/bin/veilink master --help
-```
-
-反馈问题时提供版本、角色、传输方式、脱敏配置、复现步骤与相关日志。不要附上接入令牌、会话 Cookie、私钥或数据库。
+---
 
 ## 开发与验证
 
-### 项目结构
+### 仓库目录结构
 
-| 路径 | 内容 |
-| --- | --- |
-| `backend/src/main.rs`、`backend/src/cli.rs`、`backend/src/config.rs` | 统一命令入口与角色参数 |
-| `backend/src/master.rs`、`backend/src/control.rs`、`backend/src/node.rs` | 管理服务、纯 HTTP 控制面与节点配置应用 |
-| `backend/src/auth.rs`、`backend/src/store.rs`、`backend/src/httpapi.rs` | 管理员认证与安装锁、配置持久化、控制面路由与 Web API |
-| `backend/src/tunnel/mod.rs` | 隧道、协议协商与数据传输 |
-| `frontend` | 唯一 Web 控制台，React 19 + TypeScript + Vite |
-| `backend/tests/integration`、`backend/tests/deployment` | 集成与部署测试 |
-| `frontend/tests/acceptance` | 历史 Web 验收记录和截图 |
-| `tools` | 离线备份及节点验证工具 |
+| 路径 | 职责说明 |
+| :--- | :--- |
+| `backend/src/main.rs`、`cli.rs`、`config.rs` | 统一单二进制 CLI 入口、`master / node / server / client / admin / keys` 参数解析 |
+| `backend/src/master.rs`、`control.rs`、`node.rs` | Master 服务生命周期、纯 HTTP 长轮询控制面、对等节点运行时与离线引导 |
+| `backend/src/auth.rs`、`store.rs`、`httpapi.rs` | 防抢注安装锁、SQLite 状态机与多跳绑定拓扑生成、`v0.8` 兼容投影、REST + SSE API |
+| `backend/src/sysmetrics.rs` | 跨平台（Linux / macOS）轻量级主机配置采集与观察者门控实时负载/网速遥测 |
+| `backend/src/tunnel/mod.rs`、`peer_route.rs` | 统一对等隧道引擎、`PeerRouteHeader` 多跳路由封装、拓扑白名单鉴权与 `UdpFlowRegistry` |
+| `backend/src/tunnel/reality*.rs`、`vision.rs`、`vless_enc.rs` | REALITY TLS 1.3、ML-DSA-65、无锁 Vision 拼接与 VLESS 后量子内层加密 |
+| `backend/src/tunnel/quic_parrot.rs`、`quic_cc.rs`、`hysteria2.rs` | 纯 Rust Chrome 158 PQ+ECH QUIC TLS 引擎、`TunnelBbr / Brutal` 与 Hysteria2 协议栈 |
+| `backend/src/tunnel/xhttp.rs`、`backend/vendor/h2` | XHTTP H1/H2/H3 传输引擎及 Chromium 伪头顺序（`m,a,s,p`）与 `PRIORITY` 定制 `h2` 补丁 |
+| `backend/src/tunnel/tsubasa/` | 原生纯 Rust `Tsubasa v2` 协议栈（`crypto`、`fec` SIMD、`mimic_quic`、`obfs`、`path`、`stream`、`session`） |
+| `frontend/` | React 19 + TypeScript + Vite 6 单页控制台（构建后同步至 `backend/internal/webui/dist/` 内嵌） |
+| `tools/`、`scripts/` | 离线成套备份恢复工具（`backup-master.sh`）、部署引导脚本 |
 
-Rust 依赖与版本以 [backend/Cargo.toml](backend/Cargo.toml) 为准；前端构建使用 Node.js 22 和 npm 锁文件。`npm run build` 输出到 `frontend/dist/`，发布与 Docker 构建在编译 Rust 前将其同步到 `backend/internal/webui/dist/` 并通过 `rust-embed` 内嵌进单二进制，仅 Master 提供 Web。
+### 本地构建与全量验证
 
-### 映射限速与连接检测
-
-- Web 的“带宽上限（Mbps）”只填数字，例如 `48`；`0` 或留空表示不限速，支持最多六位小数，非零范围为 `0.001` 至 `100000`。API 的 `bandwidth_limit` 保留单位字符串，例如 `48Mbps`；`0`、`0Mbps` 或空字符串表示不限速，非零支持十进制 `Kbps`、`Mbps`、`Gbps`，范围 `1Kbps` 至 `100Gbps`。
-- 同一映射的所有连接、Pool 通道共享限额，两个方向各自独立限速。只计算业务负载，不包含 TCP/TLS/mux/XHTTP 等协议开销；50Mbps 链路可先试 48Mbps，若开销或共享流量较大应继续降低。
-- TCP 采用令牌桶等待和有界读取，将背压传回源端；UDP 不具备可靠背压，保留有界队列，过载仍可能丢包。限速不能保证消除所有 RST，也不能让持续 60Mbps 的视频在 50Mbps 链路上流畅播放。
-- 修改或清空限速实时应用，不主动断开现有业务连接。映射标识纳入私有隧道授权头，Master、Server、Client 必须一起升级，不能混用升级前后的数据面版本。
-- TCP 拨号及监听启用 keepalive：空闲 60 秒、探测间隔 60 秒、3 次未响应后由操作系统关闭。它检测空闲半开连接，不替代繁忙连接的 TCP 重传超时；重连不会恢复已断开的业务 TCP 会话。
-- 15 秒期限用于握手或单次阻塞写入，不应成为业务连接寿命。XHTTP 在每次写入并刷新后清除响应写期限，空闲时不再因遗留期限被断开；协议心跳、空闲回收和异常写入超时仍保留。
-
-### 检查命令
-
-以下是维护者验收命令，不代表本次文档更新已执行这些检查：
+构建环境要求：**Rust Stable (`>= 1.88`)** 与 **Node.js `22+`**。
 
 ```sh
-cd backend && cargo test --locked
-cd backend && cargo build --release --locked
+# 1. 前端单元测试、类型检查、生产打包并同步至后端内嵌目录
 (
   cd frontend &&
   npm ci &&
-  node --test tests/*.mjs &&
-  npm run typecheck &&
+  npm test &&
   npm run build
 )
+rm -rf backend/internal/webui/dist/*
+cp -R frontend/dist/. backend/internal/webui/dist/
+
+# 2. 后端严格 Clippy 静态检查、全套单元测试与 Release 单二进制构建
+(
+  cd backend &&
+  cargo clippy --locked --all-targets -- -D warnings &&
+  cargo test --locked &&
+  cargo build --release --locked
+)
+
+# 3. 格式与空白检查
 git diff --check
 ```
 
-此外需构建一次统一镜像，分别检查 Master、Server、Client 的镜像内容、启动和健康状态；节点 `healthy` 只表示进程存活，业务验收仍需授权节点和实际目标请求。不要提交生成的 `bin/`、`html/`、密钥、数据库或部署 env 文件。
+补充工程与历史验证文档：
 
-### 能力与验证材料
+- [隧道协议矩阵与多跳覆盖说明](backend/tests/deployment/protocol-matrix.md)
+- [XHTTP 能力边界与字段规范](backend/tests/deployment/xhttp-capability-matrix.md)
+- [本地性能测试夹具与历史演进记录](backend/tests/perf/README.md)
 
-- [协议矩阵](backend/tests/deployment/protocol-matrix.md)：组合、授权和往返覆盖范围。
-- [XHTTP 能力边界](backend/tests/deployment/xhttp-capability-matrix.md)：字段、模式与限制。
-- [XHTTP 验证记录](backend/tests/deployment/xhttp.md)：对应阶段的执行证据。
-- [统一镜像验收记录](frontend/tests/acceptance/unified-image-acceptance.md)：历史镜像与三角色验证。
-
-`backend/tests/` 与 `frontend/tests/` 下的执行结果只对应记录中的版本和环境，不是当前版本的生产认证。真实多主机 WAN/NAT、24–72 小时长稳、生产 CA 生命周期和供应链签名仍需目标环境验收。
+---
 
 ## 许可证与第三方组件
 
-Veilink 原创代码和文档（另有声明者除外）采用 [PolyForm-Noncommercial-1.0.0](LICENSE)（非商业用途许可），授权及必备 `Required Notice:` 声明见 [NOTICE](NOTICE)。
+Veilink 原创代码与文档（另有声明者除外）采用 **[PolyForm-Noncommercial-1.0.0](LICENSE)**（PolyForm Noncommercial License 1.0.0，非商业用途许可）授权；分发源码、可执行二进制或容器镜像时须保留完整许可文本及 [NOTICE](NOTICE) 中的全部 `Required Notice:` 声明。
 
-第三方组件保留各自许可。依赖版本、未修改 `MPL-2.0` 组件（`webpki-roots`）的 Larger Work 合规说明、上游 `AFK-in-RL/tsubasa` 归属及分发义务见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+第三方开源组件保留各自原有版权与许可证。直接依赖许可核查、未修改 `MPL-2.0` 组件（`webpki-roots`）的 Larger Work 合规说明、定制 `backend/vendor/h2`（`MIT`）补丁说明及上游 `AFK-in-RL/tsubasa` 署名归属详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。

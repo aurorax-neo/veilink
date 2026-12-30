@@ -8,10 +8,43 @@ Release。
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+### Unified Equal Peer Nodes & Forward / Multi-Hop Transit
+
+- **统一对等节点架构（`role="peer"` / `veilink node`）与四种转发及穿透拓扑**（`model.rs` / `store.rs` / `httpapi.rs` / `cli.rs` / `node.rs` / `tunnel/peer_route.rs` / `tunnel/mod.rs`）：
+  - 将原本硬性割裂的 `server` / `client` 角色统一为能力对称的对等节点（`role="peer"`，新增 `veilink node` 子命令并 100% 向后兼容 `veilink server` / `veilink client` 别名与 `docker-healthcheck.sh` 探活）；每个节点默认零入站监听（纯出站拨号可跑默认 Bridge 网络），按需开启 `0..=8` 路抗审查入站协议栈即可同时承接下游连入与主动拨号上游。
+  - 原生支持四种流量拓扑，底层建连方向与业务转发方向彻底解耦：
+    1. **单跳 0-RTT 正向真转发（`A ──主动拨号──> B ──> Target`）**：本地/境内入口节点 `A` 监听业务端口并主动拨号远端落地节点 `B`（支持单跳 `VLESS + REALITY/TLS + Vision` 零额外头部直通拼接）；
+    2. **多跳无落地链式中转（`A -> B -> C -> Target`）**：最多 `4` 跳任意协议异构组合（如 `REALITY -> Hysteria2 -> Tsubasa`），中间节点零明文业务监听端口、内存流式直通转发；
+    3. **双 NAT 无公网桥接（`A ──主动拨号──> B <──主动拨号── C`）**：两端无公网 IP 的节点同时主动连向公网中继节点 `B`，在 `B` 内部完成跨会话零端口桥接；
+    4. **传统单跳/多跳反向穿透（FRP 模式，`A <──主动拨号── B`）**：保持原有内网穿透体验零改动。
+  - **严格路由拓扑白名单鉴权与原生 UDP Datagram 无队头阻塞中继**：`authorize_peer_route_hop` 强制校验 `TTL <= 4` 并将 `route_id`、入站/出站 `binding_id`、剩余跳序列及 `final_target` 与本节点主控下发 `Snapshot.mappings` 逐项绑定，杜绝被攻陷边缘节点横向越权扫描；在 `Hysteria2` 与 `Tsubasa` 跳上采用带方向奇偶隔离与 `0x8000_0000` 空间标记的原生不可靠 Datagram（`UdpFlowRegistry`）零队头阻塞转发，并与 `VLESS / XHTTP` 跳上的 `XudpFrame` 自动无损互转。
+  - **线上混合版本（`v0.8` Master / Node 与 `v0.9`）平滑滚动升级**：未携带 `?peer=1` / `X-Veilink-Peer: 1` 的旧版 `v0.8` 节点拉取配置时自动投影严格兼容 `#[serde(deny_unknown_fields)]` 的旧版快照；节点首次以 `v0.9` 凭据认证接入或脱机节点参与正向/多跳路由导出时自动原子递增修订并推送完整对等路由快照。
+
+### Anti-Censorship Wire Alignment & Transport Engine
+
+- **纯 Rust Chrome 158 PQ+ECH QUIC Initial 协议栈、Chromium H2/H3 MASP 伪装与无锁 Vision 直通**（`tunnel/quic_parrot.rs` / `tunnel/reality.rs` / `tunnel/reality_hello.rs` / `tunnel/vision.rs` / `tunnel/vless_enc.rs` / `tunnel/xhttp.rs` / `vendor/h2`）：
+  - 在 `100%` 纯 Rust 静态 `musl` 构建下实现 `quinn::crypto::Session`（`ChromeQuicSession`），为 `Hysteria2` 与 `XHTTP-H3` 生成逐扩展对齐 Chrome 158 的 QUIC v1 Initial `ClientHello`：包含 `0x11ec`（`X25519MLKEM768` 独立密钥混合协商及 HRR `0x001d` 回退）、GREASE ECH (`0xfe0d`)、ALPS (`0x44cd`)、Brotli 证书压缩 (`0x001b` 纯 Rust 解压，同步覆盖非 REALITY `browser_tls_connect_stream`)、首尾双异值 GREASE 扩展及洗牌 QUIC Transport Parameters（剔除 `quinn` 非浏览器草案参数 `0xff04de1b`）。
+  - 内置定制 `vendor/h2` 补丁，使 `XHTTP-H2` 请求严格按 Chromium 伪头顺序 `:method, :authority, :scheme, :path` 编码并支持 `PRIORITY` 帧；`RustlsSpliceStream::into_split` 消除 Vision Direct 双向转发锁竞争。
+
+### Live Host Telemetry
+
+- **按需唤醒的轻量级主机配置与实时负载/网速遥测**（`sysmetrics.rs` / `httpapi.rs` / `node.rs` / `store.rs`）：
+  - 采集各对等节点的主机静态配置（主机名、OS/内核、架构、虚拟化类型、CPU 型号与核心数、内存/Swap/磁盘总量、最优公网/私网 IPv4/IPv6）与实时动态指标（CPU 使用率、Load 1/5/15、内存/磁盘占用、物理网卡实时上下行速率与累计流量、TCP/UDP 连接数与进程数，自动过滤容器/虚拟网卡与伪文件系统）。
+  - 采用**严格观察者门控（Viewer-Gated）**：仅当管理员打开 Web 控制台（SSE `/api/v1/stream` 活跃或近期拉取节点列表）时才通过控制面唤醒节点以 `2s` 周期采样上报；无人查看时自动休眠实现零后台开销。
+
+### Titanium Stage Web Console & Multi-Layer Peer Topology
+
+- **Titanium Stage 控制台重设计、统一「节点管理」与多跳 Peer DAG 拓扑工作台**（`frontend/src/*`）：
+  - 采用暗黑钛金层阶与暖纸浅色双主题重构全站界面，合并原「公网网关 / 内网节点」为统一 `/nodes` 节点管理页（保留 `/servers`、`/clients` 路由自动重定向），新建节点默认填充随机 `UUIDv4` 名称，支持入站监听按需开关与节点实时主机配置/CPU/内存/上下行网速展示。
+  - 重构 `/proxies` 转发与中转路由构建器（直观切换「正向真转发」「反向穿透」「多跳链式中转 / 双 NAT 桥接」，逐跳可视化拨号方向箭头与协议入口选择）以及 `/topology` `2..=5` 列自适应多跳有向无环图（Peer DAG）画布。
+  - 全站严格执行居中模态弹窗（零侧边抽屉）与跨语言（含阿拉伯语 `[dir='rtl']`）底栏/表单/卡片操作按钮物理靠右停靠规范。
+
 ### Licensing & Upstream Attribution
 
 - **迁移开源许可证至 `PolyForm-Noncommercial-1.0.0` 并补全上游署名**（`LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md` / `Cargo.toml` / `AboutView.tsx`）：
-  - 将仓库根许可证更新为完整的 `PolyForm Noncommercial License 1.0.0`，并在 `NOTICE`、`THIRD_PARTY_NOTICES.md` 与 Web 控制台 `/about` 页面逐字保留 Veilink 与上游 `AFK-in-RL/tsubasa` 的 `Required Notice`。
+  - 将仓库根许可证更新为完整的 `PolyForm Noncommercial License 1.0.0`，并在 `NOTICE`、`THIRD_PARTY_NOTICES.md` 与 Web 控制台 `/about` 页面逐字保留 Veilink 与上游 `AFK-in-RL/tsubasa` 的 `Required Notice`，同步补齐 `brotli-decompressor` (`BSD-3-Clause`) 与定制 `vendor/h2` (`MIT`) 第三方组件声明。
 
 ### Tsubasa v2 Native UDP Protocol
 

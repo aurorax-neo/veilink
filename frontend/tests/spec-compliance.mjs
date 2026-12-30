@@ -15,15 +15,18 @@ function loadTs(rel) {
   return m.exports
 }
 
-test('Design tokens satisfy 4-tier typography, single-accent palette, surface ladder, and dark weight compensation', () => {
+test('Design tokens satisfy 4-tier typography, single-accent Titanium Stage palette, surface ladder, and dark weight compensation', () => {
   const tokens = read('../src/styles/tokens.css')
-  assert.match(tokens, /--surface-0:\s*#0b0b0a/i)
-  assert.match(tokens, /--surface-1:\s*#151515/i)
-  assert.match(tokens, /--surface-2:\s*#1a1a19/i)
-  assert.match(tokens, /--surface-3:\s*#20201e/i)
-  assert.match(tokens, /--surface-4:\s*#272724/i)
-  assert.match(tokens, /--surface-0:\s*#f5f5f3/i)
-  assert.match(tokens, /--surface-2:\s*#fcfcfb/i)
+  assert.match(tokens, /--surface-0:\s*#090b0e/i)
+  assert.match(tokens, /--surface-1:\s*#10141b/i)
+  assert.match(tokens, /--surface-2:\s*#161b24/i)
+  assert.match(tokens, /--surface-3:\s*#1d2430/i)
+  assert.match(tokens, /--surface-4:\s*#252e3d/i)
+  assert.match(tokens, /--accent:\s*#0ea5e9/i)
+  assert.match(tokens, /--surface-0:\s*#e8edf3/i)
+  assert.match(tokens, /--surface-1:\s*#f7f9fc/i)
+  assert.match(tokens, /--surface-2:\s*#ffffff/i)
+  assert.match(tokens, /--accent:\s*#0284c7/i)
   assert.match(tokens, /--fw-regular:\s*360/)
   assert.match(tokens, /--fw-medium:\s*460/)
   assert.match(tokens, /--fw-semibold:\s*560/)
@@ -33,11 +36,31 @@ test('Design tokens satisfy 4-tier typography, single-accent palette, surface la
   assert.match(tokens, /--fs-title:\s*18px/)
   assert.match(tokens, /--fs-body:\s*14px/)
   assert.match(tokens, /--fs-caption:\s*12px/)
-  assert.match(tokens, /--header-height:\s*48px/)
+  assert.match(tokens, /--header-height:\s*54px/)
   assert.match(tokens, /--shell-pad-top:\s*16px/)
   assert.match(tokens, /--sidebar-width:\s*224px/)
-  assert.match(tokens, /--sidebar-collapsed:\s*60px/)
+  assert.match(tokens, /--sidebar-collapsed:\s*64px/)
   assert.doesNotMatch(tokens, /--purple/i, 'tokens.css must not define --purple under single-accent discipline')
+  // Zero legacy warm-black / teal color residue across tokens, index.html, and favicon
+  assert.doesNotMatch(tokens, /#0b0b0a|#14b8a6|#2dd4bf|#0f766e/i)
+  assert.doesNotMatch(read('../index.html'), /#0b0b0a|#14b8a6/i)
+  assert.doesNotMatch(read('../public/favicon.svg'), /#087f73|#14b8a6/i)
+
+  // WCAG AA >= 4.5:1 contrast for dark --text-muted on --surface-1 and --surface-2
+  const hexLum = (hex) => {
+    const n = parseInt(hex.replace('#', ''), 16)
+    const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+      const s = v / 255
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    })
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+  }
+  const darkBlock = tokens.split(":root[data-theme='light']")[0]
+  const mutedHex = darkBlock.match(/--text-muted:\s*(#[0-9a-f]{6})/i)?.[1]
+  const surf2Hex = darkBlock.match(/--surface-2:\s*(#[0-9a-f]{6})/i)?.[1]
+  assert.ok(mutedHex && surf2Hex)
+  const ratio = (hexLum(mutedHex) + 0.05) / (hexLum(surf2Hex) + 0.05)
+  assert.ok(ratio >= 4.5, `Expected dark --text-muted (${mutedHex}) contrast >= 4.5 on ${surf2Hex}, got ${ratio.toFixed(2)}`)
 
   const viteCfg = read('../vite.config.ts')
   assert.match(viteCfg, /base:\s*['"]\/['"]/, 'vite.config.ts must use root base "/" for History API routes')
@@ -534,7 +557,37 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(dash, /<SkeletonKpiGrid/)
   assert.doesNotMatch(dash, /<TopologyCanvas\b/, 'DashboardView must not embed cramped TopologyCanvas')
   assert.match(dash, /topology-entry-bar/)
+  assert.match(dash, /flow-matrix-3/, 'DashboardView must render Titanium Stage 3-column end-to-end forwarding matrix')
   assert.doesNotMatch(dash, /key=\{`\$\{item\.at\}-\$\{item\.action\}-\$\{idx\}`\}/, 'Recent audit keys must not rely on array index')
+
+  const appShell = read('../src/components/AppShell.tsx')
+  assert.match(appShell, /domain-switcher/, 'AppShell stage header must render contextual domain switcher')
+  assert.match(appShell, /placement="inline-end"/, 'Collapsed 64px Titanium rail must use Portal inline-end Tooltips')
+  assert.doesNotMatch(appShell, /\btitle=/, 'AppShell must not use native browser title attributes on rail items')
+  assert.match(appShell, /id="stage-page-title"/, 'Stage h1 must expose id for main aria-labelledby')
+  assert.match(appShell, /aria-labelledby="stage-page-title"/, 'Main stage must reference stage-page-title')
+  assert.match(appShell, /collapseBtnRef[\s\S]*expandBtnRef/, 'Rail toggle must preserve keyboard focus across expand/collapse')
+
+  // Container-aware single-line topbar & overlap-proof KPI grid + one-click create modal wiring
+  const css = read('../src/styles/app.css')
+  assert.match(css, /\.app-topbar\s*\{[^}]*container-type:\s*inline-size/)
+  assert.match(css, /\.page-header-actions\s*\{[^}]*flex-shrink:\s*0[^}]*flex-wrap:\s*nowrap/)
+  assert.match(css, /\.kpi-grid\s*\{[^}]*container-type:\s*inline-size/)
+  assert.doesNotMatch(css, /\.topbar-end\s*\{|\.kpi-meta-bar\s*\{/, 'Dead CSS selectors must be removed')
+
+  assert.match(dash, /resolveTunnelProtocol/)
+  assert.match(dash, /tsubasaPortCount/)
+  assert.match(dash, /st\.tone === 'good' && rev\.tone !== 'good'\s*\?\s*rev\.text/, 'Gateway row badge must show rev.text when online with degraded revision')
+  assert.match(dash, /navigate\('proxies',\s*\{\s*create:\s*true\s*\}\)/)
+  const dashHeaderSlot = dash.slice(dash.indexOf('<PageHeaderActions>'), dash.indexOf('</PageHeaderActions>'))
+  assert.doesNotMatch(dashHeaderSlot, /topology/, 'Dashboard PageHeaderActions must not duplicate /topology link')
+
+  const nodesView = read('../src/views/NodesView.tsx')
+  const proxiesView = read('../src/views/ProxiesView.tsx')
+  assert.match(nodesView, /consumeCreateRequest\(\)/)
+  assert.match(proxiesView, /consumeCreateRequest\(\)/)
+  assert.match(topoView, /domain-switcher-fallback/)
+  assert.match(topoView, /navigate\('nodes',\s*\{[^}]*create:\s*true\s*\}\)/)
 
   assert.match(topo, /export interface TopologySelection\b/)
   assert.match(topo, /topology-mobile-list/)
@@ -657,5 +710,687 @@ test('NodeEditorModal uses Checkbox for tsubasaFec without side drawers and Abou
   assert.match(
     aboutView,
     /mono ltr-force[\s\S]*Required Notice: Copyright 2026 AFK-in-RL \(https:\/\/github\.com\/AFK-in-RL\)/,
+  )
+})
+
+test('Live node telemetry formatters handle rates, usage %, uptime, effective public/private IPs, empty fallbacks, and in-place SSE patches', () => {
+  const format = loadTs('../src/format.ts')
+
+  // formatBytes extended for nullable telemetry values
+  assert.equal(format.formatBytes(undefined), '—')
+  assert.equal(format.formatBytes(null), '—')
+  assert.equal(format.formatBytes(-1), '—')
+  assert.equal(format.formatBytes(0), '0 B')
+  assert.equal(format.formatBytes(1024), '1.0 KiB')
+
+  // formatRateBps
+  assert.equal(format.formatRateBps(0), '0 B/s')
+  assert.equal(format.formatRateBps(512), '512 B/s')
+  assert.equal(format.formatRateBps(1024), '1.0 KB/s')
+  assert.equal(format.formatRateBps(1536), '1.5 KB/s')
+  assert.equal(format.formatRateBps(1048576), '1.00 MB/s')
+  assert.equal(format.formatRateBps(1073741824), '1.00 GB/s')
+  assert.equal(format.formatRateBps(undefined), '—')
+  assert.equal(format.formatRateBps(null), '—')
+  assert.equal(format.formatRateBps(Number.NaN), '—')
+  assert.equal(format.formatRateBps(-100), '—')
+
+  // formatUsagePct & usageTone thresholds (<80 accent, >=80 warn, >=92 bad)
+  assert.equal(format.formatUsagePct(0, 4096), 0)
+  assert.equal(format.formatUsagePct(1536, 4096), 37.5)
+  assert.equal(format.formatUsagePct(5000, 4096), 100)
+  assert.equal(format.formatUsagePct(100, 0), null)
+  assert.equal(format.formatUsagePct(null, 4096), null)
+  assert.equal(format.formatUsagePct(100, undefined), null)
+  assert.equal(format.formatUsagePct(-10, 100), null)
+  assert.equal(format.usageTone(38.2), 'accent')
+  assert.equal(format.usageTone(80), 'warn')
+  assert.equal(format.usageTone(91.9), 'warn')
+  assert.equal(format.usageTone(92), 'bad')
+
+  // formatUptimeHuman
+  assert.equal(format.formatUptimeHuman(14 * 86400 + 6 * 3600), '14d 6h')
+  assert.equal(format.formatUptimeHuman(3 * 3600 + 24 * 60), '3h 24m')
+  assert.equal(format.formatUptimeHuman(12 * 60 + 5), '12m 5s')
+  assert.equal(format.formatUptimeHuman(45), '45s')
+  assert.equal(format.formatUptimeHuman(0), '0s')
+  assert.equal(format.formatUptimeHuman(undefined), '—')
+  assert.equal(format.formatUptimeHuman(null), '—')
+  assert.equal(format.formatUptimeHuman(-5), '—')
+
+  // effectiveNodeIps: prefers public interface IP or exit_ipv4/exit_ipv6, falling back to private interface IP
+  const baseNode = {
+    id: 'n-1',
+    name: 'Node-1',
+    role: 'client',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 1700000000,
+    error: '',
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(format.effectiveNodeIps(baseNode))), {})
+
+  const natNode = {
+    ...baseNode,
+    telemetry: {
+      facts: { ipv4: '10.0.1.15', ipv6: 'fe80::1234' },
+      exit_ipv4: '198.51.100.44',
+      exit_ipv6: '2001:db8::44',
+      updated_at: 1700000010,
+    },
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(format.effectiveNodeIps(natNode))), {
+    ipv4: '198.51.100.44',
+    ipv6: '2001:db8::44',
+  })
+
+  const publicIfNode = {
+    ...baseNode,
+    telemetry: {
+      facts: { ipv4: '203.0.113.10', ipv6: '2001:db8:abcd::1' },
+      exit_ipv4: '198.51.100.44',
+      updated_at: 1700000010,
+    },
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(format.effectiveNodeIps(publicIfNode))), {
+    ipv4: '203.0.113.10',
+    ipv6: '2001:db8:abcd::1',
+  })
+
+  const lanOnlyNode = {
+    ...baseNode,
+    telemetry: {
+      facts: { ipv4: '192.168.1.50', ipv6: 'fd00::50' },
+      updated_at: 1700000010,
+    },
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(format.effectiveNodeIps(lanOnlyNode))), {
+    ipv4: '192.168.1.50',
+    ipv6: 'fd00::50',
+  })
+
+  // applyNodeTelemetryPatch merges delta metrics while preserving sticky facts and untouched sibling nodes
+  const sibling = { ...baseNode, id: 'n-2', name: 'Node-2' }
+  const initialNodes = [
+    {
+      ...baseNode,
+      last_seen: 1700000000,
+      telemetry: {
+        facts: { hostname: 'edge-hk', cpu_cores: 4, mem_total: 4096 },
+        updated_at: 1700000000,
+      },
+    },
+    sibling,
+  ]
+  const patched = format.applyNodeTelemetryPatch(initialNodes, {
+    node_id: 'n-1',
+    telemetry: {
+      metrics: {
+        uptime: 3600,
+        cpu: 18.4,
+        load: [0.2, 0.15, 0.1],
+        mem_used: 1024,
+        disk_used: 2048,
+        net_rx: 4096,
+        net_tx: 2048,
+        net_rx_total: 81920,
+        net_tx_total: 40960,
+        tcp: 24,
+        udp: 4,
+        procs: 88,
+      },
+      exit_ipv4: '198.51.100.44',
+      updated_at: 1700000005,
+    },
+  })
+  assert.notEqual(patched, initialNodes)
+  assert.equal(patched[1], sibling, 'Untouched sibling node reference must be preserved')
+  assert.equal(patched[0].last_seen, 1700000005)
+  assert.equal(patched[0].telemetry.facts.hostname, 'edge-hk', 'Sticky facts must be preserved on metrics delta')
+  assert.equal(patched[0].telemetry.metrics.cpu, 18.4)
+  assert.equal(patched[0].telemetry.exit_ipv4, '198.51.100.44')
+})
+
+test('Live telemetry SSE stream, NodesView centered lg DetailModal, and DashboardView fleet resource strip obey AGENTS.md rules', () => {
+  const streamSrc = read('../src/stream.ts')
+  const ctxSrc = read('../src/context/ConsoleContext.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+  const dashView = read('../src/views/DashboardView.tsx')
+  const css = read('../src/styles/app.css')
+
+  // Stream & ConsoleContext subscribe to SSE "telemetry" and update nodes in-place
+  assert.match(streamSrc, /'telemetry'/)
+  assert.match(ctxSrc, /'telemetry'/)
+  assert.match(ctxSrc, /stream\.on\('telemetry'/)
+  assert.match(ctxSrc, /applyNodeTelemetryPatch/)
+
+  // NodesView renders live load/speed column with '—' fallback and centered size="lg" DetailModal
+  assert.match(nodesView, /colLoadSpeed/)
+  assert.match(nodesView, /formatRateBps/)
+  assert.match(nodesView, /formatUsagePct/)
+  assert.match(nodesView, /formatUptimeHuman/)
+  assert.match(nodesView, /effectiveNodeIps/)
+  assert.match(nodesView, /<DetailModal[\s\S]*?size="lg"/)
+  assert.doesNotMatch(nodesView, /<Drawer\b|InspectorDrawer/)
+
+  // DetailModal footer keeps refresh action on the left and primary close action pinned on the far right
+  const detailSlice = nodesView.slice(nodesView.indexOf('<DetailModal'), nodesView.indexOf('</DetailModal>'))
+  assert.doesNotMatch(detailSlice, /width:\s*'100%'/)
+  const refreshIdx = detailSlice.indexOf('dict.telemetry.refreshNow')
+  const closeIdx = detailSlice.lastIndexOf('dict.common.close')
+  assert.ok(refreshIdx > -1 && closeIdx > refreshIdx, 'DetailModal footer must place manual refresh on the left and close button pinned on the far right')
+
+  // DashboardView renders online fleet resource overview strip when online nodes report telemetry.metrics
+  assert.match(dashView, /fleet-telemetry-strip/)
+  assert.match(dashView, /formatRateBps/)
+  assert.match(dashView, /formatUsagePct/)
+  assert.match(dashView, /dict\.telemetry\.fleetTitle/)
+
+  // Logical CSS & 4-tier typography for telemetry components
+  assert.match(css, /\.fleet-telemetry-strip\s*\{/)
+  assert.match(css, /\.telemetry-modal-grid\s*\{/)
+  assert.match(css, /\.telemetry-facts-grid\s*\{/)
+  assert.match(css, /\.telemetry-bar-track\s*\{/)
+
+  // RTL alignment & 7-locale timestamp guards inside Host DetailModal
+  assert.match(
+    css,
+    /\.telemetry-metric-value\s*\{[^}]*align-self:\s*flex-start;/,
+    '.telemetry-metric-value must use align-self: flex-start so .ltr-force aligns to inline-start in RTL',
+  )
+  assert.match(
+    css,
+    /\.telemetry-net-rates\s*\{[^}]*align-self:\s*flex-start;/,
+    '.telemetry-net-rates must use align-self: flex-start so .ltr-force aligns to inline-start in RTL',
+  )
+  assert.doesNotMatch(
+    nodesView,
+    /className="[^"]*telemetry-metric-sub[^"]*ltr-force[^"]*"/,
+    '.telemetry-metric-sub outer container must not force direction: ltr in RTL locales',
+  )
+  assert.doesNotMatch(
+    nodesView,
+    /dict\.dashboard\.updatedAt[\s\S]{0,80}seenText\([^)]*,\s*true\)/,
+    'NodesView must not concatenate localized updatedAt prefix with Chinese relative seenText(..., true)',
+  )
+  assert.match(nodesView, /seenText\(telem\.updated_at,\s*renderNow,\s*false\)/)
+  assert.doesNotMatch(
+    nodesView,
+    /formatBytes\(liveMetrics\?\.swap_used\s*\?\?\s*0\)/,
+    'NodesView must not display 0 B for swap_used when liveMetrics is undefined',
+  )
+  assert.match(
+    nodesView,
+    /liveMetrics\s*\?\s*formatBytes\(liveMetrics\.swap_used\s*\?\?\s*0\)\s*:\s*'—'/,
+    'NodesView must display — for swap_used when liveMetrics is undefined',
+  )
+})
+
+test('Action button bars enforce physical right-alignment across desktop, mobile cards, forms, banners, and RTL', () => {
+  const css = read('../src/styles/app.css')
+  const overlays = read('../src/components/ui/Overlays.tsx')
+  const settingsView = read('../src/views/SettingsView.tsx')
+  const accountView = read('../src/views/AccountView.tsx')
+  const nodeEditor = read('../src/components/NodeEditorModal.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+  const proxiesView = read('../src/views/ProxiesView.tsx')
+  const appShell = read('../src/components/AppShell.tsx')
+
+  // 1. CSS action containers must lock physical right alignment (`direction: ltr; justify-content: flex-end`)
+  for (const selector of [
+    '\\.overlay-foot',
+    '\\.popconfirm-actions',
+    '\\.form-actions',
+    '\\.mobile-card-actions',
+    '\\.action-group-end',
+  ]) {
+    const re = new RegExp(`${selector}\\s*\\{([^}]*)\\}`)
+    const m = css.match(re)
+    assert.ok(m, `Missing CSS rule for ${selector}`)
+    assert.match(m[1], /direction:\s*ltr\s*;/, `${selector} must lock direction: ltr so [dir="rtl"] never flips buttons to the physical left`)
+    assert.match(m[1], /justify-content:\s*flex-end\s*;/, `${selector} must right-align buttons with justify-content: flex-end`)
+  }
+
+  // 2. Mobile card action buttons must be compactly right-aligned, never stretched from the left edge via flex: 1
+  const mobileBtnRule = css.match(/\.mobile-card-actions\s*>\s*\.btn\s*\{([^}]*)\}/)
+  assert.ok(mobileBtnRule, 'Missing .mobile-card-actions > .btn rule')
+  assert.match(mobileBtnRule[1], /flex:\s*0\s+0\s+auto\s*;/)
+  assert.doesNotMatch(mobileBtnRule[1], /flex:\s*1\b/)
+
+  // 3. Card forms in SettingsView & AccountView must use shared .form-actions instead of ad-hoc inline justifyContent
+  assert.match(settingsView, /className="form-actions"/)
+  assert.doesNotMatch(settingsView, /justifyContent:\s*'flex-end'/)
+  const accountFormActions = accountView.match(/className="form-actions"/g) || []
+  assert.equal(accountFormActions.length, 2, 'AccountView email & password forms must both use .form-actions')
+  assert.doesNotMatch(accountView, /justifyContent:\s*'flex-end'/)
+
+  // 4. Secondary/cancel actions stay on the left and primary actions stay pinned on the physical far right
+  assert.match(overlays, /modal-discard-bar[\s\S]*?className="action-group-end"/)
+  const editorDraftSlice = nodeEditor.slice(nodeEditor.indexOf('draft-banner'), nodeEditor.indexOf('Section 1:'))
+  assert.match(editorDraftSlice, /className="action-group-end"/)
+  assert.ok(
+    editorDraftSlice.indexOf('discardDraft') > -1 &&
+      editorDraftSlice.indexOf('restoreDraft') > editorDraftSlice.indexOf('discardDraft'),
+    'NodeEditorModal draft-banner must place secondary discardDraft on the left and primary restoreDraft on the far right',
+  )
+
+  const proxiesDraftSlice = proxiesView.slice(proxiesView.indexOf('draft-banner'), proxiesView.indexOf('htmlFor="map-name"'))
+  assert.match(proxiesDraftSlice, /className="action-group-end"/)
+  assert.ok(
+    proxiesDraftSlice.indexOf('discardDraft') > -1 &&
+      proxiesDraftSlice.indexOf('restoreDraft') > proxiesDraftSlice.indexOf('discardDraft'),
+    'ProxiesView draft-banner must place secondary discardDraft on the left and primary restoreDraft on the far right',
+  )
+
+  const releaseSlice = appShell.slice(appShell.indexOf('release-update-bar'), appShell.indexOf('Mobile Thumb-Reachable Bottom Dock'))
+  assert.match(releaseSlice, /className="action-group-end"/)
+  assert.ok(
+    releaseSlice.indexOf('dismissUpdateAvailable') > -1 &&
+      releaseSlice.indexOf('window.location.reload()') > releaseSlice.indexOf('dismissUpdateAvailable'),
+    'AppShell release-update-bar must place secondary later action on the left and primary reloadNow action on the far right',
+  )
+
+  assert.match(onboarding, /className="action-group-end"/)
+})
+
+test('Unified /nodes console consolidates AppShell nav & mobile dock, syncs inbound/outbound filter tabs, and provides opt-in inbound Checkbox in NodeEditorModal', () => {
+  const appTsx = read('../src/App.tsx')
+  const appShell = read('../src/components/AppShell.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+  const nodeEditor = read('../src/components/NodeEditorModal.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+
+  // App.tsx mounts unified <NodesView /> under page === 'nodes' without legacy role split
+  assert.match(appTsx, /page === 'nodes'\s*&&\s*<NodesView\s*\/>/)
+  assert.doesNotMatch(appTsx, /page === 'servers'|page === 'clients'|<NodesView\s+role=/)
+
+  // AppShell consolidates servers + clients into 'nodes' in NAV_GROUPS, NETWORK_DOMAIN_TABS, and 4-item MobileBottomNav
+  assert.match(appShell, /key:\s*'network',\s*items:\s*\['topology',\s*'nodes',\s*'proxies'\]/)
+  assert.match(appShell, /NETWORK_DOMAIN_TABS:\s*PageId\[\]\s*=\s*\['nodes',\s*'proxies',\s*'topology'\]/)
+  assert.match(appShell, /\(\['dashboard',\s*'nodes',\s*'proxies',\s*'topology'\]\s*as\s*PageId\[\]\)/)
+  assert.doesNotMatch(appShell, /'servers'|'clients'/)
+
+  // NodesView renders inbound/outbound Segmented filters synced with routeTab, pure-outbound badge, and route breakdown
+  assert.match(nodesView, /routeTab/)
+  assert.match(nodesView, /setRouteTab/)
+  assert.match(nodesView, /value:\s*'inbound'/)
+  assert.match(nodesView, /value:\s*'outbound'/)
+  assert.match(nodesView, /nodeHasInbound/)
+  assert.match(nodesView, /pureOutboundBadge/)
+  assert.match(nodesView, /nodeRouteBreakdown/)
+
+  // NodeEditorModal renders centered Modal (size={enableInbound ? 'lg' : 'md'}) with Checkbox for opt-in inbound listener stack
+  assert.match(nodeEditor, /size=\{enableInbound\s*\?\s*'lg'\s*:\s*'md'\}/)
+  assert.match(nodeEditor, /开启入站抗审查隧道监听（允许其它节点主动连入本节点）/)
+  assert.match(nodeEditor, /buildPeerNodeSavePayload/)
+  assert.doesNotMatch(nodeEditor, /<Switch\b|<Drawer\b/)
+
+  // NodeOnboardingModal normalizes unified veilink node CLI invocation
+  assert.match(onboarding, /veilink\s+node|normalizePeerCliCommand/)
+})
+
+test('validatePeerMapping enforces 1..4 hop direction resolution, dual-NAT relay requirement, cycle rejection, and multi-hop UI contracts', () => {
+  const format = loadTs('../src/format.ts')
+  assert.equal(typeof format.validatePeerMapping, 'function', 'format.ts must export validatePeerMapping')
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  const outboundA = {
+    id: 'peer-out-a',
+    name: 'Branch-NAT-A',
+    role: 'peer',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: nowSec,
+    error: '',
+  }
+  const inboundB = {
+    id: 'peer-in-b',
+    name: 'Relay-Tokyo-B',
+    role: 'peer',
+    address: 'tokyo.example.com',
+    port: 443,
+    connect_endpoints: [{ id: 'ep-b1', name: 'Tokyo Primary', host: 'tokyo.example.com', port: 443, enabled: true }],
+    tunnels: [
+      {
+        id: 'tun-b1',
+        name: 'REALITY',
+        enabled: true,
+        tunnel: {
+          protocol: 'vless',
+          listen_host: '0.0.0.0',
+          listen_port: 443,
+          reality: { dest: 'www.microsoft.com:443', public_key: 'pk', short_id: '0102' },
+        },
+      },
+    ],
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: nowSec,
+    error: '',
+  }
+  const outboundC = {
+    id: 'peer-out-c',
+    name: 'Home-NAS-C',
+    role: 'peer',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: nowSec,
+    error: '',
+  }
+  const nodes = [outboundA, inboundB, outboundC]
+
+  // (a) 1-hop forward: [outboundA -> inboundB]
+  const errForward = format.validatePeerMapping(
+    {
+      name: 'Forward-SSH',
+      ingressNodeId: 'peer-out-a',
+      egressNodeId: 'peer-in-b',
+      hops: [{ nextNodeId: 'peer-in-b', dialMode: 'auto' }],
+      pool: 2,
+      listenHost: '127.0.0.1',
+      listenPort: '10022',
+      targetHost: '127.0.0.1',
+      targetPort: '22',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.equal(errForward, null, `Expected 1-hop forward [outboundA -> inboundB] to pass, got: ${errForward}`)
+
+  // (b) 1-hop reverse: [inboundB -> outboundC]
+  const errReverse = format.validatePeerMapping(
+    {
+      name: 'Reverse-NAS',
+      ingressNodeId: 'peer-in-b',
+      egressNodeId: 'peer-out-c',
+      hops: [{ nextNodeId: 'peer-out-c', dialMode: 'auto' }],
+      pool: 2,
+      listenHost: '0.0.0.0',
+      listenPort: '20022',
+      targetHost: '192.168.1.50',
+      targetPort: '22',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.equal(errReverse, null, `Expected 1-hop reverse [inboundB -> outboundC] to pass, got: ${errReverse}`)
+
+  // (c) 2-hop dual-NAT bridge: [outboundA -> inboundB -> outboundC]
+  const errDualNat = format.validatePeerMapping(
+    {
+      name: 'Dual-NAT-Bridge',
+      ingressNodeId: 'peer-out-a',
+      egressNodeId: 'peer-out-c',
+      hops: [
+        { nextNodeId: 'peer-in-b', dialMode: 'auto' },
+        { nextNodeId: 'peer-out-c', dialMode: 'auto' },
+      ],
+      pool: 4,
+      listenHost: '127.0.0.1',
+      listenPort: '33389',
+      targetHost: '192.168.1.50',
+      targetPort: '3389',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.equal(errDualNat, null, `Expected 2-hop dual-NAT bridge [outboundA -> inboundB -> outboundC] to pass, got: ${errDualNat}`)
+
+  // (d) Invalid [outboundA -> outboundC] without relay must return actionable error
+  const errNoRelay = format.validatePeerMapping(
+    {
+      name: 'Broken-Direct-NAT',
+      ingressNodeId: 'peer-out-a',
+      egressNodeId: 'peer-out-c',
+      hops: [{ nextNodeId: 'peer-out-c', dialMode: 'auto' }],
+      pool: 1,
+      listenHost: '127.0.0.1',
+      listenPort: '18080',
+      targetHost: '127.0.0.1',
+      targetPort: '8080',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.ok(typeof errNoRelay === 'string' && errNoRelay.length > 0, 'Direct [outboundA -> outboundC] without relay must fail validation')
+  assert.match(errNoRelay, /中转|入站/, `Expected actionable relay/inbound guidance, got: ${errNoRelay}`)
+
+  // (e) Cycle [A -> B -> A] rejection
+  const errCycle = format.validatePeerMapping(
+    {
+      name: 'Cycle-Route',
+      ingressNodeId: 'peer-out-a',
+      egressNodeId: 'peer-out-a',
+      hops: [
+        { nextNodeId: 'peer-in-b', dialMode: 'auto' },
+        { nextNodeId: 'peer-out-a', dialMode: 'auto' },
+      ],
+      pool: 1,
+      listenHost: '127.0.0.1',
+      listenPort: '19000',
+      targetHost: '127.0.0.1',
+      targetPort: '9000',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.ok(typeof errCycle === 'string' && errCycle.length > 0, 'Cycle [A -> B -> A] must fail validation')
+  assert.match(errCycle, /环路|重复/, `Expected cycle rejection message, got: ${errCycle}`)
+
+  // Ingress port conflict against ingress node's own inbound listener (:443 on inboundB)
+  const errPortClash = format.validatePeerMapping(
+    {
+      name: 'Ingress-Tunnel-Clash',
+      ingressNodeId: 'peer-in-b',
+      egressNodeId: 'peer-out-c',
+      hops: [{ nextNodeId: 'peer-out-c', dialMode: 'reverse' }],
+      pool: 1,
+      listenHost: '0.0.0.0',
+      listenPort: '443',
+      targetHost: '127.0.0.1',
+      targetPort: '80',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [],
+    '',
+  )
+  assert.match(errPortClash || '', /本地隧道监听冲突/)
+
+  // Same-ingress enabled mapping port overlap & >4 hops rejection & route mode / upgrade_required helpers
+  const existingForward = {
+    id: 'm-existing',
+    name: 'Existing-10022',
+    server_id: 'peer-out-a',
+    client_id: 'peer-in-b',
+    ingress_node_id: 'peer-out-a',
+    egress_node_id: 'peer-in-b',
+    hops: [{ next_node_id: 'peer-in-b', dial_mode: 'forward', resolved_direction: 'forward' }],
+    pool: 1,
+    mux: false,
+    listen_host: '0.0.0.0',
+    listen_port: 10022,
+    target_host: '127.0.0.1',
+    target_port: 22,
+    network: 'tcp',
+    enabled: true,
+  }
+  const errIngressOverlap = format.validatePeerMapping(
+    {
+      name: 'Clash-On-Peer-A',
+      ingressNodeId: 'peer-out-a',
+      egressNodeId: 'peer-in-b',
+      hops: [{ nextNodeId: 'peer-in-b', dialMode: 'auto' }],
+      pool: 1,
+      listenHost: '127.0.0.1',
+      listenPort: '10022',
+      targetHost: '127.0.0.1',
+      targetPort: '2222',
+      network: 'tcp',
+      enabled: true,
+    },
+    nodes,
+    [existingForward],
+    '',
+  )
+  assert.match(errIngressOverlap || '', /Existing-10022/)
+
+  const fiveHopNodes = [0, 1, 2, 3, 4, 5].map((i) => ({
+    ...inboundB,
+    id: `n-${i}`,
+    name: `Peer-${i}`,
+  }))
+  const errTooManyHops = format.validatePeerMapping(
+    {
+      name: 'Five-Hop-Overflow',
+      ingressNodeId: 'n-0',
+      egressNodeId: 'n-5',
+      hops: ['n-1', 'n-2', 'n-3', 'n-4', 'n-5'].map((nextNodeId) => ({ nextNodeId, dialMode: 'auto' })),
+      pool: 1,
+      listenHost: '127.0.0.1',
+      listenPort: '10080',
+      targetHost: '127.0.0.1',
+      targetPort: '80',
+      network: 'tcp',
+      enabled: true,
+    },
+    fiveHopNodes,
+    [],
+    '',
+  )
+  assert.match(errTooManyHops || '', /4/)
+
+  assert.equal(format.mappingRouteMode(existingForward, nodes), 'forward')
+  assert.equal(
+    format.mappingRouteMode(
+      { ...existingForward, server_id: 'peer-in-b', client_id: 'peer-out-c', ingress_node_id: 'peer-in-b', egress_node_id: 'peer-out-c', hops: [{ next_node_id: 'peer-out-c', dial_mode: 'reverse' }] },
+      nodes,
+    ),
+    'reverse',
+  )
+  assert.equal(
+    format.mappingRouteMode(
+      {
+        ...existingForward,
+        egress_node_id: 'peer-out-c',
+        client_id: 'peer-out-c',
+        hops: [{ next_node_id: 'peer-in-b', dial_mode: 'forward' }, { next_node_id: 'peer-out-c', dial_mode: 'reverse' }],
+      },
+      nodes,
+    ),
+    'multihop',
+  )
+
+  const upgradeSt = {
+    server: { acknowledged: false, reason: 'upgrade_required', linked: false },
+    client: { acknowledged: true, reason: 'acknowledged', linked: false },
+    hops: [{ from_node_id: 'peer-out-a', to_node_id: 'peer-in-b', binding_id: 'b1', direction: 'forward', linked: false, reason: 'upgrade_required' }],
+  }
+  assert.equal(format.mappingUpgradeRequired(upgradeSt), true)
+  assert.equal(format.mappingLinked(upgradeSt), false)
+
+  // UI source contracts for ProxiesView multi-hop builder & TopologyCanvas/TopologyView layered DAG
+  const proxiesView = read('../src/views/ProxiesView.tsx')
+  const topoCanvas = read('../src/components/TopologyCanvas.tsx')
+  const topoView = read('../src/views/TopologyView.tsx')
+
+  assert.match(proxiesView, /validatePeerMapping/)
+  assert.match(proxiesView, /ingress_node_id/)
+  assert.match(proxiesView, /egress_node_id/)
+  assert.match(proxiesView, /addRelayHop/)
+  assert.match(proxiesView, /upgrade_required|mappingUpgradeRequired/)
+  // Ensure form Modal body never embeds Switch (Switch is strictly restricted to table row toggle)
+  const modalFormSlice = proxiesView.slice(proxiesView.indexOf('<Modal\n'))
+  assert.doesNotMatch(modalFormSlice, /<Switch\b/, 'ProxiesView route editor Modal must use Checkbox, never Switch')
+
+  assert.match(topoCanvas, /layout\.columns/)
+  assert.match(topoView, /ingressLayerHeader/)
+  assert.match(topoView, /relayLayerHeader/)
+  assert.match(topoView, /egressLayerHeader/)
+  assert.match(topoView, /upgrade_required|mappingUpgradeRequired/)
+})
+
+test('ConsoleContext avoids shallow stale-field resurrection and views use per-hop offline status + effectiveIngressId/effectiveEgressId', () => {
+  const ctxSrc = read('../src/context/ConsoleContext.tsx')
+  const topoView = read('../src/views/TopologyView.tsx')
+  const dashView = read('../src/views/DashboardView.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+
+  // Item 2: ConsoleContext must never shallow-merge `{ ...prev[idx], ...saved }` in upsertNode or upsertMapping
+  assert.doesNotMatch(
+    ctxSrc,
+    /\{\s*\.\.\.prev\[idx\]\s*,\s*\.\.\.saved\s*\}/,
+    'ConsoleContext.tsx must not shallow-merge { ...prev[idx], ...saved }, which resurrects omitted skip_serializing_if fields',
+  )
+  const upsertNodeSlice = ctxSrc.slice(ctxSrc.indexOf('const upsertNode ='), ctxSrc.indexOf('const removeNodeLocal ='))
+  assert.match(upsertNodeSlice, /prev\[idx\]\.telemetry/)
+  assert.match(upsertNodeSlice, /prev\[idx\]\.software_version/)
+  assert.match(upsertNodeSlice, /prev\[idx\]\.software_commit/)
+  assert.match(upsertNodeSlice, /\.\.\.saved/)
+
+  const upsertMapSlice = ctxSrc.slice(ctxSrc.indexOf('const upsertMapping ='), ctxSrc.indexOf('const removeMappingLocal ='))
+  assert.match(upsertMapSlice, /next\[idx\]\s*=\s*saved\b/)
+
+  // Item 6a: TopologyView DetailModal must require every hop to be linked or offline_exported when hop statuses exist
+  assert.doesNotMatch(
+    topoView,
+    /const linked\s*=\s*m\.enabled\s*&&\s*!upgradeReq\s*&&\s*!applyFail\s*&&\s*\(mappingLinked\(st\)\s*\|\|\s*anyOffline\)/,
+    'TopologyView DetailModal must not treat anyOffline alone as linked when another hop is broken or offline_export_pending',
+  )
+  assert.match(
+    topoView,
+    /st\?\.hops\?\.length\s*\?\s*st\.hops\.every\(\(h\)\s*=>\s*h\.linked\s*\|\|\s*h\.reason\s*===\s*'offline_exported'\)/,
+  )
+
+  // Item 6b: DashboardView and NodesView must use effectiveIngressId(m) / effectiveEgressId(m) instead of ad-hoc m.egress_node_id || m.client_id
+  assert.match(dashView, /effectiveIngressId\(m\)/)
+  assert.match(dashView, /effectiveEgressId\(m\)/)
+  assert.doesNotMatch(dashView, /m\.egress_node_id\s*\|\|\s*m\.client_id/)
+
+  assert.match(nodesView, /effectiveIngressId\(m\)/)
+  assert.match(nodesView, /effectiveEgressId\(m\)/)
+  assert.doesNotMatch(nodesView, /m\.egress_node_id\s*\|\|\s*m\.client_id/)
+})
+
+test('New node modal defaults to a fresh random UUIDv4 and docker-healthcheck.sh accepts unified node role', () => {
+  const nodesView = read('../src/views/NodesView.tsx')
+  const healthcheck = read('../../docker-healthcheck.sh')
+
+  assert.match(nodesView, /generateDefaultNodeName/)
+  assert.doesNotMatch(
+    nodesView,
+    /while\s*\(\s*used\.has\(String\(num\)\)\s*\)\s*num\+\+/,
+    'NodesView must not default new node names to sequential integers 1, 2, 3',
+  )
+  assert.match(
+    healthcheck,
+    /node\|server\|client|server\|client\|node/,
+    'docker-healthcheck.sh must treat role=node alongside server|client as healthy when PID 1 is alive',
   )
 })

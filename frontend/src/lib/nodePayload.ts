@@ -1,5 +1,5 @@
-import { listenOverlap, looksLikeIP, stripIpBrackets, validateNode, validatePEM } from '../format'
-import type { ConnectEndpoint, Node, TsubasaConfig, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
+import { listenOverlap, looksLikeIP, nodeHasInbound, stripIpBrackets, validateNode, validatePEM } from '../format'
+import type { ConnectEndpoint, Node, NodeRole, TsubasaConfig, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
 
 export const MAX_SERVER_TUNNELS = 8
 
@@ -441,7 +441,32 @@ export function backfillTunnelDraftEntries(entries: TunnelDraftEntry[]): TunnelD
   })
 }
 
-export function nodeToDraft(node: Node | undefined, defaultName = '1'): {
+function randomUuidV4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().toLowerCase()
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+export function generateDefaultNodeName(existingNames?: Iterable<string>): string {
+  const used = existingNames ? new Set(Array.from(existingNames, (s) => s.trim())) : null
+  for (let i = 0; i < 16; i++) {
+    const candidate = randomUuidV4()
+    if (!used || !used.has(candidate)) return candidate
+  }
+  return randomUuidV4()
+}
+
+export function nodeToDraft(node: Node | undefined, defaultName = generateDefaultNodeName()): {
   draft: NodeDraft
   endpoints: ConnectEndpoint[]
   options: NodeGenOptions
@@ -543,12 +568,14 @@ export function createNewTunnelDraftEntry(
   }
 }
 
-export function nodeToMultiDraft(node: Node | undefined, defaultName = '1'): {
+export function nodeToMultiDraft(node: Node | undefined, defaultName = generateDefaultNodeName()): {
   meta: NodeMetaDraft
+  enableInbound: boolean
   sharedEndpoints: ConnectEndpoint[]
   tunnels: TunnelDraftEntry[]
 } {
   const mode: 'online' | 'offline' = !node?.embedded && node?.mode === 'offline' ? 'offline' : 'online'
+  const enableInbound = node ? Boolean(node.tunnels?.length) || nodeHasInbound(node) : false
   const meta: NodeMetaDraft = {
     id: node?.id || '',
     name: node?.name || defaultName,
@@ -595,7 +622,7 @@ export function nodeToMultiDraft(node: Node | undefined, defaultName = '1'): {
         config: draft,
       }
     })
-    return { meta, sharedEndpoints, tunnels }
+    return { meta, enableInbound, sharedEndpoints, tunnels }
   }
 
   // Legacy single-tunnel node or brand-new node
@@ -617,6 +644,7 @@ export function nodeToMultiDraft(node: Node | undefined, defaultName = '1'): {
   )
   return {
     meta,
+    enableInbound,
     sharedEndpoints,
     tunnels: [
       {
@@ -1208,7 +1236,7 @@ export function buildNodeSavePayload(
 }
 
 export function buildMultiNodeSavePayload(
-  role: 'server' | 'client',
+  role: NodeRole,
   meta: NodeMetaDraft,
   sharedEndpoints: ConnectEndpoint[],
   tunnelEntries: TunnelDraftEntry[],
@@ -1220,7 +1248,7 @@ export function buildMultiNodeSavePayload(
   }
   const modeField = meta.mode === 'offline' ? { mode: 'offline' as const } : {}
 
-  if (role !== 'server') {
+  if (role === 'client') {
     return { name, role, ...modeField, address: '', port: 0 }
   }
 
@@ -1334,4 +1362,30 @@ export function buildMultiNodeSavePayload(
     tunnel: primaryBuilt.tunnel,
     tunnels: builtTunnels,
   }
+}
+
+export function buildPeerNodeSavePayload(
+  meta: NodeMetaDraft,
+  enableInbound: boolean,
+  sharedEndpoints: ConnectEndpoint[],
+  tunnelEntries: TunnelDraftEntry[],
+): Record<string, unknown> {
+  const name = meta.name.trim()
+  if (!name || name.length > 128) throw new Error('节点名称需要 1 到 128 个字符。')
+  if (meta.mode && meta.mode !== 'online' && meta.mode !== 'offline') {
+    throw new Error('节点模式仅支持 online 或 offline。')
+  }
+  const modeField = meta.mode === 'offline' ? { mode: 'offline' as const } : {}
+
+  if (!enableInbound) {
+    return {
+      name,
+      role: 'peer',
+      ...modeField,
+      address: '',
+      port: 0,
+    }
+  }
+
+  return buildMultiNodeSavePayload('peer', meta, sharedEndpoints, tunnelEntries)
 }

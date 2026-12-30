@@ -87,7 +87,7 @@ export class VeilinkStream {
     es.onopen = markConnected
 
     es.onmessage = (e) => this.dispatch('message', e.data)
-    for (const type of ['log', 'node', 'tunnel', 'stats']) {
+    for (const type of ['log', 'node', 'tunnel', 'stats', 'telemetry']) {
       es.addEventListener(type, (e: MessageEvent) => {
         try {
           this.dispatch(type, JSON.parse(e.data))

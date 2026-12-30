@@ -4,7 +4,7 @@ use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
@@ -628,8 +628,8 @@ fn decode_fields(buf: &[u8]) -> Result<DecodedFields, CryptoError> {
                     return Err(CryptoError::Malformed);
                 }
                 out.spare_ports.reserve(len / 2);
-                for chunk in val.chunks_exact(2) {
-                    out.spare_ports.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                for &chunk in val.as_chunks::<2>().0 {
+                    out.spare_ports.push(u16::from_be_bytes(chunk));
                 }
             }
             _ => {
@@ -654,36 +654,67 @@ fn init_supports_v2(versions: &[u8]) -> bool {
 
 struct EphReplayCache {
     seen: HashMap<[u8; 32], i64>,
+    fifo: VecDeque<([u8; 32], i64)>,
+    ops_since_compact: usize,
 }
 
 impl EphReplayCache {
     fn new() -> Self {
         Self {
             seen: HashMap::new(),
+            fifo: VecDeque::new(),
+            ops_since_compact: 0,
         }
     }
 
-    fn prune(&mut self, now_secs: i64) {
-        self.seen
-            .retain(|_, &mut seen_at| now_secs.saturating_sub(seen_at) <= REPLAY_TTL_SECS);
+    fn evict_expired_front(&mut self, now_secs: i64) {
+        while let Some(&(key, ts)) = self.fifo.front() {
+            if now_secs.saturating_sub(ts) <= REPLAY_TTL_SECS {
+                break;
+            }
+            self.fifo.pop_front();
+            if self.seen.get(&key) == Some(&ts) {
+                self.seen.remove(&key);
+            }
+        }
     }
 
     fn check_and_insert(&mut self, eph_c: [u8; 32], now_secs: i64) -> bool {
-        self.prune(now_secs);
-        if self.seen.contains_key(&eph_c) {
-            return false;
-        }
-        if self.seen.len() >= MAX_REPLAY_MAP_ENTRIES {
-            if let Some(oldest_key) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, &ts)| ts)
-                .map(|(k, _)| *k)
-            {
-                self.seen.remove(&oldest_key);
+        self.evict_expired_front(now_secs);
+        self.ops_since_compact = self.ops_since_compact.wrapping_add(1);
+        if self.ops_since_compact >= 4096 {
+            self.ops_since_compact = 0;
+            if self.fifo.len() > self.seen.len().saturating_mul(2) + 1024 {
+                self.seen
+                    .retain(|_, &mut ts| now_secs.saturating_sub(ts) <= REPLAY_TTL_SECS);
+                self.fifo
+                    .retain(|(k, ts)| self.seen.get(k) == Some(ts));
             }
         }
+
+        if let Some(&seen_at) = self.seen.get(&eph_c) {
+            if now_secs.saturating_sub(seen_at) <= REPLAY_TTL_SECS {
+                return false;
+            }
+            self.seen.remove(&eph_c);
+        }
+
+        while self.seen.len() >= MAX_REPLAY_MAP_ENTRIES {
+            if let Some((oldest_key, oldest_ts)) = self.fifo.pop_front() {
+                if self.seen.get(&oldest_key) == Some(&oldest_ts) {
+                    self.seen.remove(&oldest_key);
+                    break;
+                }
+            } else {
+                if let Some(any_key) = self.seen.keys().next().copied() {
+                    self.seen.remove(&any_key);
+                }
+                break;
+            }
+        }
+
         self.seen.insert(eph_c, now_secs);
+        self.fifo.push_back((eph_c, now_secs));
         true
     }
 }
@@ -796,7 +827,7 @@ struct PhaseState {
     tx_cipher: Aes256Gcm,
     rx_cipher: Aes256Gcm,
     tx_seq: [AtomicU64; MAX_PATHS],
-    rx_win: [ReplayWindow; MAX_PATHS],
+    rx_win: [parking_lot::Mutex<ReplayWindow>; MAX_PATHS],
 }
 
 impl PhaseState {
@@ -807,7 +838,7 @@ impl PhaseState {
             tx_cipher,
             rx_cipher,
             tx_seq: std::array::from_fn(|_| AtomicU64::new(0)),
-            rx_win: std::array::from_fn(|_| ReplayWindow::new()),
+            rx_win: std::array::from_fn(|_| parking_lot::Mutex::new(ReplayWindow::new())),
         }))
     }
 }
@@ -899,6 +930,14 @@ impl Session {
         self.caps.contains(cap)
     }
 
+    pub fn header_len(&self) -> usize {
+        if self.has(Caps::CAP_312) {
+            SHORT_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        }
+    }
+
     pub fn upgraded(&self) -> bool {
         self.phase[1].is_some()
     }
@@ -950,6 +989,19 @@ impl Session {
     }
 
     pub fn seal_path(&self, path: u8, initial: bool, frame: &[u8]) -> (Vec<u8>, u64) {
+        self.seal_path_into(path, initial, frame, 0)
+    }
+
+    /// Seals `frame` into a single pre-sized `Vec<u8>` with `prefix_space` zeroed leading bytes
+    /// reserved for in-place outer wire wrapping (`QuicDataShaper::wrap_in_place` or
+    /// `ShortObfuscator::wrap_in_place`), eliminating intermediate `ct` and `wire` allocations.
+    pub fn seal_path_into(
+        &self,
+        path: u8,
+        initial: bool,
+        frame: &[u8],
+        prefix_space: usize,
+    ) -> (Vec<u8>, u64) {
         let p = path as usize;
         assert!(p < MAX_PATHS, "tsubasa path index out of range");
         let phase_idx = if initial || self.phase[1].is_none() {
@@ -961,7 +1013,7 @@ impl Session {
             .as_deref()
             .expect("requested key phase is unavailable");
         let num = (state.tx_seq[p].fetch_add(1, Ordering::Relaxed) + 1) & NUM_MASK_56;
-        self.seal_with_state(state, phase_idx as u8, path, num, frame)
+        self.seal_with_state(state, phase_idx as u8, path, num, frame, prefix_space)
     }
 
     #[cfg(test)]
@@ -982,7 +1034,7 @@ impl Session {
         let state = self.phase[phase_idx]
             .as_deref()
             .expect("requested key phase is unavailable");
-        self.seal_with_state(state, phase_idx as u8, path, num & NUM_MASK_56, frame)
+        self.seal_with_state(state, phase_idx as u8, path, num & NUM_MASK_56, frame, 0)
     }
 
     fn seal_with_state(
@@ -992,12 +1044,17 @@ impl Session {
         path: u8,
         num: u64,
         frame: &[u8],
+        prefix_space: usize,
     ) -> (Vec<u8>, u64) {
         let counter = pack_counter(phase, path, num);
         let nonce = make_nonce(counter);
         let short = self.has(Caps::CAP_312);
         let hdr_len = if short { SHORT_HEADER_SIZE } else { HEADER_SIZE };
-        let mut wire = Vec::with_capacity(hdr_len + frame.len() + TAG_SIZE);
+        let total = prefix_space + hdr_len + frame.len() + TAG_SIZE;
+        let mut wire = Vec::with_capacity(total);
+        if prefix_space > 0 {
+            wire.resize(prefix_space, 0);
+        }
         wire.extend_from_slice(&self.sid.to_be_bytes());
         if short {
             wire.push((counter >> 56) as u8);
@@ -1007,55 +1064,69 @@ impl Session {
         } else {
             wire.extend_from_slice(&counter.to_be_bytes());
         }
-        let ct = state
+        let body_off = prefix_space + hdr_len;
+        wire.extend_from_slice(frame);
+        let (head, body) = wire.split_at_mut(body_off);
+        let aad = &head[prefix_space..body_off];
+        let tag = state
             .tx_cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: frame,
-                    aad: &wire,
-                },
-            )
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), aad, body)
             .expect("AES-256-GCM encryption cannot fail for valid UDP frame");
-        wire.extend_from_slice(&ct);
+        wire.extend_from_slice(tag.as_slice());
         (wire, counter)
     }
 
-    pub fn open_packet(&mut self, wire: &[u8]) -> Result<(Vec<u8>, PacketMeta), CryptoError> {
-        let short = self.has(Caps::CAP_312);
-        let hdr_len = if short { SHORT_HEADER_SIZE } else { HEADER_SIZE };
+    pub fn open_packet(&self, wire: &[u8]) -> Result<(Vec<u8>, PacketMeta), CryptoError> {
+        let hdr_len = self.header_len();
         if wire.len() < hdr_len + TAG_SIZE {
             return Err(CryptoError::Malformed);
         }
-        let sid = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]);
+        self.open_packet_parts(&wire[..hdr_len], &wire[hdr_len..])
+    }
+
+    pub fn open_packet_parts(
+        &self,
+        hdr: &[u8],
+        ct_and_tag: &[u8],
+    ) -> Result<(Vec<u8>, PacketMeta), CryptoError> {
+        let short = self.has(Caps::CAP_312);
+        let hdr_len = if short { SHORT_HEADER_SIZE } else { HEADER_SIZE };
+        if hdr.len() != hdr_len || ct_and_tag.len() < TAG_SIZE {
+            return Err(CryptoError::Malformed);
+        }
+        let sid = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         if sid != self.sid {
             return Err(CryptoError::Auth);
         }
-        let tag_byte = wire[4];
+        let tag_byte = hdr[4];
         let phase = (tag_byte >> 7) & 1;
         let path = tag_byte & 0x7f;
         let p = path as usize;
         if p >= MAX_PATHS {
             return Err(CryptoError::InvalidPath);
         }
-        let phase_state = match self.phase[phase as usize].as_deref_mut() {
+        let phase_state = match self.phase[phase as usize].as_deref() {
             Some(s) => s,
             None if phase == 0 => return Err(CryptoError::Phase0Destroyed),
             None => return Err(CryptoError::NotUpgraded),
         };
 
-        let num = if short {
-            let low24 = (u64::from(wire[5]) << 16) | (u64::from(wire[6]) << 8) | u64::from(wire[7]);
-            reconstruct_num24(phase_state.rx_win[p].next_expected(), low24)
-        } else {
-            let ctr_arr: [u8; 8] = wire[4..12].try_into().map_err(|_| CryptoError::Malformed)?;
-            u64::from_be_bytes(ctr_arr) & NUM_MASK_56
+        let num = {
+            let win = phase_state.rx_win[p].lock();
+            let n = if short {
+                let low24 =
+                    (u64::from(hdr[5]) << 16) | (u64::from(hdr[6]) << 8) | u64::from(hdr[7]);
+                reconstruct_num24(win.next_expected(), low24)
+            } else {
+                let ctr_arr: [u8; 8] = hdr[4..12].try_into().map_err(|_| CryptoError::Malformed)?;
+                u64::from_be_bytes(ctr_arr) & NUM_MASK_56
+            };
+            // Pre-check replay window before spending CPU on AEAD open.
+            if !win.check(n) {
+                return Err(CryptoError::Replay);
+            }
+            n
         };
-
-        // Read-only replay check before AEAD open; window is mutated ONLY after AEAD succeeds.
-        if !phase_state.rx_win[p].check(num) {
-            return Err(CryptoError::Replay);
-        }
 
         let counter = pack_counter(phase, path, num);
         let nonce = make_nonce(counter);
@@ -1064,13 +1135,19 @@ impl Session {
             .decrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
-                    msg: &wire[hdr_len..],
-                    aad: &wire[..hdr_len],
+                    msg: ct_and_tag,
+                    aad: hdr,
                 },
             )
             .map_err(|_| CryptoError::Auth)?;
 
-        phase_state.rx_win[p].accept(num);
+        {
+            let mut win = phase_state.rx_win[p].lock();
+            if !win.check(num) {
+                return Err(CryptoError::Replay);
+            }
+            win.accept(num);
+        }
 
         let upgraded = phase == 1;
         if !upgraded && (plain.is_empty() || !Self::admit_frame_type(false, plain[0] & 0x3F)) {
@@ -1788,14 +1865,14 @@ fn row_is_independent(basis: &mut [Option<Vec<u8>>], mut row: Vec<u8>) -> bool {
         return false;
     };
     let inv = gf_inv(row[col]);
-    for j in 0..k {
-        row[j] = gf_mul(row[j], inv);
+    for cell in row.iter_mut().take(k) {
+        *cell = gf_mul(*cell, inv);
     }
     for slot in basis.iter_mut().flatten() {
         let f = slot[col];
         if f != 0 {
-            for j in 0..k {
-                slot[j] ^= gf_mul(f, row[j]);
+            for (dst, &r) in slot.iter_mut().zip(row.iter()).take(k) {
+                *dst ^= gf_mul(f, r);
             }
         }
     }
@@ -1949,8 +2026,8 @@ impl KemCollector {
             return Ok(None);
         };
         let inv = gf_inv(row[col]);
-        for j in 0..k {
-            row[j] = gf_mul(row[j], inv);
+        for cell in row.iter_mut().take(k) {
+            *cell = gf_mul(*cell, inv);
         }
         for b in sym.iter_mut() {
             *b = gf_mul(*b, inv);
@@ -1958,8 +2035,8 @@ impl KemCollector {
         for slot in self.pivots.iter_mut().flatten() {
             let f = slot.0[col];
             if f != 0 {
-                for j in 0..k {
-                    slot.0[j] ^= gf_mul(f, row[j]);
+                for (dst, &r) in slot.0.iter_mut().zip(row.iter()).take(k) {
+                    *dst ^= gf_mul(f, r);
                 }
                 for (d, &s) in slot.1.iter_mut().zip(sym.iter()) {
                     *d ^= gf_mul(f, s);
@@ -2282,7 +2359,7 @@ mod tests {
         assert_eq!(hi.kem_key.len(), MLKEM768_EK_LEN);
         assert!(hi.sealed.len() >= 40);
 
-        let (binding_id, mut srv, path_join, reply) = responder.respond(&hi).expect("hybrid reply");
+        let (binding_id, srv, path_join, reply) = responder.respond(&hi).expect("hybrid reply");
         assert_eq!(binding_id, "hy-a");
         assert!(path_join.is_none());
         assert_eq!(reply.kem_cipher.len(), MLKEM768_CT_LEN);
@@ -2337,7 +2414,7 @@ mod tests {
             caps,
         );
         let (init, hi) = HybridInitiator::new(psk, caps, None).expect("init");
-        let (_, mut srv, _, reply) = responder.respond(&hi).expect("reply");
+        let (_, srv, _, reply) = responder.respond(&hi).expect("reply");
         let cli = init.finish(&reply).expect("finish");
 
         // Forged packet with counter = 1_000_000 fails AEAD and does NOT advance replay window.

@@ -188,3 +188,87 @@ test('Tsubasa protocol filter, neutral badges, and port-range pill work across f
 
   assert.match(topoView, /\{\s*value:\s*'tsubasa',\s*label:\s*'Tsubasa'\s*\}/)
 })
+
+test('buildTopologyLayout layers multi-hop peer DAG chains into 2..5 horizontal columns with valid userSpaceOnUse edge coordinates', () => {
+  const layout = loadTs('lib/topologyLayout.ts')
+
+  const peers = [
+    { id: 'peer-a', name: 'NAT-Ingress-A', abnormal: false, hasInbound: false },
+    { id: 'peer-b', name: 'Relay-VPS-B', abnormal: false, hasInbound: true },
+    { id: 'peer-c', name: 'NAT-Egress-C', abnormal: false, hasInbound: false },
+    { id: 'peer-iso', name: 'Standalone-Peer', abnormal: false, hasInbound: false },
+  ]
+  const links = [
+    { key: 'peer-a->peer-b', fromId: 'peer-a', toId: 'peer-b', count: 1, enabled: 1, linked: 1, abnormal: false, direction: 'forward' },
+    { key: 'peer-b->peer-c', fromId: 'peer-b', toId: 'peer-c', count: 1, enabled: 1, linked: 1, abnormal: false, direction: 'reverse' },
+  ]
+
+  const res = layout.buildTopologyLayout({ peers, links })
+  assert.equal(res.columns.length, 3, `Expected 3 horizontal DAG columns for A -> B -> C, got ${res.columns?.length}`)
+
+  const nodeA = res.nodes.find((n) => n.id === 'peer-a')
+  const nodeB = res.nodes.find((n) => n.id === 'peer-b')
+  const nodeC = res.nodes.find((n) => n.id === 'peer-c')
+  const nodeIso = res.nodes.find((n) => n.id === 'peer-iso')
+  assert.ok(nodeA && nodeB && nodeC && nodeIso, 'All peers must be positioned in layout.nodes')
+
+  // 3 distinct horizontal column X coordinates: x_A < x_B < x_C
+  assert.ok(nodeA.x < nodeB.x && nodeB.x < nodeC.x, `Expected x_A (${nodeA.x}) < x_B (${nodeB.x}) < x_C (${nodeC.x})`)
+  assert.equal(nodeA.columnIndex, 0)
+  assert.equal(nodeB.columnIndex, 1)
+  assert.equal(nodeC.columnIndex, 2)
+  assert.equal(nodeIso.columnIndex, -1)
+  assert.equal(nodeIso.connected, false)
+  assert.ok(res.isolatedSectionY !== null && nodeIso.y > res.isolatedSectionY, 'Isolated peer must sit below isolatedSectionY')
+
+  // Valid userSpaceOnUse horizontal edge coordinates along A -> B and B -> C
+  assert.ok(res.leftX + res.nodeWidth < res.rightX, 'Overall leftX + nodeWidth must be < rightX for userSpaceOnUse gradients')
+  const edgeAB = res.edges.find((e) => e.key === 'peer-a->peer-b')
+  const edgeBC = res.edges.find((e) => e.key === 'peer-b->peer-c')
+  assert.ok(edgeAB && edgeBC, 'Both hop edges must be positioned')
+  assert.ok(edgeAB.x1 < edgeAB.x2, `Expected horizontal forward span x1 < x2 on A->B, got ${edgeAB.x1} -> ${edgeAB.x2}`)
+  assert.ok(edgeBC.x1 < edgeBC.x2, `Expected horizontal forward span x1 < x2 on B->C, got ${edgeBC.x1} -> ${edgeBC.x2}`)
+  assert.match(edgeAB.path, /^M \d+(\.\d+)? \d+(\.\d+)? C /)
+  assert.match(edgeBC.path, /^M \d+(\.\d+)? \d+(\.\d+)? C /)
+
+  // 4-hop chain (5 nodes) produces 5 dynamic columns (upper bound of 2..=5)
+  const fivePeers = ['n0', 'n1', 'n2', 'n3', 'n4'].map((id, i) => ({
+    id,
+    name: `Hop-${i}`,
+    abnormal: false,
+    hasInbound: i > 0 && i < 4,
+  }))
+  const fourHops = [
+    { key: 'n0->n1', fromId: 'n0', toId: 'n1', count: 1, enabled: 1, linked: 1, abnormal: false },
+    { key: 'n1->n2', fromId: 'n1', toId: 'n2', count: 1, enabled: 1, linked: 1, abnormal: false },
+    { key: 'n2->n3', fromId: 'n2', toId: 'n3', count: 1, enabled: 1, linked: 1, abnormal: false },
+    { key: 'n3->n4', fromId: 'n3', toId: 'n4', count: 1, enabled: 1, linked: 1, abnormal: false },
+  ]
+  const res5 = layout.buildTopologyLayout({ peers: fivePeers, links: fourHops })
+  assert.equal(res5.columns.length, 5)
+  for (let i = 0; i < 4; i++) {
+    assert.ok(res5.columns[i].x < res5.columns[i + 1].x)
+  }
+
+  // Span-layer edge (A -> C alongside A -> B -> C) & opposite-route cycle breaking (A -> B and B -> A) stay finite and collision-free
+  const spanRes = layout.buildTopologyLayout({
+    peers: peers.slice(0, 3),
+    links: [
+      ...links,
+      { key: 'peer-a->peer-c', fromId: 'peer-a', toId: 'peer-c', count: 1, enabled: 1, linked: 1, abnormal: false },
+    ],
+  })
+  assert.equal(spanRes.columns.length, 3)
+  const edgeAC = spanRes.edges.find((e) => e.key === 'peer-a->peer-c')
+  assert.ok(edgeAC && edgeAC.x1 < edgeAC.x2)
+
+  const biRes = layout.buildTopologyLayout({
+    peers: peers.slice(0, 2),
+    links: [
+      { key: 'peer-a->peer-b', fromId: 'peer-a', toId: 'peer-b', count: 1, enabled: 1, linked: 1, abnormal: false },
+      { key: 'peer-b->peer-a', fromId: 'peer-b', toId: 'peer-a', count: 1, enabled: 1, linked: 1, abnormal: false },
+    ],
+  })
+  assert.equal(biRes.columns.length, 2)
+  assert.equal(biRes.edges.length, 2)
+})

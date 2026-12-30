@@ -30,4 +30,5 @@ cat <<EOF
   docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
 
 打开 Web 控制台输入该安全令牌，手工注册唯一管理员邮箱与密码后，安装入口将自动销毁并永久锁定。
+随后可在控制台「节点管理 (/nodes)」创建对等节点，并一键复制生成的 "veilink node" 命令接入任意中转或内网主机。
 EOF

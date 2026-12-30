@@ -133,7 +133,7 @@ jobs:
           printf '%s\n' \
             "Source: https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}" \
             "Version: ${tag}" \
-            "Unified executable: master|server|client|admin|keys subcommands." \
+            "Unified executable: master|node|server|client|admin|keys subcommands." \
             "Management Web assets (React 19) are embedded in the veilink binary." > ../release-pkg/BUILD.txt
           tar -czf "../release-packages/veilink-${GOOS}-${GOARCH}.tar.gz" -C ../release-pkg .
       - name: Upload package artifact

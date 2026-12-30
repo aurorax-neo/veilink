@@ -1,81 +1,82 @@
 /* ============================================================================
-   Veilink Design Tokens — Precision Network Operations Workbench
-   - 1%-3% warm-neutral surface elevation steps (no pure #000 or gray wash)
+   Veilink Design Tokens — Titanium Stage (App-in-Frame Operations Instrument)
+   - Titanium Graphite dark frame (#090b0e -> #10141b inset stage -> #161b24)
+   - Cool Architectural Stone light frame (#e8edf3 -> #f7f9fc stage -> #ffffff)
    - Strict 4-tier typography scale (--fs-metric / title / body / caption)
-   - Single accent color (--accent); semantic colors strictly for live status
+   - Single Glacier Sky accent (--accent); status colors strictly for health
    - Dark-mode variable font weight compensation (-40 units: 360/460/560/660)
-   - Concentric radii (outer = inner + gap) and downward single-light shadows
    ============================================================================ */
 
 :root {
   color-scheme: dark;
 
-  /* Surface elevation ladder (dark, warm neutral) */
-  --surface-0: #0b0b0a;
-  --surface-1: #151515;
-  --surface-2: #1a1a19;
-  --surface-3: #20201e;
-  --surface-4: #272724;
-  --surface-hover: #242422;
-  --surface-active: #2c2c29;
-  --surface-input: #131312;
+  /* Surface elevation ladder (Titanium Graphite: outer frame -> inset stage -> panels) */
+  --surface-0: #090b0e;
+  --surface-1: #10141b;
+  --surface-2: #161b24;
+  --surface-3: #1d2430;
+  --surface-4: #252e3d;
+  --surface-hover: #1b222d;
+  --surface-active: #232b39;
+  --surface-input: #0c1016;
 
-  /* Text hierarchy */
-  --text-primary: #efefec;
-  --text-secondary: #a8a8a3;
-  --text-muted: #787872;
-  --text-inverse: #0b0b0a;
+  /* Text hierarchy (WCAG AA >= 5.4:1 for --text-muted on --surface-1/2) */
+  --text-primary: #ecf1f7;
+  --text-secondary: #a7b3c4;
+  --text-muted: #8391a6;
+  --text-inverse: #06121c;
 
-  /* Hairline dividers (single-border discipline) */
-  --line-hairline: rgba(255, 255, 255, 0.065);
-  --line-subtle: rgba(255, 255, 255, 0.10);
-  --line-strong: rgba(255, 255, 255, 0.17);
+  /* Crisp metallic hairlines (single-border discipline) */
+  --line-hairline: rgba(226, 234, 245, 0.075);
+  --line-subtle: rgba(226, 234, 245, 0.12);
+  --line-strong: rgba(226, 234, 245, 0.20);
 
-  /* Single brand accent */
-  --accent: #14b8a6;
-  --accent-strong: #2dd4bf;
-  --accent-soft: rgba(20, 184, 166, 0.13);
-  --accent-soft-hover: rgba(20, 184, 166, 0.21);
-  --accent-border: rgba(45, 212, 191, 0.30);
+  /* Single brand accent — Glacier Sky */
+  --accent: #0ea5e9;
+  --accent-strong: #38bdf8;
+  --accent-soft: rgba(14, 165, 233, 0.14);
+  --accent-soft-hover: rgba(14, 165, 233, 0.22);
+  --accent-border: rgba(56, 189, 248, 0.30);
 
   /* Semantic health / risk / offline telemetry (status-only) */
-  --good: #34d399;
-  --good-soft: rgba(52, 211, 153, 0.14);
-  --good-border: rgba(52, 211, 153, 0.28);
-  --warn: #fbbf24;
-  --warn-soft: rgba(251, 191, 36, 0.14);
-  --warn-border: rgba(251, 191, 36, 0.28);
+  --good: #10b981;
+  --good-soft: rgba(16, 185, 129, 0.14);
+  --good-border: rgba(16, 185, 129, 0.28);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(245, 158, 11, 0.28);
   --bad: #f87171;
   --bad-solid: #dc2626;
   --bad-soft: rgba(248, 113, 113, 0.14);
   --bad-border: rgba(248, 113, 113, 0.28);
-  --info: #38bdf8;
-  --info-soft: rgba(56, 189, 248, 0.14);
-  --info-border: rgba(56, 189, 248, 0.30);
+  --info: #b8cae0;
+  --info-soft: rgba(148, 174, 206, 0.15);
+  --info-border: rgba(148, 174, 206, 0.32);
 
   /* High-separation neutral pills & recessed controls (protocol tags & buttons) */
-  --badge-neutral-bg: rgba(255, 255, 255, 0.08);
-  --badge-neutral-border: rgba(255, 255, 255, 0.16);
-  --badge-neutral-fg: #dadad4;
-  --control-bg: rgba(255, 255, 255, 0.07);
-  --control-bg-hover: rgba(255, 255, 255, 0.12);
-  --segmented-track: rgba(0, 0, 0, 0.34);
-  --segmented-thumb: #2b2b28;
-  --segmented-thumb-border: rgba(255, 255, 255, 0.14);
-  --segmented-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
-  --switch-off-bg: rgba(255, 255, 255, 0.14);
-  --surface-nested: rgba(255, 255, 255, 0.032);
+  --badge-neutral-bg: rgba(226, 234, 245, 0.07);
+  --badge-neutral-border: rgba(226, 234, 245, 0.15);
+  --badge-neutral-fg: #d5dce6;
+  --control-bg: rgba(226, 234, 245, 0.06);
+  --control-bg-hover: rgba(226, 234, 245, 0.11);
+  --segmented-track: #0b0e14;
+  --segmented-thumb: #1f2735;
+  --segmented-thumb-border: rgba(226, 234, 245, 0.15);
+  --segmented-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --switch-off-bg: rgba(226, 234, 245, 0.15);
+  --surface-nested: rgba(226, 234, 245, 0.03);
 
-  /* Interlocking focus depth (Spec 6.2) */
-  --focus-ring: rgba(45, 212, 191, 0.45);
-  --focus-depth: rgba(0, 0, 0, 0.55);
-  --focus-inset: rgba(0, 0, 0, 0.38);
+  /* Interlocking focus depth */
+  --focus-ring: rgba(56, 189, 248, 0.46);
+  --focus-depth: rgba(0, 0, 0, 0.56);
+  --focus-inset: rgba(0, 0, 0, 0.40);
 
   /* Single overhead light source — downward 2-layer shadows only */
+  --shadow-stage: 0 4px 20px -4px rgba(0, 0, 0, 0.52), 0 1px 2px rgba(0, 0, 0, 0.34);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px -4px rgba(0, 0, 0, 0.36);
-  --shadow-popover: 0 4px 12px -2px rgba(0, 0, 0, 0.44), 0 14px 32px -6px rgba(0, 0, 0, 0.62);
-  --shadow-modal: 0 8px 24px -4px rgba(0, 0, 0, 0.52), 0 24px 56px -12px rgba(0, 0, 0, 0.74);
-  --backdrop: rgba(8, 8, 7, 0.64);
+  --shadow-popover: 0 4px 14px -2px rgba(0, 0, 0, 0.48), 0 16px 34px -6px rgba(0, 0, 0, 0.66);
+  --shadow-modal: 0 10px 28px -4px rgba(0, 0, 0, 0.56), 0 28px 60px -12px rgba(0, 0, 0, 0.78);
+  --backdrop: rgba(5, 7, 10, 0.68);
 
   /* Strict 4-tier typography scale (zero intermediate drift) */
   --fs-metric: 24px;
@@ -96,16 +97,17 @@
   /* Concentric radii (outer = inner + gap) */
   --radius-xs: 6px;
   --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 20px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
 
-  /* Shell geometry */
+  /* Titanium Stage Shell geometry */
   --sidebar-width: 224px;
-  --sidebar-collapsed: 60px;
-  --header-height: 48px;
+  --sidebar-collapsed: 64px;
+  --header-height: 54px;
   --topbar-height: var(--header-height);
   --shell-pad-top: 16px;
+  --stage-inset: 8px;
 
   /* Motion curves */
   --ease-stream: cubic-bezier(0.16, 1, 0.3, 1);
@@ -116,35 +118,35 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* Surface elevation ladder (light, opaque warm-paper steps) */
-  --surface-0: #f5f5f3;
-  --surface-1: #fafaf8;
-  --surface-2: #fcfcfb;
-  --surface-3: #f0f0ec;
-  --surface-4: #e6e6e0;
-  --surface-hover: #ecece7;
-  --surface-active: #e4e4de;
+  /* Surface elevation ladder (Cool Architectural Titanium: outer frame -> inset stage -> pure white sheets) */
+  --surface-0: #e8edf3;
+  --surface-1: #f7f9fc;
+  --surface-2: #ffffff;
+  --surface-3: #eef2f7;
+  --surface-4: #e2e8f0;
+  --surface-hover: #edf2f7;
+  --surface-active: #e2e8f0;
   --surface-input: #ffffff;
 
-  --text-primary: #181816;
-  --text-secondary: #565651;
-  --text-muted: #76766f;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
   --text-inverse: #ffffff;
 
-  --line-hairline: rgba(24, 24, 22, 0.065);
-  --line-subtle: rgba(24, 24, 22, 0.10);
-  --line-strong: rgba(24, 24, 22, 0.16);
+  --line-hairline: rgba(15, 23, 42, 0.07);
+  --line-subtle: rgba(15, 23, 42, 0.11);
+  --line-strong: rgba(15, 23, 42, 0.18);
 
-  /* Single brand accent (high-contrast teal on warm paper) */
-  --accent: #0f766e;
-  --accent-strong: #0d6962;
-  --accent-soft: rgba(15, 118, 110, 0.10);
-  --accent-soft-hover: rgba(15, 118, 110, 0.16);
-  --accent-border: rgba(15, 118, 110, 0.28);
+  /* Single brand accent (high-contrast Glacier Sky on crisp light sheet) */
+  --accent: #0284c7;
+  --accent-strong: #0369a1;
+  --accent-soft: rgba(2, 132, 199, 0.10);
+  --accent-soft-hover: rgba(2, 132, 199, 0.16);
+  --accent-border: rgba(2, 132, 199, 0.28);
 
   --good: #059669;
-  --good-soft: rgba(5, 150, 105, 0.11);
-  --good-border: rgba(5, 150, 105, 0.25);
+  --good-soft: rgba(5, 150, 105, 0.10);
+  --good-border: rgba(5, 150, 105, 0.24);
   --warn: #d97706;
   --warn-soft: rgba(217, 119, 6, 0.11);
   --warn-border: rgba(217, 119, 6, 0.25);
@@ -152,30 +154,31 @@
   --bad-solid: #dc2626;
   --bad-soft: rgba(220, 38, 38, 0.10);
   --bad-border: rgba(220, 38, 38, 0.24);
-  --info: #0284c7;
-  --info-soft: rgba(2, 132, 199, 0.10);
-  --info-border: rgba(2, 132, 199, 0.25);
+  --info: #334155;
+  --info-soft: rgba(51, 65, 85, 0.10);
+  --info-border: rgba(51, 65, 85, 0.24);
 
-  --badge-neutral-bg: #efefe9;
-  --badge-neutral-border: rgba(24, 24, 22, 0.15);
-  --badge-neutral-fg: #3b3b36;
+  --badge-neutral-bg: #f1f5f9;
+  --badge-neutral-border: rgba(15, 23, 42, 0.14);
+  --badge-neutral-fg: #334155;
   --control-bg: #ffffff;
-  --control-bg-hover: #f2f2ed;
-  --segmented-track: #e9e9e3;
+  --control-bg-hover: #f1f5f9;
+  --segmented-track: #e9eef5;
   --segmented-thumb: #ffffff;
-  --segmented-thumb-border: rgba(24, 24, 22, 0.12);
-  --segmented-thumb-shadow: 0 1px 2px rgba(24, 24, 22, 0.08);
-  --switch-off-bg: rgba(24, 24, 22, 0.16);
-  --surface-nested: #f7f7f4;
+  --segmented-thumb-border: rgba(15, 23, 42, 0.12);
+  --segmented-thumb-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --switch-off-bg: rgba(15, 23, 42, 0.16);
+  --surface-nested: #f3f6fa;
 
-  --focus-ring: rgba(15, 118, 110, 0.36);
-  --focus-depth: rgba(24, 24, 22, 0.10);
-  --focus-inset: rgba(24, 24, 22, 0.06);
+  --focus-ring: rgba(2, 132, 199, 0.38);
+  --focus-depth: rgba(15, 23, 42, 0.09);
+  --focus-inset: rgba(15, 23, 42, 0.05);
 
-  --shadow-card: 0 1px 2px rgba(24, 24, 22, 0.05), 0 4px 12px -4px rgba(24, 24, 22, 0.07);
-  --shadow-popover: 0 4px 12px -2px rgba(24, 24, 22, 0.08), 0 14px 28px -6px rgba(24, 24, 22, 0.13);
-  --shadow-modal: 0 8px 24px -4px rgba(24, 24, 22, 0.12), 0 24px 52px -12px rgba(24, 24, 22, 0.18);
-  --backdrop: rgba(24, 24, 22, 0.34);
+  --shadow-stage: 0 2px 10px -2px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -4px rgba(15, 23, 42, 0.06);
+  --shadow-popover: 0 6px 16px -3px rgba(15, 23, 42, 0.10), 0 16px 32px -6px rgba(15, 23, 42, 0.14);
+  --shadow-modal: 0 10px 28px -4px rgba(15, 23, 42, 0.14), 0 28px 56px -12px rgba(15, 23, 42, 0.20);
+  --backdrop: rgba(15, 23, 42, 0.38);
 
   /* Light mode normal font weights */
   --fw-regular: 400;
