@@ -1,0 +1,21 @@
+# Veilink Official Documentation
+
+> Veilink is a 100% pure-Rust, single-binary private peer transit and intranet penetration system with an embedded React 19 Web console. It unifies equal peer nodes (`veilink node`) so tunnel connection direction is completely decoupled from application traffic direction.
+
+- Repository: https://github.com/aurorax-neo/veilink
+- Documentation Site: https://aurorax-neo.github.io/veilink/
+- Releases: https://github.com/aurorax-neo/veilink/releases
+- Container Image: `ghcr.io/aurorax-neo/veilink:latest` (amd64 / arm64)
+- License: PolyForm-Noncommercial-1.0.0
+
+## Documentation Sections
+
+- [Overview](https://aurorax-neo.github.io/veilink/#/overview): Core architecture, interactive 4-topology sandbox, security boundaries, and task navigation matrix.
+- [60-Second Quickstart](https://aurorax-neo.github.io/veilink/#/quickstart): Launch `veilink master`, claim the one-time `.install_secret`, enroll peer nodes, and create your first forwarding route.
+- [Equal Peer Architecture & 4 Topologies](https://aurorax-neo.github.io/veilink/#/architecture): Single-hop 0-RTT forward transit, 1–4 hop zero-port chain transit, dual-NAT relay bridge, and reverse FRP penetration, backed by `authorize_peer_route_hop` (`TTL <= 4`) whitelist enforcement.
+- [Production Control Plane & HTTPS](https://aurorax-neo.github.io/veilink/#/production): Nginx HTTPS reverse proxy (`proxy_buffering off`, CSRF Host header preservation), native Master HTTPS, and isolated LAN HTTP.
+- [Peer Node Enrollment & Air-Gapped Mode](https://aurorax-neo.github.io/veilink/#/nodes): Host-network listener peers, Bridge-network outbound peers, `offline-state.json` standalone deployment, and post-enrollment token cleanup.
+- [Transport Protocols & Multiplexing](https://aurorax-neo.github.io/veilink/#/protocols): Up to 8 coexisting TCP+UDP listener stacks per peer (`VLESS + REALITY / TLS 1.3 / Vision / ML-DSA-65 / PQ-Encryption`, `XHTTP H1/H2/H3`, `Hysteria2`, `Tsubasa v2` SIMD `GF(256)` FEC) and lossless `XUDP <-> Datagram` bridging.
+- [CLI Subcommands & Flags Reference](https://aurorax-neo.github.io/veilink/#/cli): Complete flag tables for `veilink master`, `veilink node` (`server` / `client`), `veilink admin`, `veilink keys`, and offline cryptographic generators.
+- [Hardware & Lossy Network Benchmarks](https://aurorax-neo.github.io/veilink/#/benchmarks): 24-vCPU Xeon E5 multi-process serial throughput/latency/memory results (up to 14.45 Gbps 8-stream TCP) and `tc netem` 30ms RTT + 5% bidirectional packet-loss FEC benchmarks.
+- [Operations, Backup, Upgrade & Troubleshooting](https://aurorax-neo.github.io/veilink/#/operations): Signal semantics, live token-bucket rate limiting, `tools/backup-master.sh` offline backup/restore, `v0.8.x -> v0.9.x` zero-downtime rolling upgrades, and layered troubleshooting.
