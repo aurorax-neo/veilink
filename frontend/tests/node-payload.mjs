@@ -546,7 +546,7 @@ test('Tsubasa quic & obfs payloads normalize domains, reject overflow & invalid 
 
   // IP literal look_domain rejected
   draft.tsubasaLookDomain = '1.1.1.1'
-  assert.throws(() => payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel), /伪装域名|look_domain/)
+  assert.throws(() => payload.buildNodeSavePayload('server', draft, endpoints, originalTunnel), /握手域名|look_domain/)
 
   // Invalid max_rate rejected
   draft.tsubasaLookDomain = 'cloudflare.com'
@@ -1142,4 +1142,96 @@ test('generateDefaultNodeName produces unique RFC 4122 v4 UUIDs and nodeToMultiD
   assert.match(d1.meta.name, uuidV4Re)
   assert.match(d2.draft.name, uuidV4Re)
   assert.notEqual(d1.meta.name, d2.draft.name)
+})
+
+test('New inbound node requires explicit public host instead of 127.0.0.1 trap, prefills online public telemetry IP, detects loopback hosts, and tags multi-protocol errors with tunnelIndex', () => {
+  const { format, payload } = loadModules()
+
+  // 1. Brand-new node drafts never prefill 127.0.0.1 as public connect host
+  const freshMulti = payload.nodeToMultiDraft(undefined, 'fresh-peer')
+  assert.equal(freshMulti.sharedEndpoints[0].host, '')
+  const freshSingle = payload.nodeToDraft(undefined, 'fresh-single')
+  assert.equal(freshSingle.endpoints[0].host, '')
+
+  // Saving an inbound peer with blank public host fails with an explicit public-address prompt
+  Object.assign(freshMulti.tunnels[0].config, {
+    protocol: 'vless',
+    transport: 'tcp',
+    security: 'reality',
+    dest: 'www.microsoft.com:443',
+    privateKey: 'privkey1',
+    shortIDs: '01020304',
+    names: 'www.microsoft.com',
+  })
+  assert.throws(
+    () => payload.buildPeerNodeSavePayload(freshMulti.meta, true, freshMulti.sharedEndpoints, freshMulti.tunnels),
+    /公网可达 IP 或域名/,
+  )
+
+  // 2. Existing pure-outbound online node with public telemetry IPv4 prefills sharedEndpoints[0].host when edited, whereas private LAN IP is not treated as public
+  const onlineWithPublicIp = payload.nodeToMultiDraft({
+    id: 'peer-pub',
+    name: 'tokyo-edge',
+    role: 'peer',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 200,
+    error: '',
+    telemetry: {
+      exit_ipv4: '203.0.113.77',
+      facts: { ipv4: '192.168.1.20' },
+    },
+  })
+  assert.equal(onlineWithPublicIp.sharedEndpoints[0].host, '203.0.113.77')
+
+  const onlineLanOnly = payload.nodeToMultiDraft({
+    id: 'peer-lan',
+    name: 'home-nas',
+    role: 'peer',
+    address: '',
+    port: 0,
+    revoked: false,
+    desired_revision: 1,
+    applied_revision: 1,
+    last_seen: 200,
+    error: '',
+    telemetry: {
+      facts: { ipv4: '192.168.1.20' },
+    },
+  })
+  assert.equal(onlineLanOnly.sharedEndpoints[0].host, '')
+
+  // 3. Loopback detector flags 127.0.0.1, ::1, [::1], and localhost
+  assert.equal(format.isLoopbackHost('127.0.0.1'), true)
+  assert.equal(format.isLoopbackHost('127.0.1.1'), true)
+  assert.equal(format.isLoopbackHost('::1'), true)
+  assert.equal(format.isLoopbackHost('[::1]'), true)
+  assert.equal(format.isLoopbackHost('localhost'), true)
+  assert.equal(format.isLoopbackHost('203.0.113.77'), false)
+  assert.equal(format.isLoopbackHost('edge.example.com'), false)
+
+  // 4. Multi-protocol validation errors carry numeric tunnelIndex so NodeEditorModal auto-switches to the failing tab
+  freshMulti.sharedEndpoints[0].host = '203.0.113.77'
+  const tab2 = payload.createNewTunnelDraftEntry(freshMulti.tunnels, freshMulti.sharedEndpoints)
+  Object.assign(tab2.config, {
+    protocol: 'hysteria2',
+    transport: 'quic',
+    security: 'tls',
+    cert: DEMO_CERT,
+    key: DEMO_KEY,
+    password: '', // missing password on tab index 1
+  })
+  freshMulti.tunnels.push(tab2)
+
+  let caughtErr = null
+  try {
+    payload.buildPeerNodeSavePayload(freshMulti.meta, true, freshMulti.sharedEndpoints, freshMulti.tunnels)
+  } catch (err) {
+    caughtErr = err
+  }
+  assert.ok(caughtErr, 'Expected tab 2 validation failure')
+  assert.equal(caughtErr.tunnelIndex, 1)
 })

@@ -1,13 +1,15 @@
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
-import { Plus, Sparkles, Trash2, Upload } from 'lucide-react'
+import { Plus, RefreshCw, Sparkles, Trash2, Upload, X } from 'lucide-react'
 import { api } from '../api'
-import { endpoint as formatEndpoint, listenOverlap, PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
+import { useConsole } from '../context/ConsoleContext'
+import { endpoint as formatEndpoint, isLoopbackHost, listenOverlap, PEM_MAX_BYTES, truncateFileName, validatePEM } from '../format'
 import {
   backfillTunnelDraftEntries,
   buildMultiNodeSavePayload,
   buildPeerNodeSavePayload,
   createNewTunnelDraftEntry,
   effectiveXhttpMode,
+  generateDefaultNodeName,
   isFlowAllowed,
   MAX_SERVER_TUNNELS,
   nodeToMultiDraft,
@@ -24,9 +26,9 @@ import {
   type XhttpMode,
 } from '../lib/nodePayload'
 import type { ConnectEndpoint, Node, NodeRole } from '../types'
-import { Badge, InlineAlert } from './ui/Badge'
+import { Alert, Badge, InlineAlert } from './ui/Badge'
 import { Checkbox, Collapsible, SecretField, Segmented, Select } from './ui/Controls'
-import { Modal } from './ui/Overlays'
+import { ConfirmModal, Modal } from './ui/Overlays'
 
 type PEMField = 'cert' | 'key' | 'ca'
 type GenerateKind = 'reality' | 'short_id' | 'mldsa65' | 'vless' | 'hysteria2' | 'tsubasa' | 'certificate'
@@ -44,6 +46,7 @@ function formatPortRange(start: number, end: number): string {
 }
 
 const NODE_DRAFT_KEY = 'veilink_react_node_draft_v2'
+const DEFAULT_LOCAL_LISTEN = '127.0.0.1'
 
 function emptyUploadState(): UploadStateMap {
   return {
@@ -70,7 +73,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   onClose: () => void
   onSaved: (saved: Node) => Promise<void>
 }) {
+  const { toast } = useConsole()
   const isServer = role !== 'client'
+  const nameInputRef = useRef<HTMLInputElement | null>(null)
   const init = useMemo(() => nodeToMultiDraft(node || undefined, defaultName), [node, defaultName])
 
   const [meta, setMeta] = useState<NodeMetaDraft>(init.meta)
@@ -102,6 +107,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   useEffect(() => {
     if (!sessionKey) {
       snapshotSessionRef.current = ''
+      setHasSavedDraft(false)
       return
     }
     const targetNode = nodeRef.current
@@ -160,8 +166,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
         setTunnels(backfillTunnelDraftEntries(parsed.tunnels))
         setActiveIdx(0)
       }
-      setHasSavedDraft(false)
-    } catch { /* ignore */ }
+    } catch {
+      try { globalThis.sessionStorage?.removeItem(NODE_DRAFT_KEY) } catch { /* ignore */ }
+    } finally { setHasSavedDraft(false) }
   }
 
   const discardDraft = () => {
@@ -258,7 +265,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
     const [start, end] = tunnelDraftPortRange(draft)
     if (start < 1 || start > 65535) return { conflict: '', coexist: '' }
     const net = tunnelDraftNet(draft)
-    const host = draft.listen.trim() || '127.0.0.1'
+    const host = draft.listen.trim() || DEFAULT_LOCAL_LISTEN
     let coexistMsg = ''
     for (let i = 0; i < tunnels.length; i++) {
       if (i === safeIdx || !tunnels[i].enabled) continue
@@ -267,7 +274,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       if (otherStart < 1 || otherStart > 65535) continue
       if (start > otherEnd || otherStart > end) continue
       const otherNet = tunnelDraftNet(other.config)
-      const otherHost = other.config.listen.trim() || '127.0.0.1'
+      const otherHost = other.config.listen.trim() || DEFAULT_LOCAL_LISTEN
       if (otherNet === net && listenOverlap(host, otherHost)) {
         const overlapStart = Math.max(start, otherStart)
         const overlapEnd = Math.min(end, otherEnd)
@@ -408,10 +415,18 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       }
     }
     const effectiveMeta = node?.embedded ? { ...meta, mode: 'online' as const } : meta
-    const payload =
-      role === 'client'
-        ? buildMultiNodeSavePayload('client', effectiveMeta, sharedEndpoints, tunnels)
-        : buildPeerNodeSavePayload(effectiveMeta, enableInbound, sharedEndpoints, tunnels)
+    let payload: Record<string, unknown>
+    try {
+      payload =
+        role === 'client'
+          ? buildMultiNodeSavePayload('client', effectiveMeta, sharedEndpoints, tunnels)
+          : buildPeerNodeSavePayload(effectiveMeta, enableInbound, sharedEndpoints, tunnels)
+    } catch (err) {
+      if (err && typeof err === 'object' && typeof (err as { tunnelIndex?: unknown }).tunnelIndex === 'number') {
+        setActiveIdx((err as { tunnelIndex: number }).tunnelIndex)
+      }
+      throw err
+    }
     const saved = await api<Node>(meta.id ? `/nodes/${encodeURIComponent(meta.id)}` : '/nodes', meta.id ? 'PUT' : 'POST', payload)
     if (!node && isServer) discardDraft()
     await onSaved(saved)
@@ -419,8 +434,14 @@ export const NodeEditorModal = memo(function NodeEditorModal({
   }
 
   const enabledTunnelCount = tunnels.filter((t) => t.enabled).length
+  const hasSharedLoopback = enableInbound && sharedEndpoints.some((ep) => ep.enabled && isLoopbackHost(ep.host))
+  const hasCustomLoopback =
+    enableInbound &&
+    activeEntry.endpointMode === 'custom' &&
+    activeEntry.customEndpoints.some((ep) => ep.enabled && isLoopbackHost(ep.host))
 
   return (
+    <>
     <Modal
       open={open}
       onClose={onClose}
@@ -430,28 +451,53 @@ export const NodeEditorModal = memo(function NodeEditorModal({
       title={`${meta.id ? '编辑' : '新建'}节点`}
       saveLabel={meta.id ? '保存' : '创建'}
       disabled={readingPem || !!uploadErr || !!genBusy}
+      onError={(msg) => toast(msg, true, 'modal-err')}
       onSubmit={handleSave}
     >
-      {hasSavedDraft && !node && (
-        <div className="draft-banner" role="status">
-          <span>检测到未提交的节点草稿，是否继续编辑？</span>
-          <div className="action-group-end">
-            <button type="button" className="btn btn-sm btn-ghost" onClick={discardDraft}>丢弃</button>
-            <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
-          </div>
-        </div>
-      )}
-
       {/* Section 1: Basic Identity & Node Operating Mode */}
       <div className="form-section">
         <div className="field">
-          <label className="field-label" htmlFor="node-name">节点名称</label>
+          <div className="field-label">
+            <label htmlFor="node-name">节点名称</label>
+            {!meta.id && (
+              <div className="action-group-end">
+                {meta.name && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setMeta((p) => ({ ...p, name: '' }))
+                      nameInputRef.current?.focus()
+                    }}
+                  >
+                    <X size={13} />
+                    <span>清空</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setMeta((p) => ({ ...p, name: generateDefaultNodeName() }))}
+                >
+                  <RefreshCw size={13} />
+                  <span>随机 UUID</span>
+                </button>
+              </div>
+            )}
+          </div>
           <input
+            ref={nameInputRef}
             id="node-name"
             type="text"
             maxLength={128}
             required
+            placeholder="例如 hk-edge-01 或保留随机 UUID"
             value={meta.name}
+            onFocus={(e) => {
+              if (!meta.id && meta.name === defaultName) {
+                e.currentTarget.select()
+              }
+            }}
             onChange={(e) => setMeta((p) => ({ ...p, name: e.target.value }))}
           />
         </div>
@@ -491,12 +537,12 @@ export const NodeEditorModal = memo(function NodeEditorModal({
           <div className="subpanel-card" style={{ padding: 12, display: 'grid', gap: 6 }}>
             <Checkbox
               checked={enableInbound}
-              label="开启入站抗审查隧道监听（允许其它节点主动连入本节点）"
+              label="开启入站加密隧道监听（允许其它节点主动连入本节点）"
               onChange={setEnableInbound}
             />
             <span className="field-help">
               {enableInbound
-                ? '已开启入站监听：可配置公网可达地址与 1–8 套抗审查协议栈，允许其它节点主动连接本节点，同时保留主动出站与多跳中转能力。'
+                ? '已开启入站监听：可配置公网可达地址与 1–8 套加密隧道协议栈，允许其它节点主动连接本节点，同时保留主动出站与多跳中转能力。'
                 : '纯出站模式：无需公网 IP、端口或证书密钥即可一键创建节点，适合内网机器、家宽 NAS 或主动拨号发起端。'}
             </span>
           </div>
@@ -518,7 +564,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                     {
                       id: `endpoint-${Date.now()}-${prev.length}`,
                       name: prev.length ? `备用地址 ${prev.length}` : '首选地址',
-                      host: prev[0]?.host || '127.0.0.1',
+                      host: prev[0]?.host || '',
                       port: Number(tunnels[0]?.config.listenPort) || 443,
                       enabled: true,
                     },
@@ -532,6 +578,12 @@ export const NodeEditorModal = memo(function NodeEditorModal({
             <span className="field-help" style={{ marginTop: -4 }}>
               各协议栈默认共享此公网 IP / 域名并自动匹配各自的监听端口；如需套用 CDN 域名或独立端口映射，可在下方具体协议内切换为「自定义接入地址」。
             </span>
+
+            {hasSharedLoopback && (
+              <Alert tone="warn">
+                检测到回环地址（127.0.0.1 / ::1 / localhost）：远端节点拨号时将连接其自身本机而非当前节点，仅限单机本地联调使用。
+              </Alert>
+            )}
 
             {sharedEndpoints.map((ep, idx) => (
               <div
@@ -611,6 +663,24 @@ export const NodeEditorModal = memo(function NodeEditorModal({
               <div className="protocol-tabs" role="tablist" aria-label="网关协议栈列表">
                 {tunnels.map((entry, idx) => {
                   const l4 = tunnelDraftNet(entry.config).toUpperCase()
+                  const uMap = uploadsById[entry.id]
+                  const tabPemErr = uMap ? entryPemFields(true, entry.config).some((f) => Boolean(uMap[f]?.error)) : false
+                  const [eStart, eEnd] = tunnelDraftPortRange(entry.config)
+                  const eHost = entry.config.listen.trim() || DEFAULT_LOCAL_LISTEN
+                  const tabPortConflict =
+                    entry.enabled &&
+                    eStart >= 1 &&
+                    eStart <= 65535 &&
+                    tunnels.some((other, j) => {
+                      if (j === idx || !other.enabled) return false
+                      const [oStart, oEnd] = tunnelDraftPortRange(other.config)
+                      if (oStart < 1 || oStart > 65535 || eStart > oEnd || oStart > eEnd) return false
+                      return (
+                        tunnelDraftNet(other.config) === tunnelDraftNet(entry.config) &&
+                        listenOverlap(eHost, other.config.listen.trim() || DEFAULT_LOCAL_LISTEN)
+                      )
+                    })
+                  const tabHasIssue = tabPemErr || tabPortConflict
                   return (
                     <button
                       key={entry.id}
@@ -625,7 +695,10 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                         setHeadersError('')
                       }}
                     >
-                      <span className={`protocol-tab-dot${entry.enabled ? '' : ' off'}`} />
+                      <span
+                        className={`protocol-tab-dot${entry.enabled ? '' : ' off'}`}
+                        style={tabHasIssue ? { background: 'var(--bad)' } : undefined}
+                      />
                       <span>{tunnelDraftTabLabel(entry, idx)}</span>
                       <span className="protocol-tab-l4">{l4}</span>
                     </button>
@@ -758,7 +831,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                             {
                               id: `${item.id}-ep-${Date.now()}-${item.customEndpoints.length}`,
                               name: item.customEndpoints.length ? `备用入口 ${item.customEndpoints.length}` : '首选入口',
-                              host: sharedEndpoints[0]?.host || '127.0.0.1',
+                              host: sharedEndpoints[0]?.host || '',
                               port: Number(item.config.listenPort) || 443,
                               enabled: true,
                             },
@@ -770,6 +843,11 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                       <span>添加专属入口</span>
                     </button>
                   </div>
+                  {hasCustomLoopback && (
+                    <Alert tone="warn">
+                      检测到回环地址（127.0.0.1 / ::1 / localhost）：远端节点拨号时将连接其自身本机而非当前节点，仅限单机本地联调使用。
+                    </Alert>
+                  )}
                   {activeEntry.customEndpoints.map((ep, idx) => (
                     <div
                       key={ep.id}
@@ -963,9 +1041,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
 
                 <div className="form-grid-2">
                   <div className="field">
-                    <span className="field-label">伪装模式</span>
+                    <span className="field-label">报文封装模式</span>
                     <Segmented<'quic' | 'obfs'>
-                      ariaLabel="Tsubasa 伪装模式"
+                      ariaLabel="Tsubasa 报文封装模式"
                       value={draft.tsubasaLook}
                       onChange={(v) => updateDraft('tsubasaLook', v)}
                       options={[
@@ -976,9 +1054,9 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   </div>
                   {draft.tsubasaLook === 'obfs' ? (
                     <div className="field">
-                      <span className="field-label">首包前缀伪装</span>
+                      <span className="field-label">首包前缀格式</span>
                       <Segmented<'plain' | 'tls'>
-                        ariaLabel="Tsubasa 首包前缀伪装"
+                        ariaLabel="Tsubasa 首包前缀格式"
                         value={draft.tsubasaObfsPrefix}
                         onChange={(v) => updateDraft('tsubasaObfsPrefix', v)}
                         options={[
@@ -989,7 +1067,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                     </div>
                   ) : (
                     <div className="field">
-                      <label className="field-label" htmlFor="tsubasa-look-domain">伪装域名（look_domain）</label>
+                      <label className="field-label" htmlFor="tsubasa-look-domain">握手域名（look_domain）</label>
                       <input
                         id="tsubasa-look-domain"
                         className="mono ltr-force"
@@ -1198,7 +1276,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                     />
                   </div>
                   <div className="field">
-                    <label className="field-label" htmlFor="reality-sni">伪装域名（Server Names）</label>
+                    <label className="field-label" htmlFor="reality-sni">SNI 域名（Server Names）</label>
                     <input
                       id="reality-sni"
                       className="mono ltr-force"
@@ -1240,7 +1318,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   />
                 </div>
 
-                <Collapsible title="REALITY 后量子签名（ML-DSA-65）与爬取参数">
+                <Collapsible title="REALITY 后量子签名（ML-DSA-65）与扩展参数">
                   <div className="form-grid-2">
                     <div className="field">
                       <label className="field-label">SpiderX 起点</label>
@@ -1436,7 +1514,7 @@ export const NodeEditorModal = memo(function NodeEditorModal({
                   </div>
                 )}
 
-                <Collapsible title="XHTTP 高级伪装、自定义请求头与 xmux 调优">
+                <Collapsible title="XHTTP 高级传输、自定义请求头与 xmux 调优">
                   <div className="field">
                     <label className="field-label">自定义请求头（JSON 对象）</label>
                     <textarea
@@ -1697,5 +1775,16 @@ export const NodeEditorModal = memo(function NodeEditorModal({
         </>
       )}
     </Modal>
+    <ConfirmModal
+      open={open && hasSavedDraft && !node}
+      onClose={() => setHasSavedDraft(false)}
+      onCancel={discardDraft}
+      title="恢复未提交的节点草稿？"
+      description="检测到上次尚未保存的节点配置草稿，是否载入并继续编辑？"
+      cancelLabel="丢弃草稿"
+      confirmLabel="恢复草稿"
+      onConfirm={restoreDraft}
+    />
+    </>
   )
 })

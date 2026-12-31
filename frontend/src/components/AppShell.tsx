@@ -33,7 +33,7 @@ import { NotificationCenter } from './NotificationCenter'
 import { Tooltip } from './ui/Badge'
 import { CommandPalette, type CommandEntry } from './ui/CommandPalette'
 import { Dropdown } from './ui/Controls'
-import { hasBlockingOverlay } from './ui/Overlays'
+import { acquireModalLock, hasBlockingOverlay } from './ui/Overlays'
 import { Tour, type TourStep } from './ui/Tour'
 
 const NAV_GROUPS: Array<{
@@ -97,6 +97,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     dict,
     tourOpen,
     setTourOpen,
+    setNotificationsOpen,
   } = useConsole()
 
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
@@ -158,6 +159,23 @@ export function AppShell({ children }: { children: ReactNode }) {
   const railCollapsed = !isMobileViewport && collapsed
 
   useEffect(() => {
+    if (!mobileMenuOpen) return
+    setNotificationsOpen(false)
+    const releaseLock = acquireModalLock()
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setMobileMenuOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onEsc)
+    return () => {
+      window.removeEventListener('keydown', onEsc)
+      releaseLock()
+    }
+  }, [mobileMenuOpen, setNotificationsOpen])
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         if (hasBlockingOverlay()) return
@@ -205,7 +223,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const tourSteps = useMemo<TourStep[]>(
     () => [
       {
-        selector: '[data-tour="sidebar"]',
+        selector: '[data-tour="sidebar"], [data-tour="mobile-menu"]',
         title: dict.common.tourStep1Title,
         description: dict.common.tourStep1Desc,
       },
@@ -479,6 +497,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 className="icon-btn mobile-menu-btn"
+                data-tour="mobile-menu"
                 aria-label={dict.common.openMenu}
                 onClick={() => setMobileMenuOpen(true)}
               >
@@ -639,15 +658,21 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span>{dict.pages[id].title}</span>
           </a>
         ))}
-        <button
-          type="button"
-          className="mobile-dock-btn"
-          aria-expanded={mobileMenuOpen}
-          onClick={() => setMobileMenuOpen((v) => !v)}
-        >
-          <Menu size={17} />
-          <span>{dict.common.more}</span>
-        </button>
+        {(() => {
+          const isMorePage = page === 'logs' || page === 'audit' || page === 'settings' || page === 'account' || page === 'about'
+          return (
+            <button
+              type="button"
+              className="mobile-dock-btn"
+              aria-current={isMorePage ? 'page' : undefined}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              <Menu size={17} />
+              <span>{dict.common.more}</span>
+            </button>
+          )
+        })()}
       </nav>
 
       <CommandPalette open={cmdkOpen} onClose={() => setCmdkOpen(false)} commands={commands} />

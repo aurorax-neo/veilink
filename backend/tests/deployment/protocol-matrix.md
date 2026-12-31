@@ -4,7 +4,7 @@
 >
 > 自 `v0.9.0` 起，Veilink 已升级为**统一对等节点架构（`role="peer"`，`veilink node`，保留 `server`/`client` 兼容别名）**，底层协议栈与拓扑覆盖已大幅扩展（下文早期 Go/单跳反向章节保留作为历史回归归档）：
 >
-> 1. **四种拓扑全覆盖**：① 单跳 0-RTT 正向真转发（`A ──拨号──> B ──> Target`，含单跳 `VLESS + REALITY/TLS + Vision` 零额外头部直通拼接）、② `1–4` 跳同构/异构协议无落地链式中转（`A -> B -> C -> Target`）、③ 双 NAT 无公网桥接（`A -> B <- C`）、④ 传统单跳/多跳反向穿透（`A <- B`）。
+> 1. **四种拓扑全覆盖**：① 单跳 0-RTT 正向转发（`A ──拨号──> B ──> Target`，含单跳 `VLESS + REALITY/TLS + Vision` 零额外头部直通拼接）、② `1–4` 跳同构/异构协议无落地链式中转（`A -> B -> C -> Target`）、③ 双 NAT 无公网桥接（`A -> B <- C`）、④ 传统单跳/多跳反向穿透（`A <- B`）。
 > 2. **新增 `Tsubasa v2` 原生抗劣化 UDP 协议栈**（`backend/src/tunnel/tsubasa/`）：1-RTT `Argon2id + HKDF + X25519 + ML-KEM-768` 混合后量子握手（`quic` `1250B` Initial + DNS `ProbeRelay` 防放大回落，以及 `obfs` `plain`/`tls` + 1-flight Cauchy KEM 升级），支持 `AVX2 / SSSE3 / NEON` 加速的 `GF(256)` 滑窗 FEC、`1–16` 连续 UDP 端口多路径调度与包长黑洞自适应分片。
 > 3. **纯 Rust 抗审查指纹闭环**：`Hysteria2` 与 `XHTTP-H3` 接入纯 Rust `ChromeQuicSession`（Chrome 158 PQ `0x11ec` `X25519MLKEM768`、GREASE ECH `0xfe0d`、ALPS `0x44cd`、纯 Rust Brotli 证书压缩 `0x001b`）；`XHTTP-H2` 通过定制 `backend/vendor/h2` 对齐 Chromium `:method, :authority, :scheme, :path` 伪头顺序与 `PRIORITY` 帧。
 > 4. **原生不可靠 UDP Datagram 零队头阻塞中继**：`Hysteria2` 与 `Tsubasa v2` 跳已启用基于 `UdpFlowRegistry`（`0x8000_0000` 空间隔离与方向奇偶防碰撞）的原生不可靠 Datagram UDP 传输，并在异构多跳路由中与 `VLESS / XHTTP` 跳上的 `XUDP` 自动无损桥接（注：仍为 Veilink 双端私有内层封装，不声明与外部第三方 Hysteria2 / Tsubasa CLI 直接混连）。

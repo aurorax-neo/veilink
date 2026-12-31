@@ -1,4 +1,4 @@
-import { listenOverlap, looksLikeIP, nodeHasInbound, stripIpBrackets, validateNode, validatePEM } from '../format'
+import { detectedPublicHost, listenOverlap, looksLikeIP, nodeHasInbound, stripIpBrackets, validateNode, validatePEM } from '../format'
 import type { ConnectEndpoint, Node, NodeRole, TsubasaConfig, TunnelConfig, TunnelEntry, XhttpConfig } from '../types'
 
 export const MAX_SERVER_TUNNELS = 8
@@ -482,11 +482,12 @@ export function nodeToDraft(node: Node | undefined, defaultName = generateDefaul
     port: node?.port || 443,
     isExistingNode: !!node,
   })
+  const fallbackPublicHost = detectedPublicHost(node)
   const savedEndpoints: ConnectEndpoint[] = node?.connect_endpoints?.length
     ? node.connect_endpoints.map((ep) => ({ ...ep }))
     : node?.address
       ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port || 443, enabled: true }]
-      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: '127.0.0.1', port: Number(draft.listenPort) || 443, enabled: true }]
+      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: fallbackPublicHost, port: Number(draft.listenPort) || 443, enabled: true }]
 
   return { draft, endpoints: savedEndpoints, options, originalTunnel }
 }
@@ -532,7 +533,7 @@ export function createNewTunnelDraftEntry(
     defaultPort = candidate <= 65535 ? candidate : 8443
   }
 
-  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || '127.0.0.1'
+  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || ''
   const seedTunnel: TunnelConfig =
     defaultProto === 'hysteria2'
       ? { protocol: 'hysteria2', listen_host: '0.0.0.0', listen_port: defaultPort }
@@ -585,13 +586,14 @@ export function nodeToMultiDraft(node: Node | undefined, defaultName = generateD
   }
 
   const defaultListenPort = node?.tunnels?.[0]?.tunnel?.listen_port || node?.tunnel?.listen_port || node?.port || 443
+  const fallbackPublicHost = detectedPublicHost(node)
   const sharedEndpoints: ConnectEndpoint[] = node?.connect_endpoints?.length
     ? node.connect_endpoints.map((ep) => ({ ...ep }))
     : node?.address
       ? [{ id: 'primary', name: '首选地址', host: node.address, port: node.port || defaultListenPort, enabled: true }]
-      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: '127.0.0.1', port: defaultListenPort, enabled: true }]
+      : [{ id: `endpoint-${Date.now()}-0`, name: '首选地址', host: fallbackPublicHost, port: defaultListenPort, enabled: true }]
 
-  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || '127.0.0.1'
+  const baseHost = sharedEndpoints.find((ep) => ep.enabled)?.host || sharedEndpoints[0]?.host || ''
 
   if (node?.tunnels?.length) {
     const tunnels: TunnelDraftEntry[] = node.tunnels.map((entry) => {
@@ -878,7 +880,7 @@ function buildSingleTunnelConfig(
     if (tsubasa.look === 'quic') {
       const lookDomain = draft.tsubasaLookDomain.trim().toLowerCase()
       if (!isValidTsubasaLookDomain(lookDomain)) {
-        throw new Error('Tsubasa QUIC 伪装域名（look_domain）须为至少两级的小写域名，不能是 IP 或带端口。')
+        throw new Error('Tsubasa QUIC 握手域名（look_domain）须为至少两级的小写域名，不能是 IP 或带端口。')
       }
       tsubasa.look_domain = lookDomain
       const fallbackSite = validateTsubasaFallbackSite(draft.tsubasaFallbackSite)
@@ -1178,7 +1180,10 @@ function validateEndpointList(list: ConnectEndpoint[], prefix = ''): ConnectEndp
     const port = Number(ep.port)
     if (!id || seen.has(id)) throw new Error(`${prefix}连接入口 ID 无效或重复。`)
     seen.add(id)
-    if (!name || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!host) {
+      throw new Error(`${prefix}请填写公网可达 IP 或域名（用于其它节点连接本节点）。`)
+    }
+    if (!name || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`${prefix}连接地址需要名称、主机/域名和端口（1–65535）。`)
     }
     return {
@@ -1273,27 +1278,37 @@ export function buildMultiNodeSavePayload(
 
   const seenTunnelIds = new Set<string>()
   const builtTunnels: TunnelEntry[] = []
+  const tagTunnelErr = (err: unknown, tunnelIndex: number): Error => {
+    const wrapped = err instanceof Error ? err : new Error(String(err))
+    ;(wrapped as Error & { tunnelIndex?: number }).tunnelIndex = tunnelIndex
+    return wrapped
+  }
 
   for (let idx = 0; idx < tunnelEntries.length; idx++) {
     const entry = tunnelEntries[idx]
     const labelPrefix = `协议「${tunnelDraftTabLabel(entry, idx)}」：`
     const tid = entry.id.trim()
     if (!tid || tid.length > 128 || !/^[A-Za-z0-9_-]+$/.test(tid) || seenTunnelIds.has(tid)) {
-      throw new Error(`${labelPrefix}协议标识无效或重复。`)
+      throw tagTunnelErr(new Error(`${labelPrefix}协议标识无效或重复。`), idx)
     }
     seenTunnelIds.add(tid)
     if (entry.name.trim().length > 128) {
-      throw new Error(`${labelPrefix}协议备注名称不能超过 128 个字符。`)
+      throw tagTunnelErr(new Error(`${labelPrefix}协议备注名称不能超过 128 个字符。`), idx)
     }
 
     const listenPortNum = Number(entry.config.listenPort)
-    const effectiveEndpoints: ConnectEndpoint[] =
-      entry.endpointMode === 'custom'
-        ? validateEndpointList(entry.customEndpoints, labelPrefix)
-        : normalizedShared.map((ep) => ({
-            ...ep,
-            port: Number.isInteger(listenPortNum) && listenPortNum >= 1 && listenPortNum <= 65535 ? listenPortNum : ep.port,
-          }))
+    let effectiveEndpoints: ConnectEndpoint[]
+    try {
+      effectiveEndpoints =
+        entry.endpointMode === 'custom'
+          ? validateEndpointList(entry.customEndpoints, labelPrefix)
+          : normalizedShared.map((ep) => ({
+              ...ep,
+              port: Number.isInteger(listenPortNum) && listenPortNum >= 1 && listenPortNum <= 65535 ? listenPortNum : ep.port,
+            }))
+    } catch (e) {
+      throw tagTunnelErr(e, idx)
+    }
 
     const epPrimary = effectiveEndpoints.find((ep) => ep.enabled) || effectiveEndpoints[0]
     const vProblem = validateNode({
@@ -1303,14 +1318,14 @@ export function buildMultiNodeSavePayload(
       address: epPrimary?.host || '',
       port: String(epPrimary?.port || ''),
     })
-    if (vProblem) throw new Error(`${labelPrefix}${vProblem}`)
+    if (vProblem) throw tagTunnelErr(new Error(`${labelPrefix}${vProblem}`), idx)
 
     let builtTunnel: TunnelConfig
     try {
       builtTunnel = buildSingleTunnelConfig(entry.config, effectiveEndpoints, entry.originalTunnel)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      throw new Error(`${labelPrefix}${msg}`)
+      throw tagTunnelErr(new Error(`${labelPrefix}${msg}`), idx)
     }
 
     builtTunnels.push({
@@ -1338,8 +1353,11 @@ export function buildMultiNodeSavePayload(
       const [bStart, bEnd] = tunnelDraftPortRange(b.entry.config)
       if (aNet === bNet && aStart > 0 && bStart > 0 && aStart <= bEnd && bStart <= aEnd && listenOverlap(aHost, bHost)) {
         const rangeLabel = aStart === aEnd && bStart === bEnd ? `:${aStart}` : `:${Math.max(aStart, bStart)}–${Math.min(aEnd, bEnd)}`
-        throw new Error(
-          `协议「${tunnelDraftTabLabel(a.entry, a.idx)}」与「${tunnelDraftTabLabel(b.entry, b.idx)}」的本地监听（${aNet.toUpperCase()} ${rangeLabel}）冲突；同端口仅允许 TCP 与 UDP 协议共存。`,
+        throw tagTunnelErr(
+          new Error(
+            `协议「${tunnelDraftTabLabel(a.entry, a.idx)}」与「${tunnelDraftTabLabel(b.entry, b.idx)}」的本地监听（${aNet.toUpperCase()} ${rangeLabel}）冲突；同端口仅允许 TCP 与 UDP 协议共存。`,
+          ),
+          b.idx,
         )
       }
     }

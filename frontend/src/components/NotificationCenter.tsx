@@ -18,6 +18,7 @@ import { useConsole } from '../context/ConsoleContext'
 import { attentionReasons, byNameAndId, isOfflineNode, nodeHasInbound, nodeSeenSummary, serverNowMs } from '../format'
 import type { PageId } from '../types'
 import { Badge, Tooltip } from './ui/Badge'
+import { isTopOverlayLayer, pushOverlayLayer, trapTabWithinContainer } from './ui/Overlays'
 
 interface NoticeEntry {
   key: string
@@ -49,6 +50,7 @@ export function NotificationCenter() {
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
+  const restoreFocusRef = useRef(false)
   const [pos, setPos] = useState<{ top: number; left: number; width: number } | null>(null)
   const [dismissedKeys, setDismissedKeys] = useState<string[]>([])
   const [showDismissed, setShowDismissed] = useState(false)
@@ -172,23 +174,48 @@ export function NotificationCenter() {
     }
 
     updatePos()
+    const layer = pushOverlayLayer(false, () => popRef.current)
+    restoreFocusRef.current = false
+    const rafId = window.requestAnimationFrame(() => {
+      if (isTopOverlayLayer(layer.id) && popRef.current && !popRef.current.contains(document.activeElement)) {
+        popRef.current.focus({ preventScroll: true })
+      }
+    })
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (triggerRef.current?.contains(target) || popRef.current?.contains(target)) return
+      restoreFocusRef.current = false
       setNotificationsOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setNotificationsOpen(false)
+      if (e.defaultPrevented || !isTopOverlayLayer(layer.id)) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        restoreFocusRef.current = true
+        setNotificationsOpen(false)
+      } else if (e.key === 'Tab') {
+        trapTabWithinContainer(e, popRef.current)
+      }
     }
     document.addEventListener('mousedown', onDocDown)
     window.addEventListener('keydown', onKey)
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
     return () => {
+      window.cancelAnimationFrame(rafId)
       document.removeEventListener('mousedown', onDocDown)
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
+      layer.release()
+      const shouldRestore =
+        restoreFocusRef.current ||
+        Boolean(popRef.current && document.activeElement && popRef.current.contains(document.activeElement))
+      restoreFocusRef.current = false
+      if (shouldRestore && triggerRef.current?.isConnected) {
+        triggerRef.current.focus({ preventScroll: true })
+      }
     }
   }, [notificationsOpen, setNotificationsOpen])
 
@@ -240,6 +267,7 @@ export function NotificationCenter() {
         createPortal(
           <div
             ref={popRef}
+            tabIndex={-1}
             className="notif-popover"
             role="dialog"
             aria-label={dict.common.notifications}
@@ -287,7 +315,10 @@ export function NotificationCenter() {
                   type="button"
                   className="icon-btn icon-btn-compact"
                   aria-label={dict.common.close}
-                  onClick={() => setNotificationsOpen(false)}
+                  onClick={() => {
+                    restoreFocusRef.current = true
+                    setNotificationsOpen(false)
+                  }}
                 >
                   <X size={15} />
                 </button>

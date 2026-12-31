@@ -588,6 +588,10 @@ textarea:disabled {
   background: var(--accent-soft);
   color: var(--accent-strong);
 }
+.page-banner-alert.tone-good {
+  background: var(--good-soft);
+  color: var(--good);
+}
 
 .inline-alert {
   display: flex;
@@ -645,48 +649,81 @@ textarea:disabled {
 
 .toast-stack {
   position: fixed;
-  inset-block-start: calc(var(--header-height) + 10px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 1500;
+  inset-block-start: calc(14px + env(safe-area-inset-top));
+  inset-inline-end: 16px;
+  z-index: 1800;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-end;
+  gap: 10px;
   pointer-events: none;
-  max-width: min(440px, calc(100vw - 32px));
+  width: min(360px, calc(100vw - 24px));
 }
 
 .toast-pill {
   pointer-events: auto;
+  width: 100%;
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
+  align-items: center;
+  gap: 11px;
+  padding: 11px 12px 11px 13px;
+  border-radius: var(--radius-lg);
   corner-shape: squircle;
-  background: var(--surface-3);
+  background: var(--surface-2);
   border: 1px solid var(--line-subtle);
   color: var(--text-primary);
-  box-shadow: var(--shadow-popover);
+  box-shadow: var(--shadow-popover), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   font-size: var(--fs-body);
   animation: streamReveal 160ms var(--ease-stream);
 }
+
+.toast-icon-badge {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  corner-shape: squircle;
+  display: inline-grid;
+  place-items: center;
+  background: var(--good-soft);
+  border: 1px solid var(--good-border);
+  color: var(--good);
+}
+
 .toast-pill-text {
   display: -webkit-box;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
   min-width: 0;
   flex: 1 1 auto;
+  line-height: 1.45;
+  font-weight: var(--fw-medium);
 }
+
+.toast-close-btn {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
 .toast-pill.is-bad {
-  background: var(--surface-3);
-  box-shadow: var(--shadow-popover), inset 3px 0 0 var(--bad);
+  background: var(--surface-2);
+  border-color: var(--bad-border);
 }
-[dir='rtl'] .toast-pill.is-bad {
-  box-shadow: var(--shadow-popover), inset -3px 0 0 var(--bad);
+.toast-pill.is-bad .toast-icon-badge {
+  background: var(--bad-soft);
+  border-color: var(--bad-border);
+  color: var(--bad);
+}
+
+@media screen and (max-width: 640px) {
+  .toast-stack {
+    inset-inline-start: 12px;
+    inset-inline-end: 12px;
+    width: auto;
+    align-items: stretch;
+  }
 }
 
 .snackbar-host {
@@ -1179,6 +1216,10 @@ textarea:disabled {
   background: var(--backdrop);
   pointer-events: none;
   z-index: 0;
+}
+
+.overlay-backdrop.is-confirm-layer {
+  z-index: 1680;
 }
 
 .overlay-backdrop.is-action-sheet {
@@ -2125,6 +2166,12 @@ textarea:disabled {
 .toolbar-search input {
   padding-inline-start: 36px;
 }
+.toolbar-search input::-webkit-search-cancel-button,
+.cmdk-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
 .toolbar-search-icon {
   position: absolute;
   inset-inline-start: 11px;
@@ -2132,6 +2179,13 @@ textarea:disabled {
   transform: translateY(-50%);
   color: var(--text-muted);
   pointer-events: none;
+}
+.toolbar-search-clear {
+  position: absolute;
+  inset-inline-end: 5px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
 }
 
 .table-scroll {
@@ -2897,7 +2951,7 @@ textarea.onboarding-cmd-box {
   .topology-toolbar-start > .segmented {
     width: 100%;
   }
-  .topology-toolbar-start > .toolbar-search {
+  .topology-toolbar-start .toolbar-search {
     max-width: 100% !important;
     flex: 1 1 100%;
   }
@@ -3229,7 +3283,7 @@ textarea.onboarding-cmd-box {
 }
 
 /* ============================================================================
-   Auth Gate — Minimal Centered Login & Setup Card
+   Auth Gate — Titanium Stage Instrument Access Card
    ============================================================================ */
 
 .auth-screen {
@@ -3238,40 +3292,131 @@ textarea.onboarding-cmd-box {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
-  background: var(--surface-0);
+  padding: 28px 16px calc(28px + env(safe-area-inset-bottom));
+  background:
+    radial-gradient(640px 320px at 50% 0%, var(--accent-soft), transparent 74%),
+    var(--surface-0);
   position: relative;
-}
-.auth-topbar {
-  position: fixed;
-  inset-block-start: calc(12px + env(safe-area-inset-top));
-  inset-inline-end: calc(12px + env(safe-area-inset-right));
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  z-index: 10;
-}
-.auth-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-block-end: 2px;
 }
 .login-card {
   width: 100%;
-  max-width: 392px;
-  padding: 24px;
+  max-width: 400px;
+  padding: 26px 26px 24px;
   border-radius: var(--radius-xl);
   corner-shape: squircle;
   background: var(--surface-2);
   border: 1px solid var(--line-subtle);
-  box-shadow: var(--shadow-stage);
+  box-shadow: var(--shadow-modal), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+:root[data-theme='light'] .login-card {
+  box-shadow: var(--shadow-modal);
+}
+.setup-card {
+  max-width: 444px;
+}
+.auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.auth-brand-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  corner-shape: squircle;
+  background: linear-gradient(180deg, var(--accent-soft), transparent 85%), var(--surface-1);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-card);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.auth-brand-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.auth-brand-title {
+  margin: 0;
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+.auth-brand-sub {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+.auth-head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.auth-divider {
+  height: var(--hairline-width);
+  background: var(--line-hairline);
+}
+.auth-fields {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
-.setup-card {
-  max-width: 440px;
+.auth-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.auth-input-wrap > input {
+  padding-inline-end: 42px;
+}
+.auth-eye-btn {
+  position: absolute;
+  inset-inline-end: 5px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.auth-eye-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.auth-eye-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.auth-submit-btn {
+  width: 100%;
+  min-height: 42px;
+  margin-block-start: 2px;
 }
 
 /* ============================================================================
@@ -3518,7 +3663,7 @@ textarea {
 
 .notif-popover {
   position: fixed;
-  z-index: 1520;
+  z-index: 1580;
   border-radius: var(--radius-lg);
   corner-shape: squircle;
   background: var(--surface-2);
@@ -3680,11 +3825,15 @@ textarea {
 .notif-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
+  direction: ltr;
   gap: 8px;
   padding: 8px 12px;
   border-block-start: var(--hairline-width) solid var(--line-hairline);
   background: var(--surface-1);
+}
+[dir='rtl'] .notif-foot > .btn {
+  direction: rtl;
 }
 
 .setup-cmd-row {

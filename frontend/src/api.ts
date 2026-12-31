@@ -100,7 +100,7 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
     }
     if (res.status === 400 && (method === 'POST' || method === 'PUT') && /^\/nodes(?:\/[^/]+)?$/.test(path)) {
       throw new ApiError(
-        '节点保存失败：请核对字段、端口和配对模板。TLS 核对证书/私钥、CA 与连接地址；plain 必须有 VLESS Encryption；REALITY 核对密钥、Short ID 与域名；Hysteria2 核对 TLS 与密码且不能配 REALITY；Tsubasa 核对密码、伪装域名与端口范围；XHTTP 核对路径、模式与安全组合；Vision 仅支持 TCP + TLS/REALITY。',
+        '节点保存失败：请核对字段、端口和配对模板。TLS 核对证书/私钥、CA 与连接地址；plain 必须有 VLESS Encryption；REALITY 核对密钥、Short ID 与域名；Hysteria2 核对 TLS 与密码且不能配 REALITY；Tsubasa 核对密码、握手域名与端口范围；XHTTP 核对路径、模式与安全组合；Vision 仅支持 TCP + TLS/REALITY。',
         400,
       )
     }

@@ -166,11 +166,20 @@ test('F-C3: Overlay layer stack coordinates topmost Esc/Tab, capture-phase child
   assert.match(overlays, /export function trapTabWithinContainer\(/)
   assert.match(overlays, /\.select-popover,\s*\.dropdown-menu,\s*\.popconfirm-card/)
 
+  // ConfirmModal intercepts Escape in capture phase with stopImmediatePropagation so stacked parent Modal never closes simultaneously
+  const confirmBlock = overlays.slice(overlays.indexOf('export function ConfirmModal('), overlays.indexOf('export function AlertDialog('))
+  assert.ok(confirmBlock.length > 0, 'Expected ConfirmModal export in Overlays.tsx')
+  assert.match(confirmBlock, /is-confirm-layer/)
+  assert.match(confirmBlock, /pushOverlayLayer\(true\b/)
+  assert.match(confirmBlock, /trapTabWithinContainer\(/)
+  assert.match(confirmBlock, /addEventListener\('keydown',\s*onKey,\s*true\)/)
+  assert.match(confirmBlock, /stopImmediatePropagation/)
+
   // AlertDialog and ActionSheet must trap Tab focus and participate in overlay stack
   const alertBlock = overlays.slice(overlays.indexOf('export function AlertDialog('), overlays.indexOf('export function Popconfirm('))
   assert.match(alertBlock, /pushOverlayLayer\(/)
   assert.match(alertBlock, /trapTabWithinContainer\(/)
-  assert.match(alertBlock, /openerRef\.current\?\.isConnected/)
+  assert.match(alertBlock, /focusFallbackOverlayPanel\(openerRef\.current\)|openerRef\.current\?\.isConnected/)
 
   const sheetBlock = overlays.slice(overlays.indexOf('export function ActionSheet('))
   assert.match(sheetBlock, /pushOverlayLayer\(/)

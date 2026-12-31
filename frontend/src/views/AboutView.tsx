@@ -1,9 +1,29 @@
+import { useCallback, useEffect, useState } from 'react'
 import { Compass, Info, Keyboard, RefreshCw, Scale } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
+import { registerPageRefresh } from '../pageRefresh'
 import { Badge } from '../components/ui/Badge'
 
 export function AboutView() {
-  const { software, versionError, versionWarning, reloadVersion, setTourOpen, dict } = useConsole()
+  const { software, versionError, versionWarning, reloadVersion, setTourOpen, toast, dict } = useConsole()
+  const [checking, setChecking] = useState(false)
+
+  useEffect(() => {
+    return registerPageRefresh(async () => {
+      await reloadVersion()
+    })
+  }, [reloadVersion])
+
+  const handleManualCheck = useCallback(async () => {
+    if (checking) return
+    setChecking(true)
+    try {
+      await reloadVersion()
+      toast('版本信息已校验更新。', false, 'version-check')
+    } finally {
+      setChecking(false)
+    }
+  }, [checking, reloadVersion, toast])
 
   const backendVer = software?.backend_version || (versionError ? '—' : '…')
   const apiVer = software?.api_version || 'v1'
@@ -20,8 +40,13 @@ export function AboutView() {
             <Info size={15} style={{ color: 'var(--accent-strong)' }} />
             <h2>{dict.about.runtimeTitle}</h2>
           </div>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => void reloadVersion()}>
-            <RefreshCw size={13} />
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={checking}
+            onClick={() => void handleManualCheck()}
+          >
+            <RefreshCw size={13} className={checking ? 'spin' : ''} />
             <span>{dict.about.checkVersion}</span>
           </button>
         </div>

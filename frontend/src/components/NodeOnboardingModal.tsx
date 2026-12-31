@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, Download, KeyRound, RefreshCw } from 'lucide-react'
 import { api } from '../api'
-import { copyText, isOfflineNode, triggerHaptic } from '../format'
+import { useConsole } from '../context/ConsoleContext'
+import { copyText, formatTime, heartbeatOnline, isOfflineNode, triggerHaptic } from '../format'
 import type { JoinResult, Node, OfflineExportResult } from '../types'
-import { Badge, InlineAlert } from './ui/Badge'
+import { Alert, Badge, InlineAlert } from './ui/Badge'
 import { Segmented } from './ui/Controls'
-import { Modal } from './ui/Overlays'
+import { ConfirmModal, Modal } from './ui/Overlays'
 
 type OnlineTab = 'docker' | 'binary' | 'prepare'
 type OfflineTab = 'docker' | 'docker-file' | 'binary' | 'json'
@@ -33,7 +34,8 @@ export function NodeOnboardingModal({
   onClose: () => void
   onExported?: (nodeId: string) => void
 }) {
-  const openSnapshotRef = useRef<{ id: string; name: string; exportedRevision: number } | null>(null)
+  const { toast } = useConsole()
+  const openSnapshotRef = useRef<{ id: string; name: string; exportedRevision: number; initialLastSeen: number } | null>(null)
   if (!node) {
     openSnapshotRef.current = null
   } else if (!openSnapshotRef.current || openSnapshotRef.current.id !== node.id) {
@@ -41,14 +43,26 @@ export function NodeOnboardingModal({
       id: node.id,
       name: node.name,
       exportedRevision: node.exported_revision || 0,
+      initialLastSeen: node.last_seen || 0,
     }
   }
   const displayName = openSnapshotRef.current?.name || node?.name || ''
   const initialExportedRev = openSnapshotRef.current?.exportedRevision || 0
+  const initialLastSeen = openSnapshotRef.current?.initialLastSeen || 0
 
   const nodeId = node?.id || ''
   const nodeEmbedded = Boolean(node?.embedded)
   const offlineMode = isOfflineNode(node)
+  const [rotatedLastSeen, setRotatedLastSeen] = useState<number | null>(null)
+  const nodeLastSeenRef = useRef(0)
+  nodeLastSeenRef.current = node?.last_seen || 0
+  const isLiveConnected = Boolean(
+    node &&
+      !offlineMode &&
+      (rotatedLastSeen !== null
+        ? (node.last_seen || 0) > rotatedLastSeen
+        : heartbeatOnline(node) || (node.last_seen || 0) > initialLastSeen),
+  )
 
   const [masterURL, setMasterURL] = useState(() => (typeof location !== 'undefined' ? location.origin : ''))
   const [generatedURL, setGeneratedURL] = useState('')
@@ -59,6 +73,7 @@ export function NodeOnboardingModal({
   const [offlineTab, setOfflineTab] = useState<OfflineTab>('docker')
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false)
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const onExportedRef = useRef(onExported)
@@ -105,6 +120,9 @@ export function NodeOnboardingModal({
       }
       setOnlineResult(res)
       setGeneratedURL(clean)
+      if (resetCredential) {
+        setRotatedLastSeen(nodeLastSeenRef.current)
+      }
     } catch (err) {
       if (seq !== reqSeqRef.current) return
       setError(err instanceof Error ? err.message : '生成接入命令失败')
@@ -147,6 +165,8 @@ export function NodeOnboardingModal({
     setError('')
     setCopied(false)
     setBusy(false)
+    setRotateConfirmOpen(false)
+    setRotatedLastSeen(null)
     if (!nodeId) return
     if (offlineMode) {
       setOfflineTab('docker')
@@ -198,6 +218,7 @@ export function NodeOnboardingModal({
       await copyText(activeCommand)
       triggerHaptic(12)
       setCopied(true)
+      toast(offlineMode ? '脱机配置已复制到剪贴板。' : '接入命令已复制到剪贴板。', false, 'copy-ok')
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
       copyTimerRef.current = setTimeout(() => setCopied(false), 2500)
     } catch {
@@ -221,6 +242,7 @@ export function NodeOnboardingModal({
   const shownRevision = offlineResult?.revision || initialExportedRev
 
   return (
+    <>
     <Modal
       open={!!node}
       onClose={onClose}
@@ -309,7 +331,14 @@ export function NodeOnboardingModal({
           <div className="field">
             <div className="field-label">
               <label htmlFor="join-master-url">Hub 地址</label>
-              <Badge text="在线受控模式" tone="good" dot />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {onlineResult?.expires_at ? (
+                  <span className="cell-sub mono ltr-force">
+                    令牌有效至 {formatTime(onlineResult.expires_at * 1000)}
+                  </span>
+                ) : null}
+                <Badge text="在线受控模式" tone="good" dot />
+              </div>
             </div>
             <div className="field-row">
               <input
@@ -339,8 +368,7 @@ export function NodeOnboardingModal({
                 type="button"
                 className="btn btn-ghost"
                 disabled={!nodeId || busy}
-                title="轮换节点凭证与接入令牌"
-                onClick={() => void generateOnline(nodeId, nodeEmbedded, masterURL, true)}
+                onClick={() => setRotateConfirmOpen(true)}
               >
                 <KeyRound size={14} />
                 <span>轮换令牌</span>
@@ -348,6 +376,17 @@ export function NodeOnboardingModal({
             </div>
             <InlineAlert message={error} />
           </div>
+
+          {isLiveConnected ? (
+            <Alert tone="good" title="节点已成功连入控制面">
+              {`${node?.software_version || '在线'} · 已同步配置修订 r${node?.applied_revision ?? 0}`}
+            </Alert>
+          ) : onlineResult ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <Badge text="等待节点执行命令并连入控制面…" tone="info" dot pulse />
+              <span className="cell-sub">连入后此处将自动更新为在线状态</span>
+            </div>
+          ) : null}
 
           <div className="subpanel-card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 14 }}>
             <div className="subpanel-toolbar">
@@ -390,5 +429,19 @@ export function NodeOnboardingModal({
         </>
       )}
     </Modal>
+    <ConfirmModal
+      open={!offlineMode && !!node && rotateConfirmOpen}
+      onClose={() => setRotateConfirmOpen(false)}
+      title="轮换节点凭据与接入令牌？"
+      description="轮换后将签发全新的接入令牌并使该节点现有长期凭据失效，已部署的节点需使用新命令重新接入。"
+      cancelLabel="取消"
+      confirmLabel="确认轮换"
+      danger
+      onConfirm={async () => {
+        setRotateConfirmOpen(false)
+        await generateOnline(nodeId, nodeEmbedded, masterURL, true)
+      }}
+    />
+    </>
   )
 }

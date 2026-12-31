@@ -71,6 +71,7 @@ interface Props {
   mappings: Mapping[]
   statuses: Record<string, MappingStatus>
   now?: number
+  filterKey?: string
   selection: TopologySelection | null
   onSelect: (next: TopologySelection | null) => void
   onInspectNode?: (node: Node) => void
@@ -108,6 +109,7 @@ export function TopologyCanvas({
   mappings,
   statuses,
   now,
+  filterKey,
   selection,
   onSelect,
   onInspectNode,
@@ -124,6 +126,7 @@ export function TopologyCanvas({
   const [transform, setTransform] = useState<{ scale: number; x: number; y: number }>({ scale: 1, x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
   const panStartRef = useRef<{ px: number; py: number; tx: number; ty: number; moved: boolean } | null>(null)
+  const suppressClickRef = useRef(false)
   const hasFittedKeyRef = useRef('')
 
   const [hoverNodeId, setHoverNodeId] = useState('')
@@ -319,15 +322,16 @@ export function TopologyCanvas({
     setTransform(next)
   }, [layout.boundsWidth, layout.boundsHeight, viewportSize.w, viewportSize.h])
 
-  // Auto-fit when graph dimensions, column count, or viewport first settle
+  // Auto-fit on initial load, viewport resize, or explicit filter change (without resetting user zoom on SSE node updates)
   useEffect(() => {
     if (isMobile) return
-    const key = `${layout.columns.length}:${layout.nodes.length}:${layout.edges.length}:${viewportSize.w}x${viewportSize.h}`
+    const nonEmpty = layout.nodes.length > 0 ? 1 : 0
+    const key = `${filterKey || 'default'}:${nonEmpty}:${viewportSize.w}x${viewportSize.h}`
     if (hasFittedKeyRef.current !== key) {
       hasFittedKeyRef.current = key
       fitToView()
     }
-  }, [isMobile, layout.columns.length, layout.nodes.length, layout.edges.length, viewportSize.w, viewportSize.h, fitToView])
+  }, [isMobile, filterKey, layout.nodes.length, viewportSize.w, viewportSize.h, fitToView])
 
   // Respond to external toolbar zoom commands
   useEffect(() => {
@@ -388,8 +392,7 @@ export function TopologyCanvas({
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
-    if ((e.target as HTMLElement | null)?.closest('[data-topo-interactive="true"]')) return
-    setPanning(true)
+    suppressClickRef.current = false
     panStartRef.current = {
       px: e.clientX,
       py: e.clientY,
@@ -397,7 +400,6 @@ export function TopologyCanvas({
       ty: transform.y,
       moved: false,
     }
-    e.currentTarget.setPointerCapture?.(e.pointerId)
   }
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -405,7 +407,16 @@ export function TopologyCanvas({
     if (!start) return
     const dx = e.clientX - start.px
     const dy = e.clientY - start.py
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) start.moved = true
+    if (!start.moved) {
+      if (Math.hypot(dx, dy) > 4) {
+        start.moved = true
+        suppressClickRef.current = true
+        setPanning(true)
+        e.currentTarget.setPointerCapture?.(e.pointerId)
+      } else {
+        return
+      }
+    }
     setTransform((prev) => ({
       ...prev,
       x: Math.round(start.tx + dx),
@@ -417,8 +428,14 @@ export function TopologyCanvas({
     const start = panStartRef.current
     if (!start) return
     panStartRef.current = null
-    setPanning(false)
-    if (!start.moved && !(e.target as HTMLElement | null)?.closest('[data-topo-interactive="true"]')) {
+    if (start.moved) {
+      setPanning(false)
+      window.setTimeout(() => {
+        suppressClickRef.current = false
+      }, 0)
+      return
+    }
+    if (!(e.target as HTMLElement | null)?.closest('[data-topo-interactive="true"]')) {
       onSelect(null)
     }
   }
@@ -427,6 +444,7 @@ export function TopologyCanvas({
     if (!panStartRef.current) return
     panStartRef.current = null
     setPanning(false)
+    suppressClickRef.current = false
   }
 
   const linkByKey = useMemo(() => new Map(hopLinks.map((p) => [p.key, p])), [hopLinks])
@@ -674,6 +692,13 @@ export function TopologyCanvas({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onLostPointerCapture={handlePointerCancel}
+      onClickCapture={(e) => {
+        if (suppressClickRef.current) {
+          suppressClickRef.current = false
+          e.stopPropagation()
+          e.preventDefault()
+        }
+      }}
       onContextMenu={(e) => {
         e.preventDefault()
         openContextForTarget(e.clientX, e.clientY, null)
@@ -879,7 +904,9 @@ export function TopologyCanvas({
                     openContextForTarget(e.clientX, e.clientY, edgeSelection(edge.key))
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+                    if (e.key === 'Enter') {
+                      e.preventDefault(); const sel = edgeSelection(edge.key); if (sel) { onInspectSelection?.(sel); if (!onInspectSelection) toggleEdgeSelection(edge.key) }
+                    } else if (e.key === ' ') {
                       e.preventDefault()
                       toggleEdgeSelection(edge.key)
                     } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
@@ -1008,7 +1035,9 @@ export function TopologyCanvas({
                   openContextForTarget(e.clientX, e.clientY, nodeSelection(node))
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter') {
+                    e.preventDefault(); const sel = nodeSelection(node); onInspectSelection?.(sel); if (!onInspectSelection) toggleNodeSelection(node)
+                  } else if (e.key === ' ') {
                     e.preventDefault()
                     toggleNodeSelection(node)
                   } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {

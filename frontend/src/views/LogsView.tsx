@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUp, Download, FileJson, FileSpreadsheet, FileText, Pause, Play, Search, Terminal } from 'lucide-react'
+import { ArrowUp, Download, FileJson, FileSpreadsheet, FileText, Pause, Play, RotateCcw, Search, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import { byNameAndId, formatTime, isOfflineNode, logLevelTone, nodeName, serverNowMs } from '../format'
@@ -8,7 +8,7 @@ import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReport
 import { stream } from '../stream'
 import type { LogEntry } from '../types'
 import { Alert, Badge, EmptyState } from '../components/ui/Badge'
-import { Dropdown, PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
+import { Dropdown, PageHeaderActions, SearchInput, Segmented, Select } from '../components/ui/Controls'
 import { Pagination } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -45,7 +45,7 @@ export function LogsView() {
   const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [autoRefresh, setAutoRefresh] = useState(false)
+  const [liveFollow, setLiveFollow] = useState(true)
   const [showJumpLatest, setShowJumpLatest] = useState(false)
   const [freshKeys, setFreshKeys] = useState<Set<string>>(() => new Set())
 
@@ -53,12 +53,14 @@ export function LogsView() {
   const seenKeysRef = useRef<Set<string>>(new Set())
   const initializedRef = useRef(false)
   const scrolledAwayRef = useRef(false)
+  const liveFollowRef = useRef(liveFollow)
   const pageIndexRef = useRef(pageIndex)
   const reqIdRef = useRef(0)
   const activeRef = useRef(true)
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
   pageIndexRef.current = pageIndex
+  liveFollowRef.current = liveFollow
 
   const sortedNodes = useMemo(() => [...nodes].sort(byNameAndId), [nodes])
 
@@ -94,8 +96,8 @@ export function LogsView() {
             }
           }
 
-          // Review Focus #4: buffer incoming SSE logs when on Page 2+ or scrolled away from top
-          if (initializedRef.current && opts?.silent && (pageIndexRef.current > 1 || scrolledAwayRef.current)) {
+          // Buffer incoming silent SSE/polled logs when paused, on Page 2+, or scrolled away from top
+          if (initializedRef.current && opts?.silent && (!liveFollowRef.current || pageIndexRef.current > 1 || scrolledAwayRef.current)) {
             if (newlyArrived.size > 0) {
               setPendingLogs(next)
               setPendingNewCount(newlyArrived.size)
@@ -130,6 +132,8 @@ export function LogsView() {
 
   useEffect(() => {
     setPageIndex(1)
+    scrolledAwayRef.current = false
+    setShowJumpLatest(false)
   }, [source, nodeId, level, query, pageSize])
 
   useEffect(() => {
@@ -172,11 +176,11 @@ export function LogsView() {
   }, [fetchLogs, source, nodeId, reloadNode])
 
   useEffect(() => {
-    if (!autoRefresh) return
+    if (!liveFollow) return
     const intervalMs = streamState === 'connected' ? 20_000 : 8_000
     const timer = window.setInterval(() => void fetchLogs({ silent: true }), intervalMs)
     return () => window.clearInterval(timer)
-  }, [autoRefresh, streamState, fetchLogs])
+  }, [liveFollow, streamState, fetchLogs])
 
   const changeSource = (next: LogSource) => {
     setSource(next)
@@ -225,11 +229,38 @@ export function LogsView() {
     if (listRef.current) listRef.current.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
+  const toggleLiveFollow = () => {
+    if (liveFollow) {
+      liveFollowRef.current = false
+      setLiveFollow(false)
+    } else {
+      liveFollowRef.current = true
+      setLiveFollow(true)
+      jumpLatest()
+    }
+  }
+
+  const clearFilters = () => {
+    changeSource('all')
+    setNodeId('')
+    changeLevel('')
+    setQuery('')
+    scrolledAwayRef.current = false
+    setShowJumpLatest(false)
+  }
+
   const filteredLogs = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return logs
     return logs.filter((entry) => [entry.message, entry.level, entry.source, sourceLabel(entry)].join(' ').toLowerCase().includes(q))
   }, [logs, query, sourceLabel])
+
+  useEffect(() => {
+    if (filteredLogs.length === 0) {
+      scrolledAwayRef.current = false
+      setShowJumpLatest(false)
+    }
+  }, [filteredLogs.length])
 
   const totalPages = Math.max(1, Math.ceil(filteredLogs.length / pageSize))
   const safePage = Math.min(pageIndex, totalPages)
@@ -254,9 +285,17 @@ export function LogsView() {
     toast(`已导出 ${filteredLogs.length} 条日志（.${kind}）。`)
   }
 
+  const hasActiveFilters = source !== 'all' || Boolean(nodeId) || level !== '' || query.trim().length > 0
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <PageHeaderActions>
+        {hasActiveFilters && (
+          <button type="button" className="btn btn-sm btn-ghost" onClick={clearFilters}>
+            <RotateCcw size={13} />
+            <span>清除筛选</span>
+          </button>
+        )}
         <Dropdown
           menuLabel={dict.logs.exportLogs}
           trigger={(_open, toggle) => (
@@ -288,12 +327,12 @@ export function LogsView() {
         />
         <button
           type="button"
-          className={`btn btn-sm ${autoRefresh ? 'is-active' : ''}`.trim()}
-          aria-pressed={autoRefresh}
-          onClick={() => setAutoRefresh((v) => !v)}
+          className={`btn btn-sm ${liveFollow ? 'is-active' : ''}`.trim()}
+          aria-pressed={liveFollow}
+          onClick={toggleLiveFollow}
         >
-          {autoRefresh ? <Pause size={14} /> : <Play size={14} />}
-          <span>{autoRefresh ? dict.logs.stopAutoRefresh : dict.logs.autoRefresh}</span>
+          {liveFollow ? <Pause size={14} /> : <Play size={14} />}
+          <span>{liveFollow ? '暂停实时流' : '实时跟随'}</span>
         </button>
       </PageHeaderActions>
 
@@ -332,25 +371,22 @@ export function LogsView() {
           ]}
         />
 
-        <div className="toolbar-search">
-          <Search size={15} className="toolbar-search-icon" />
-          <input
-            type="search"
-            value={query}
-            aria-label="搜索日志"
-            placeholder={dict.logs.searchPlaceholder}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          ariaLabel="搜索日志"
+          placeholder={dict.logs.searchPlaceholder}
+        />
       </div>
 
       {error && <Alert tone="bad">{error}</Alert>}
 
       <section className="panel">
         <header className="panel-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <Terminal size={15} style={{ color: 'var(--accent-strong)' }} />
             <h2>实时内存事件流</h2>
+            {!liveFollow && <Badge text="已暂停跟随" tone="warn" className="badge-sm" />}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {(pendingNewCount > 0 || showJumpLatest) && (
@@ -372,7 +408,20 @@ export function LogsView() {
         {loading && logs.length === 0 ? (
           <SkeletonTable rows={8} cols={4} />
         ) : filteredLogs.length === 0 ? (
-          <EmptyState icon={<Terminal size={20} />} title={dict.logs.emptyTitle} />
+          hasActiveFilters ? (
+            <EmptyState
+              icon={<Search size={20} />}
+              title="未找到匹配的日志"
+              description="当前来源、级别或搜索关键字下没有符合条件的内存事件。"
+              action={
+                <button type="button" className="btn btn-sm btn-soft" onClick={clearFilters}>
+                  <span>清除筛选</span>
+                </button>
+              }
+            />
+          ) : (
+            <EmptyState icon={<Terminal size={20} />} title={dict.logs.emptyTitle} />
+          )
         ) : (
           <>
             <div ref={listRef} className="log-viewport" onScroll={handleScroll}>

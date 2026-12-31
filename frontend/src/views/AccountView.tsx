@@ -1,28 +1,36 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { Lock, LogOut, Mail, Save, ShieldCheck } from 'lucide-react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Eye, EyeOff, Lock, LogOut, Mail, Save, ShieldCheck } from 'lucide-react'
 import { api } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import { evaluatePasswordStrength, formatTime, validateEmailAddress } from '../format'
 import { registerPageRefresh } from '../pageRefresh'
-import { Badge, InlineAlert } from '../components/ui/Badge'
+import { Badge } from '../components/ui/Badge'
 import { Checkbox } from '../components/ui/Controls'
-import { Modal } from '../components/ui/Overlays'
+import { ConfirmModal } from '../components/ui/Overlays'
 
 export function AccountView() {
   const { currentUser, refreshAccount, requestLogout, toast, dict } = useConsole()
 
   const [emailCurrentPw, setEmailCurrentPw] = useState('')
   const [newEmail, setNewEmail] = useState('')
+  const [showEmailPw, setShowEmailPw] = useState(false)
   const [savingEmail, setSavingEmail] = useState(false)
-  const [emailErr, setEmailErr] = useState('')
 
   const [pwCurrent, setPwCurrent] = useState('')
   const [pwNext, setPwNext] = useState('')
   const [pwConfirm, setPwConfirm] = useState('')
+  const [showPwCurrent, setShowPwCurrent] = useState(false)
+  const [showPwNext, setShowPwNext] = useState(false)
+  const [showPwConfirm, setShowPwConfirm] = useState(false)
   const [revokeOthersOnPw, setRevokeOthersOnPw] = useState(true)
   const [savingPw, setSavingPw] = useState(false)
-  const [pwErr, setPwErr] = useState('')
   const [revokeConfirmOpen, setRevokeConfirmOpen] = useState(false)
+
+  const newEmailRef = useRef<HTMLInputElement>(null)
+  const emailPwRef = useRef<HTMLInputElement>(null)
+  const pwCurRef = useRef<HTMLInputElement>(null)
+  const pwNextRef = useRef<HTMLInputElement>(null)
+  const pwConfirmRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     void refreshAccount()
@@ -31,14 +39,15 @@ export function AccountView() {
 
   const handleChangeEmail = async (e: FormEvent) => {
     e.preventDefault()
-    setEmailErr('')
     const problem = validateEmailAddress(newEmail)
     if (problem) {
-      setEmailErr(problem)
+      toast(problem, true, 'account-notice')
+      newEmailRef.current?.focus()
       return
     }
     if (!emailCurrentPw) {
-      setEmailErr('请输入当前管理员密码以验证身份。')
+      toast('请输入当前管理员密码以验证身份。', true, 'account-notice')
+      emailPwRef.current?.focus()
       return
     }
     setSavingEmail(true)
@@ -47,9 +56,9 @@ export function AccountView() {
       setEmailCurrentPw('')
       setNewEmail('')
       await refreshAccount()
-      toast('管理员邮箱已更新。')
+      toast('管理员邮箱已更新。', false, 'account-notice')
     } catch (err) {
-      setEmailErr(err instanceof Error ? err.message : '修改邮箱失败')
+      toast(err instanceof Error ? err.message : '修改邮箱失败', true, 'account-notice')
     } finally {
       setSavingEmail(false)
     }
@@ -59,17 +68,19 @@ export function AccountView() {
 
   const handleChangePassword = async (e: FormEvent) => {
     e.preventDefault()
-    setPwErr('')
     if (!pwCurrent) {
-      setPwErr('请输入当前密码。')
+      toast('请输入当前密码。', true, 'account-notice')
+      pwCurRef.current?.focus()
       return
     }
     if (!pwStrength.valid) {
-      setPwErr('新密码长度至少需要 8 位。')
+      toast('新密码长度至少需要 8 位。', true, 'account-notice')
+      pwNextRef.current?.focus()
       return
     }
     if (pwNext !== pwConfirm) {
-      setPwErr('两次输入的新密码不一致。')
+      toast('两次输入的新密码不一致。', true, 'account-notice')
+      pwConfirmRef.current?.focus()
       return
     }
     setSavingPw(true)
@@ -87,19 +98,21 @@ export function AccountView() {
         res.revoked_sessions
           ? `密码已更新，并已注销 ${res.revoked_sessions} 个其它会话。`
           : '管理员登录密码已更新。',
+        false,
+        'account-notice',
       )
     } catch (err) {
-      setPwErr(err instanceof Error ? err.message : '修改密码失败')
+      toast(err instanceof Error ? err.message : '修改密码失败', true, 'account-notice')
     } finally {
       setSavingPw(false)
     }
   }
 
-  const handleRevokeOthers = async (): Promise<boolean> => {
+  const handleRevokeOthers = async (): Promise<void> => {
     const res = await api<{ ok: boolean; revoked_sessions: number }>('/auth/sessions/revoke-others', 'POST', {})
     await refreshAccount()
-    toast(`已注销 ${res.revoked_sessions || 0} 个其它设备的会话。`)
-    return true
+    setRevokeConfirmOpen(false)
+    toast(`已注销 ${res.revoked_sessions || 0} 个其它设备的会话。`, false, 'account-notice')
   }
 
   return (
@@ -147,6 +160,7 @@ export function AccountView() {
           <div className="bento-2">
             {/* Change Email Form */}
             <form
+              noValidate
               onSubmit={handleChangeEmail}
               style={{ padding: 16, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)', display: 'flex', flexDirection: 'column', gap: 12 }}
             >
@@ -157,6 +171,7 @@ export function AccountView() {
               <div className="field">
                 <label className="field-label" htmlFor="chg-email-new">新邮箱地址</label>
                 <input
+                  ref={newEmailRef}
                   id="chg-email-new"
                   className="ltr-force"
                   type="email"
@@ -166,28 +181,33 @@ export function AccountView() {
                   enterKeyHint="next"
                   placeholder="new-admin@example.com"
                   value={newEmail}
-                  onChange={(e) => {
-                    setNewEmail(e.target.value)
-                    if (emailErr) setEmailErr('')
-                  }}
+                  onChange={(e) => setNewEmail(e.target.value)}
                 />
               </div>
               <div className="field">
                 <label className="field-label" htmlFor="chg-email-pw">当前登录密码</label>
-                <input
-                  id="chg-email-pw"
-                  type="password"
-                  autoCapitalize="none"
-                  enterKeyHint="done"
-                  autoComplete="current-password"
-                  value={emailCurrentPw}
-                  onChange={(e) => {
-                    setEmailCurrentPw(e.target.value)
-                    if (emailErr) setEmailErr('')
-                  }}
-                />
+                <div className="auth-input-wrap">
+                  <input
+                    ref={emailPwRef}
+                    id="chg-email-pw"
+                    type={showEmailPw ? 'text' : 'password'}
+                    autoCapitalize="none"
+                    enterKeyHint="done"
+                    autoComplete="current-password"
+                    value={emailCurrentPw}
+                    onChange={(e) => setEmailCurrentPw(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="auth-eye-btn"
+                    aria-label={showEmailPw ? '隐藏密码' : '显示密码'}
+                    aria-pressed={showEmailPw}
+                    onClick={() => setShowEmailPw((v) => !v)}
+                  >
+                    {showEmailPw ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
               </div>
-              <InlineAlert message={emailErr} />
               <div className="form-actions" style={{ marginBlockStart: 'auto', paddingBlockStart: 4 }}>
                 <button type="submit" className={`btn btn-sm btn-primary ${savingEmail ? 'is-loading' : ''}`.trim()} disabled={savingEmail}>
                   <Save size={14} />
@@ -198,6 +218,7 @@ export function AccountView() {
 
             {/* Change Password Form */}
             <form
+              noValidate
               onSubmit={handleChangePassword}
               style={{ padding: 16, borderRadius: 'var(--radius-md)', background: 'var(--surface-1)', display: 'flex', flexDirection: 'column', gap: 12 }}
             >
@@ -207,62 +228,93 @@ export function AccountView() {
               </div>
               <div className="field">
                 <label className="field-label" htmlFor="chg-pw-cur">当前密码</label>
-                <input
-                  id="chg-pw-cur"
-                  type="password"
-                  autoCapitalize="none"
-                  enterKeyHint="next"
-                  autoComplete="current-password"
-                  value={pwCurrent}
-                  onChange={(e) => {
-                    setPwCurrent(e.target.value)
-                    if (pwErr) setPwErr('')
-                  }}
-                />
+                <div className="auth-input-wrap">
+                  <input
+                    ref={pwCurRef}
+                    id="chg-pw-cur"
+                    type={showPwCurrent ? 'text' : 'password'}
+                    autoCapitalize="none"
+                    enterKeyHint="next"
+                    autoComplete="current-password"
+                    value={pwCurrent}
+                    onChange={(e) => setPwCurrent(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="auth-eye-btn"
+                    aria-label={showPwCurrent ? '隐藏当前密码' : '显示当前密码'}
+                    aria-pressed={showPwCurrent}
+                    onClick={() => setShowPwCurrent((v) => !v)}
+                  >
+                    {showPwCurrent ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
               </div>
               <div className="field">
-                <label className="field-label" htmlFor="chg-pw-new">新密码（至少 8 位）</label>
-                <input
-                  id="chg-pw-new"
-                  type="password"
-                  autoCapitalize="none"
-                  enterKeyHint="next"
-                  autoComplete="new-password"
-                  value={pwNext}
-                  onChange={(e) => {
-                    setPwNext(e.target.value)
-                    if (pwErr) setPwErr('')
-                  }}
-                />
-                {pwNext.length > 0 && (
-                  <div className="strength-bars ltr-force">
-                    {[1, 2, 3, 4].map((lvl) => (
-                      <span key={lvl} className="strength-seg" data-active={pwStrength.score >= lvl ? pwStrength.tone : 'off'} />
-                    ))}
-                  </div>
-                )}
+                <div className="field-label">
+                  <label htmlFor="chg-pw-new">新密码（至少 8 位）</label>
+                  {pwNext.length > 0 && <span className="cell-sub">{pwStrength.label}</span>}
+                </div>
+                <div className="auth-input-wrap">
+                  <input
+                    ref={pwNextRef}
+                    id="chg-pw-new"
+                    type={showPwNext ? 'text' : 'password'}
+                    autoCapitalize="none"
+                    enterKeyHint="next"
+                    autoComplete="new-password"
+                    value={pwNext}
+                    onChange={(e) => setPwNext(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="auth-eye-btn"
+                    aria-label={showPwNext ? '隐藏新密码' : '显示新密码'}
+                    aria-pressed={showPwNext}
+                    onClick={() => setShowPwNext((v) => !v)}
+                  >
+                    {showPwNext ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+                <div className="strength-bars ltr-force" style={{ opacity: pwNext.length > 0 ? 1 : 0.35 }}>
+                  {[1, 2, 3, 4].map((lvl) => (
+                    <span
+                      key={lvl}
+                      className="strength-seg"
+                      data-active={pwNext.length > 0 && pwStrength.score >= lvl ? pwStrength.tone : 'off'}
+                    />
+                  ))}
+                </div>
               </div>
               <div className="field">
                 <label className="field-label" htmlFor="chg-pw-confirm">确认新密码</label>
-                <input
-                  id="chg-pw-confirm"
-                  type="password"
-                  autoCapitalize="none"
-                  enterKeyHint="done"
-                  autoComplete="new-password"
-                  value={pwConfirm}
-                  onChange={(e) => {
-                    setPwConfirm(e.target.value)
-                    if (pwErr) setPwErr('')
-                  }}
-                />
+                <div className="auth-input-wrap">
+                  <input
+                    ref={pwConfirmRef}
+                    id="chg-pw-confirm"
+                    type={showPwConfirm ? 'text' : 'password'}
+                    autoCapitalize="none"
+                    enterKeyHint="done"
+                    autoComplete="new-password"
+                    value={pwConfirm}
+                    onChange={(e) => setPwConfirm(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="auth-eye-btn"
+                    aria-label={showPwConfirm ? '隐藏确认密码' : '显示确认密码'}
+                    aria-pressed={showPwConfirm}
+                    onClick={() => setShowPwConfirm((v) => !v)}
+                  >
+                    {showPwConfirm ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
               </div>
               <Checkbox
                 checked={revokeOthersOnPw}
                 label="修改密码后同时注销其它设备会话"
                 onChange={setRevokeOthersOnPw}
               />
-              <InlineAlert message={pwErr} />
               <div className="form-actions">
                 <button type="submit" className={`btn btn-sm btn-primary ${savingPw ? 'is-loading' : ''}`.trim()} disabled={savingPw}>
                   <Save size={14} />
@@ -274,20 +326,16 @@ export function AccountView() {
         </div>
       </section>
 
-      <Modal
+      <ConfirmModal
         open={revokeConfirmOpen}
         onClose={() => setRevokeConfirmOpen(false)}
-        size="sm"
         danger
         title="注销其它设备会话"
-        saveLabel="确认注销其它会话"
+        description="除当前浏览器外，所有其它已登录设备将立即下线并需要重新验证密码。"
+        confirmLabel="确认注销其它会话"
         cancelLabel={dict.common.cancel}
-        onSubmit={handleRevokeOthers}
-      >
-        <p style={{ color: 'var(--text-secondary)' }}>
-          除当前浏览器外，所有其它已登录设备将立即下线并需要重新验证密码。
-        </p>
-      </Modal>
+        onConfirm={handleRevokeOthers}
+      />
     </div>
   )
 }

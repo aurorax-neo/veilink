@@ -59,8 +59,8 @@ import type { Node } from '../types'
 import { NodeEditorModal } from '../components/NodeEditorModal'
 import { NodeOnboardingModal } from '../components/NodeOnboardingModal'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { Dropdown, PageHeaderActions, Segmented } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, DetailModal, Modal, Popconfirm } from '../components/ui/Overlays'
+import { Dropdown, PageHeaderActions, SearchInput, Segmented } from '../components/ui/Controls'
+import { ActionSheet, AlertDialog, DetailModal, Modal } from '../components/ui/Overlays'
 import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -199,32 +199,51 @@ export function NodesView() {
   }, [])
 
   const refreshSingleNode = useCallback(
-    async (node: Node) => {
-      if (node.revoked || isOfflineNode(node)) return
+    async (
+      node: Node,
+      options?: { silentToast?: boolean },
+    ): Promise<'updated' | 'pending' | 'disconnected' | 'failed' | 'skipped'> => {
+      if (node.revoked || isOfflineNode(node)) return 'skipped'
       setRefreshingIds((prev) => new Set(prev).add(node.id))
       try {
         const res = await api<{ connected: boolean; reported?: boolean }>(`/nodes/${encodeURIComponent(node.id)}/refresh`, 'POST', {})
-        if (!activeRef.current) return
-        await reloadNode(node.id).catch(() => {})
+        if (!activeRef.current) return 'skipped'
+        if (!options?.silentToast) { await reloadNode(node.id).catch(() => {}) }
         if (!res?.connected) {
           setFeedbackMap((prev) => ({ ...prev, [node.id]: { text: '推送通道未连接，重连后自动同步', bad: false } }))
+          if (!options?.silentToast) {
+            toast(`节点「${node.name}」当前未建立控制连接。`, false, 'node-refresh')
+          }
+          return 'disconnected'
         } else if (res.reported) {
           setFeedbackMap((prev) => {
             const next = { ...prev }
             delete next[node.id]
             return next
           })
-          toast(`节点「${node.name}」状态已更新。`)
+          if (!options?.silentToast) {
+            toast(`节点「${node.name}」状态已同步。`, false, 'node-refresh')
+          }
+          return 'updated'
         } else {
           setFeedbackMap((prev) => ({ ...prev, [node.id]: { text: '已请求上报，等待节点反馈…', bad: false } }))
+          if (!options?.silentToast) {
+            toast(`已请求节点「${node.name}」上报状态。`, false, 'node-refresh')
+          }
+          return 'pending'
         }
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : '请求刷新失败'
         if (activeRef.current) {
           setFeedbackMap((prev) => ({
             ...prev,
-            [node.id]: { text: err instanceof Error ? err.message : '请求刷新失败', bad: true },
+            [node.id]: { text: errMsg, bad: true },
           }))
+          if (!options?.silentToast) {
+            toast(`节点「${node.name}」刷新失败：${errMsg}`, true, 'node-refresh')
+          }
         }
+        return 'failed'
       } finally {
         if (activeRef.current) {
           setRefreshingIds((prev) => {
@@ -241,10 +260,29 @@ export function NodesView() {
   useEffect(() => {
     const unregister = registerPageRefresh(async () => {
       const targets = nodesRef.current.filter((n) => !n.revoked && !isOfflineNode(n))
-      await Promise.all(targets.map((n) => refreshSingleNode(n)))
+      if (targets.length === 0) {
+        await reload({ silent: true }).catch(() => {})
+        if (activeRef.current) toast('已刷新节点列表。', false, 'page-refresh')
+        return
+      }
+      const outcomes = await Promise.all(targets.map((n) => refreshSingleNode(n, { silentToast: true })))
+      if (!activeRef.current) return
+      await reload({ silent: true }).catch(() => {})
+      const updated = outcomes.filter((s) => s === 'updated').length
+      const failed = outcomes.filter((s) => s === 'failed').length
+      const waiting = outcomes.filter((s) => s === 'pending' || s === 'disconnected').length
+      if (failed > 0 && updated === 0) {
+        toast(`${failed} 个节点状态刷新失败，请检查网络连接。`, true, 'page-refresh')
+      } else if (updated > 0 && waiting === 0 && failed === 0) {
+        toast(`已同步 ${updated} 个在线节点状态。`, false, 'page-refresh')
+      } else if (updated > 0) {
+        toast(`已同步 ${updated} 个节点状态（${waiting + failed} 个待响应或离线）。`, false, 'page-refresh')
+      } else {
+        toast(`已向 ${targets.length} 个受控节点发送状态同步请求。`, false, 'page-refresh')
+      }
     })
     return unregister
-  }, [refreshSingleNode])
+  }, [refreshSingleNode, reload, toast])
 
   const roleNodes = nodes
 
@@ -434,6 +472,7 @@ export function NodesView() {
       await copyText(text)
       triggerHaptic(10)
       setCopiedId(id)
+      toast('已复制到剪贴板。', false, 'copy-ok')
       window.setTimeout(() => setCopiedId((curr) => (curr === id ? '' : curr)), 2500)
     } catch {
       toast('复制失败，请手动复制。', true)
@@ -473,6 +512,10 @@ export function NodesView() {
     [editingNode, reload, toast, upsertNode],
   )
   const closeOnboarding = useCallback(() => setOnboardingNode(null), [])
+  const liveOnboardingNode = useMemo(
+    () => (onboardingNode ? nodes.find((n) => n.id === onboardingNode.id) || onboardingNode : null),
+    [nodes, onboardingNode],
+  )
   const handleOnboardingExported = useCallback(
     (nid: string) => {
       void reloadNode(nid).catch(() => {})
@@ -496,24 +539,46 @@ export function NodesView() {
     )
   }
 
+  const hasActiveFilter = filter !== 'all' || query.trim().length > 0
+
   const tablePane = (
     <div>
       {filteredRows.length === 0 ? (
-        <EmptyState
-          icon={<Server size={20} />}
-          title={dict.nodes.noNodes}
-          description={dict.nodes.noNodesHint}
-          action={
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={openCreateEditor}
-            >
-              <Plus size={14} />
-              <span>{dict.nodes.newNode}</span>
-            </button>
-          }
-        />
+        roleNodes.length > 0 && hasActiveFilter ? (
+          <EmptyState
+            icon={<Search size={20} />}
+            title="未找到匹配的节点"
+            description="当前筛选标签或搜索关键字下没有符合条件的节点。"
+            action={
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                onClick={() => {
+                  handleFilterChange('all')
+                  setQuery('')
+                }}
+              >
+                <span>清除筛选</span>
+              </button>
+            }
+          />
+        ) : (
+          <EmptyState
+            icon={<Server size={20} />}
+            title={dict.nodes.noNodes}
+            description={dict.nodes.noNodesHint}
+            action={
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={openCreateEditor}
+              >
+                <Plus size={14} />
+                <span>{dict.nodes.newNode}</span>
+              </button>
+            }
+          />
+        )
       ) : (
         <>
           <div className="table-scroll desktop-table-wrap">
@@ -606,25 +671,17 @@ export function NodesView() {
                               <Badge text={st.text} tone={st.tone} dot pulse={st.tone === 'good'} />
                             </Tooltip>
                             {!offline && (
-                              <Popconfirm
-                                title={`主动向「${node.name}」发送状态上报指令？`}
-                                confirmLabel="立即刷新"
-                                onConfirm={() => refreshSingleNode(node)}
-                              >
-                                {(toggle) => (
-                                  <Tooltip content="请求节点立即上报心跳与修订">
-                                    <button
-                                      type="button"
-                                      className="icon-btn icon-btn-inline"
-                                      disabled={node.revoked || isBusyRefresh}
-                                      aria-label={`刷新节点 ${node.name}`}
-                                      onClick={toggle}
-                                    >
-                                      <RefreshCw size={13} className={isBusyRefresh ? 'spin' : ''} />
-                                    </button>
-                                  </Tooltip>
-                                )}
-                              </Popconfirm>
+                              <Tooltip content="请求节点立即上报心跳与修订">
+                                <button
+                                  type="button"
+                                  className="icon-btn icon-btn-inline"
+                                  disabled={node.revoked || isBusyRefresh}
+                                  aria-label={`刷新节点 ${node.name}`}
+                                  onClick={() => void refreshSingleNode(node)}
+                                >
+                                  <RefreshCw size={13} className={isBusyRefresh ? 'spin' : ''} />
+                                </button>
+                              </Tooltip>
                             )}
                           </div>
                           {(fb?.text || (!offline && !node.disabled && !node.revoked && !heartbeatOnline(node, renderNow) && node.last_seen > 0)) && (
@@ -1417,16 +1474,12 @@ export function NodesView() {
           ]}
         />
 
-        <div className="toolbar-search">
-          <Search size={15} className="toolbar-search-icon" />
-          <input
-            type="search"
-            value={query}
-            aria-label={`搜索${roleLabel}`}
-            placeholder={dict.nodes.searchPlaceholder}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          ariaLabel={`搜索${roleLabel}`}
+          placeholder={dict.nodes.searchPlaceholder}
+        />
       </div>
 
       <div className="panel">{tablePane}</div>
@@ -1508,7 +1561,7 @@ export function NodesView() {
       />
 
       <NodeOnboardingModal
-        node={onboardingNode}
+        node={liveOnboardingNode}
         onClose={closeOnboarding}
         onExported={handleOnboardingExported}
       />

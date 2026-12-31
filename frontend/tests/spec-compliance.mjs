@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { test } from 'node:test'
 import ts from 'typescript'
@@ -552,11 +552,9 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   const kpiCards = dash.match(/className="kpi-card"/g) || []
   assert.equal(kpiCards.length, 4, `DashboardView must render exactly 4 KPI cards, found ${kpiCards.length}`)
   assert.doesNotMatch(dash, /kpi-bar/, 'DashboardView must remove decorative kpi-bar progress bars')
-  assert.match(dash, /dict\.dashboard\.updatedAt/)
-  assert.match(dash, /dict\.dashboard\.metricHelp/)
   assert.match(dash, /<SkeletonKpiGrid/)
   assert.doesNotMatch(dash, /<TopologyCanvas\b/, 'DashboardView must not embed cramped TopologyCanvas')
-  assert.match(dash, /topology-entry-bar/)
+  assert.doesNotMatch(dash, /topology-entry-bar/, 'DashboardView must omit redundant topology-entry-bar status ribbon')
   assert.match(dash, /flow-matrix-3/, 'DashboardView must render Titanium Stage 3-column end-to-end forwarding matrix')
   assert.doesNotMatch(dash, /key=\{`\$\{item\.at\}-\$\{item\.action\}-\$\{idx\}`\}/, 'Recent audit keys must not rely on array index')
 
@@ -579,8 +577,7 @@ test('Dashboard renders 4 equal-height KPI cards without progress bars, timestam
   assert.match(dash, /tsubasaPortCount/)
   assert.match(dash, /st\.tone === 'good' && rev\.tone !== 'good'\s*\?\s*rev\.text/, 'Gateway row badge must show rev.text when online with degraded revision')
   assert.match(dash, /navigate\('proxies',\s*\{\s*create:\s*true\s*\}\)/)
-  const dashHeaderSlot = dash.slice(dash.indexOf('<PageHeaderActions>'), dash.indexOf('</PageHeaderActions>'))
-  assert.doesNotMatch(dashHeaderSlot, /topology/, 'Dashboard PageHeaderActions must not duplicate /topology link')
+  assert.doesNotMatch(dash, /<PageHeaderActions\b/, 'DashboardView topbar must not mount + 新建转发路由 PageHeaderActions')
 
   const nodesView = read('../src/views/NodesView.tsx')
   const proxiesView = read('../src/views/ProxiesView.tsx')
@@ -631,13 +628,11 @@ test('SVG topology nodes and mouse-clicked focusables never render native UA blu
   const mainTsx = read('../src/main.tsx')
   const badge = read('../src/components/ui/Badge.tsx')
   const appShell = read('../src/components/AppShell.tsx')
-  const dash = read('../src/views/DashboardView.tsx')
   const nodesView = read('../src/views/NodesView.tsx')
   const proxiesView = read('../src/views/ProxiesView.tsx')
   const topoCanvas = read('../src/components/TopologyCanvas.tsx')
   assert.match(css, /a\[href\],\s*img\s*\{\s*-webkit-user-drag:\s*none;/)
   assert.match(appShell, /className="nav-item"[\s\S]*draggable=\{false\}/)
-  assert.match(dash, /href=\{buildRouteUrl\('topology'\)\}[\s\S]*draggable=\{false\}/)
   assert.match(css, /:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/)
   assert.match(css, /\.topology-svg\s+\[role='button'\]:focus,\s*\.topology-svg\s+\[role='button'\]:focus-visible\s*\{\s*outline:\s*none;/)
   assert.match(css, /\.nav-item:focus-visible[\s\S]*box-shadow:\s*inset 0 0 0 1\.5px var\(--focus-ring\);/)
@@ -967,23 +962,15 @@ test('Action button bars enforce physical right-alignment across desktop, mobile
   assert.equal(accountFormActions.length, 2, 'AccountView email & password forms must both use .form-actions')
   assert.doesNotMatch(accountView, /justifyContent:\s*'flex-end'/)
 
-  // 4. Secondary/cancel actions stay on the left and primary actions stay pinned on the physical far right
-  assert.match(overlays, /modal-discard-bar[\s\S]*?className="action-group-end"/)
-  const editorDraftSlice = nodeEditor.slice(nodeEditor.indexOf('draft-banner'), nodeEditor.indexOf('Section 1:'))
-  assert.match(editorDraftSlice, /className="action-group-end"/)
-  assert.ok(
-    editorDraftSlice.indexOf('discardDraft') > -1 &&
-      editorDraftSlice.indexOf('restoreDraft') > editorDraftSlice.indexOf('discardDraft'),
-    'NodeEditorModal draft-banner must place secondary discardDraft on the left and primary restoreDraft on the far right',
-  )
-
-  const proxiesDraftSlice = proxiesView.slice(proxiesView.indexOf('draft-banner'), proxiesView.indexOf('htmlFor="map-name"'))
-  assert.match(proxiesDraftSlice, /className="action-group-end"/)
-  assert.ok(
-    proxiesDraftSlice.indexOf('discardDraft') > -1 &&
-      proxiesDraftSlice.indexOf('restoreDraft') > proxiesDraftSlice.indexOf('discardDraft'),
-    'ProxiesView draft-banner must place secondary discardDraft on the left and primary restoreDraft on the far right',
-  )
+  // 4. Secondary/cancel actions stay on the left and primary actions stay pinned on the physical far right;
+  //    all secondary confirmations (dirty form discard, draft restore, token rotation) use centered ConfirmModal instead of inline banners
+  assert.doesNotMatch(overlays, /modal-discard-bar/, 'Modal must use centered ConfirmModal instead of inline .modal-discard-bar')
+  assert.match(overlays, /<ConfirmModal[\s\S]*?open=\{confirmDiscard\}/)
+  assert.doesNotMatch(nodeEditor, /draft-banner/, 'NodeEditorModal must use centered ConfirmModal instead of inline .draft-banner')
+  assert.match(nodeEditor, /<ConfirmModal[\s\S]*?onCancel=\{discardDraft\}[\s\S]*?onConfirm=\{restoreDraft\}/)
+  assert.doesNotMatch(proxiesView, /draft-banner/, 'ProxiesView must use centered ConfirmModal instead of inline .draft-banner')
+  assert.match(proxiesView, /<ConfirmModal[\s\S]*?onCancel=\{discardDraft\}[\s\S]*?onConfirm=\{restoreDraft\}/)
+  assert.match(onboarding, /<ConfirmModal[\s\S]*?rotateConfirmOpen/)
 
   const releaseSlice = appShell.slice(appShell.indexOf('release-update-bar'), appShell.indexOf('Mobile Thumb-Reachable Bottom Dock'))
   assert.match(releaseSlice, /className="action-group-end"/)
@@ -1024,7 +1011,7 @@ test('Unified /nodes console consolidates AppShell nav & mobile dock, syncs inbo
 
   // NodeEditorModal renders centered Modal (size={enableInbound ? 'lg' : 'md'}) with Checkbox for opt-in inbound listener stack
   assert.match(nodeEditor, /size=\{enableInbound\s*\?\s*'lg'\s*:\s*'md'\}/)
-  assert.match(nodeEditor, /开启入站抗审查隧道监听（允许其它节点主动连入本节点）/)
+  assert.match(nodeEditor, /开启入站加密隧道监听（允许其它节点主动连入本节点）/)
   assert.match(nodeEditor, /buildPeerNodeSavePayload/)
   assert.doesNotMatch(nodeEditor, /<Switch\b|<Drawer\b/)
 
@@ -1393,4 +1380,242 @@ test('New node modal defaults to a fresh random UUIDv4 and docker-healthcheck.sh
     /node\|server\|client|server\|client\|node/,
     'docker-healthcheck.sh must treat role=node alongside server|client as healthy when PID 1 is alive',
   )
+})
+
+test('Top-right uniform ToastRegion deduplicates by key/text, NodesView aggregates page refresh into one summary toast, and 正向转发 terminology is unified', () => {
+  const toastRegion = read('../src/components/ui/ToastRegion.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+  const css = read('../src/styles/app.css')
+  const i18n = read('../src/i18n.ts')
+  const readme = read('../../README.md')
+
+  // 1. ToastRegion & ConsoleContext support key/text deduplication and uniform top-right card geometry
+  assert.match(consoleCtx, /toast:\s*\(text:\s*string,\s*bad\?:\s*boolean,\s*key\?:\s*string\)\s*=>\s*void/)
+  assert.match(toastRegion, /toast-icon-badge/)
+  const stackRule = css.match(/\.toast-stack\s*\{([^}]*)\}/)
+  assert.ok(stackRule, 'Missing .toast-stack CSS rule')
+  assert.match(stackRule[1], /inset-inline-end:\s*16px/)
+  assert.match(stackRule[1], /z-index:\s*1800/)
+  assert.doesNotMatch(stackRule[1], /translateX\(-50%\)/, '.toast-stack must anchor top-right instead of covering center toolbar')
+
+  // 2. NodesView page refresh suppresses per-node toasts and emits one consolidated summary toast; inline refresh has no Popconfirm
+  assert.match(nodesView, /silentToast\?:\s*boolean/)
+  assert.match(nodesView, /page-refresh/)
+  assert.doesNotMatch(nodesView, /<Popconfirm\b/, 'NodesView single-node refresh icon must refresh directly without Popconfirm')
+
+  // 3. Terminology unified: zero "正向真转发" in UI dictionary or README
+  assert.doesNotMatch(i18n, /正向真转发/, 'i18n.ts must use 正向转发 instead of 正向真转发')
+  assert.match(i18n, /modeForward:\s*'正向转发'/)
+  assert.doesNotMatch(readme, /正向真转发/, 'README.md must use 正向转发 instead of 正向真转发')
+})
+
+test('LoginView and SetupView emit Toast notifications without InlineAlert layout shift and render Titanium brand header', () => {
+  const loginView = read('../src/views/LoginView.tsx')
+  const setupView = read('../src/views/SetupView.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+
+  assert.doesNotMatch(loginView, /InlineAlert/, 'LoginView must report errors via Toast instead of layout-shifting InlineAlert')
+  assert.doesNotMatch(setupView, /InlineAlert/, 'SetupView must report errors via Toast instead of layout-shifting InlineAlert')
+  assert.match(loginView, /toast\(/)
+  assert.match(setupView, /toast\(/)
+  assert.match(loginView, /auth-brand-mark/)
+  assert.match(setupView, /auth-brand-mark/)
+  assert.match(consoleCtx, /toast\(msg,\s*true,\s*'auth-notice'\)/)
+})
+
+test('Stacked ConfirmModal mounts as sibling after Modal to preserve Esc stack order & focus containment, separates dismiss from destructive draft discard, clears stale auth toast on login, and coalesces batch refresh reload', () => {
+  const overlays = read('../src/components/ui/Overlays.tsx')
+  const nodeEditor = read('../src/components/NodeEditorModal.tsx')
+  const proxiesView = read('../src/views/ProxiesView.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+
+  // 1. Critical #1: ConfirmModal must render AFTER </Modal> (not nested inside Modal children) so parent Modal pushes its overlay layer first
+  for (const [name, src] of [
+    ['NodeEditorModal.tsx', nodeEditor],
+    ['ProxiesView.tsx', proxiesView],
+    ['NodeOnboardingModal.tsx', onboarding],
+  ]) {
+    const closeModalIdx = src.lastIndexOf('</Modal>')
+    const confirmIdx = src.lastIndexOf('<ConfirmModal')
+    assert.ok(
+      closeModalIdx > -1 && confirmIdx > closeModalIdx,
+      `${name} must render stacked <ConfirmModal> as a sibling after </Modal> so Escape & focus stack order never invert`,
+    )
+  }
+  assert.match(overlays, /if\s*\(isTopOverlayLayer\(layer\.id\)\s*&&\s*panelRef\.current/, 'Overlays rAF focus must guard isTopOverlayLayer(layer.id)')
+  assert.match(overlays, /focusFallbackOverlayPanel/, 'Closing a stacked ConfirmModal must keep focus inside active parent Modal instead of leaking behind backdrop')
+
+  // 2. Important #1: Draft-restore ConfirmModal separates dismiss (Esc/X -> setHasSavedDraft(false)) from destructive discard (onCancel={discardDraft}) and clears hasSavedDraft in finally
+  assert.match(overlays, /onCancel\?:\s*\(\)\s*=>\s*void/)
+  assert.match(nodeEditor, /finally\s*\{\s*setHasSavedDraft\(false\)\s*\}/)
+  assert.match(proxiesView, /finally\s*\{\s*setHasSavedDraft\(false\)\s*\}/)
+
+  // 3. Important #2: Entering app or switching 409 -> setup immediately dismisses stale 'auth-notice' error toast
+  assert.match(consoleCtx, /dismissToastByKey\('auth-notice'\)/)
+
+  // 4. Re-graded Important (batch refresh N+1 storm): silentToast batch refresh skips per-node reloadNode and reloads once after Promise.all
+  assert.match(nodesView, /if\s*\(!options\?\.silentToast\)\s*\{\s*await reloadNode\(node\.id\)/)
+})
+
+test('Frontend source and index.html contain zero anti-censorship or camouflage sensitive keywords across all 7 locales', () => {
+  const srcRoot = new URL('../src/', import.meta.url)
+  const forbidden =
+    /抗审查|审查|伪装|爬取|翻墙|科学上网|防封锁|抗封锁|censor|zensur|tahan\s+sensor|ต้านทานการบล็อก|kiểm\s+duyệt|الرقابة|camoufl|disguis|circumvent|gfw/i
+
+  const files = [new URL('../index.html', import.meta.url)]
+  const walk = (dirUrl) => {
+    for (const ent of readdirSync(dirUrl, { withFileTypes: true })) {
+      const child = new URL(ent.isDirectory() ? `${ent.name}/` : ent.name, dirUrl)
+      if (ent.isDirectory()) walk(child)
+      else if (/\.(ts|tsx|css|html)$/.test(ent.name)) files.push(child)
+    }
+  }
+  walk(srcRoot)
+
+  const hits = []
+  for (const f of files) {
+    const content = readFileSync(f, 'utf8')
+    const m = content.match(forbidden)
+    if (m) hits.push(`${f.pathname.split('/frontend/')[1]} -> "${m[0]}"`)
+  }
+  assert.deepEqual(hits, [], `Sensitive keywords must be completely removed from frontend: ${hits.join('; ')}`)
+})
+
+test('Shared UX primitives upgrade: Modal error auto-scroll & onError, Select/Dropdown dynamic space & scroll dismiss, SearchInput clear/Esc, CommandPalette scrollIntoView & balanced groups, Tour mobile/sidebar guard & physical right-aligned footers, Toast hover-pause, audit sync & unified page refresh', () => {
+  const overlays = read('../src/components/ui/Overlays.tsx')
+  const controls = read('../src/components/ui/Controls.tsx')
+  const toastRegion = read('../src/components/ui/ToastRegion.tsx')
+  const cmdk = read('../src/components/ui/CommandPalette.tsx')
+  const tour = read('../src/components/ui/Tour.tsx')
+  const notif = read('../src/components/NotificationCenter.tsx')
+  const appShell = read('../src/components/AppShell.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+  const pageRefresh = read('../src/pageRefresh.ts')
+  const css = read('../src/styles/app.css')
+
+  // 1. Modal error auto-scroll & optional onError callback & noValidate so off-screen/multi-tab validation never gets silently swallowed by browser HTML5 bubbles
+  assert.match(overlays, /errorAnchorRef[\s\S]*?scrollIntoView/)
+  assert.match(overlays, /onError\?:\s*\(msg:\s*string\)\s*=>\s*void/)
+  assert.match(overlays, /<form\s+noValidate\s+onSubmit=\{handleFormSubmit\}/)
+
+  // 2. Select & Dropdown dynamic space clamping + ancestor scroll outside-bounds auto-close + SearchInput & Switch ariaLabel
+  assert.match(controls, /export function SearchInput\(/)
+  assert.match(controls, /ariaLabel\?:\s*string/)
+  assert.match(controls, /listMaxHeight/)
+  assert.match(controls, /isClippedByScrollParent/)
+  assert.doesNotMatch(controls, /setCopyMsg\('已复制/, 'SecretField must use zero-CLS button state instead of mounting 2.5s helper text')
+
+  // 3. CommandPalette scrollIntoView on Arrow keys, Escape clear-query-first, and balanced empty-query groups
+  assert.match(cmdk, /scrollIntoView\(\{\s*block:\s*'nearest'\s*\}\)/)
+  assert.match(cmdk, /if\s*\(queryRef\.current\.length\s*>\s*0\)\s*\{\s*setQuery\(''\)/)
+
+  // 4. Tour skips hidden elements (preventing mobile Step 1 blackout), avoids covering tall sidebar rail, and right-aligns footer
+  assert.match(tour, /getComputedStyle\(el\)\.visibility === 'hidden'/)
+  assert.match(tour, /rect\.height > window\.innerHeight \* 0\.6/)
+  assert.match(tour, /className="action-group-end"/)
+
+  // 5. NotificationCenter registers in pushOverlayLayer and physically right-aligns .notif-foot
+  assert.match(notif, /pushOverlayLayer\(/)
+  const notifFootRule = css.match(/\.notif-foot\s*\{([^}]*)\}/)
+  assert.ok(notifFootRule, 'Missing .notif-foot rule')
+  assert.match(notifFootRule[1], /direction:\s*ltr\s*;/)
+  assert.match(notifFootRule[1], /justify-content:\s*flex-end\s*;/)
+
+  // 6. ToastRegion supports hover/focus pause + full-text title attribute
+  assert.match(toastRegion, /onPauseChange/)
+  assert.match(toastRegion, /title=\{item\.text\}/)
+  assert.match(consoleCtx, /setToastsPaused/)
+
+  // 7. ConsoleContext syncs /audit on AuditView navigation & emits unified page-refresh toast; pageRefresh caps wait <= 4000ms
+  assert.match(consoleCtx, /next === 'audit'/)
+  assert.match(pageRefresh, /Date\.now\(\)\s*\+\s*3800/)
+
+  // 8. AppShell mobile drawer Escape/modalLock & "更多" dock active highlight
+  assert.match(appShell, /const isMorePage =/)
+  assert.match(appShell, /mobileMenuOpen[\s\S]*?acquireModalLock/)
+})
+
+test('NodeEditorModal, NodeOnboardingModal, and NodesView UX upgrades: loopback warning, multi-tab tunnelIndex auto-switch, UUID focus-select, live onboarding connection banner, and filter reset', () => {
+  const editor = read('../src/components/NodeEditorModal.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+  const nodesView = read('../src/views/NodesView.tsx')
+
+  // 1. NodeEditorModal warns on loopback public host, switches activeIdx on tunnelIndex errors, passes onError toast, and auto-selects default UUID on focus
+  assert.match(editor, /isLoopbackHost/)
+  assert.match(editor, /tunnelIndex/)
+  assert.match(editor, /onError=\{/)
+  assert.match(editor, /e\.currentTarget\.select\(\)/)
+  assert.doesNotMatch(editor, /\|\|\s*'127\.0\.0\.1'/, 'NodeEditorModal endpoint helpers must not silently fall back to 127.0.0.1')
+
+  // 2. NodeOnboardingModal displays live control-plane connection banner, token expiry time, and copy toast
+  assert.match(onboarding, /节点已成功连入控制面/)
+  assert.match(onboarding, /expires_at\s*\*\s*1000/)
+  assert.match(onboarding, /toast\(/)
+
+  // 3. NodesView passes live node from nodes list to NodeOnboardingModal, uses SearchInput, and offers 1-click filter reset when nodes exist
+  assert.match(nodesView, /liveOnboardingNode/)
+  assert.match(nodesView, /<SearchInput/)
+  assert.match(nodesView, /清除筛选/)
+})
+
+test('ProxiesView and DashboardView UX upgrades: 1-click reverseRouteDirection, inline dual-NAT relay insertion, peer slot annotations, cycle live alert, filter counts + reset, Switch busy lock, and Dashboard offline route readiness', () => {
+  const proxies = read('../src/views/ProxiesView.tsx')
+  const dash = read('../src/views/DashboardView.tsx')
+
+  // 1. ProxiesView Route Builder: reverse direction, inline insert relay on dual pure-outbound hop, peer annotations, cycle live warning, Modal onError
+  assert.match(proxies, /reverseRouteDirection/)
+  assert.match(proxies, /insertRelayAtHop/)
+  assert.match(proxies, /已在链路中/)
+  assert.match(proxies, /cycleDuplicateNames/)
+  assert.match(proxies, /onError=\{/)
+
+  // 2. ProxiesView list toolbar: SearchInput, enabled/disabled counts, filter-no-match 1-click reset, and Switch ariaLabel + togglingIds lock
+  assert.match(proxies, /<SearchInput/)
+  assert.match(proxies, /清除筛选/)
+  assert.match(proxies, /togglingIds/)
+  assert.match(proxies, /ariaLabel=\{`\$\{m\.enabled \? '停用' : '启用'\}/)
+
+  // 3. DashboardView treats exported offline routes as ready (not degraded), surfaces mappingUpgradeRequired, and drills down to attention tab when needed
+  assert.match(dash, /isMappingReadyOnDashboard/)
+  assert.match(dash, /mappingUpgradeRequired/)
+  assert.match(dash, /attentionPeers > 0 \? \{ tab: 'attention' \} : undefined/)
+})
+
+test('Final review fix pass: Dropdown maxHeight clamping & Select mobile chrome math, ToastRegion empty-unmount unpause, auto-hop reverse clear, rotated onboarding baseline, NotificationCenter conditional focus restore, Topology mobile search selector, and per-audit throttle', () => {
+  const controls = read('../src/components/ui/Controls.tsx')
+  const toastRegion = read('../src/components/ui/ToastRegion.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+  const proxies = read('../src/views/ProxiesView.tsx')
+  const onboarding = read('../src/components/NodeOnboardingModal.tsx')
+  const notif = read('../src/components/NotificationCenter.tsx')
+  const topoView = read('../src/views/TopologyView.tsx')
+  const css = read('../src/styles/app.css')
+
+  // 1. Dropdown clamps maxHeight + overflowY: 'auto' and Select accounts for mobile search chrome + [open, autoSearch] deps
+  assert.match(controls, /maxHeight:\s*pos\.maxHeight/)
+  assert.match(controls, /overflowY:\s*'auto'/)
+  assert.match(controls, /\[open,\s*autoSearch\]/)
+
+  // 2. ToastRegion / ConsoleContext resets toastsPausedRef when toasts become empty so dismissing a hovered toast never stalls future timers
+  assert.match(toastRegion, /if\s*\(toasts\.length === 0\)\s*onPauseChange\?\.\(false\)/)
+  assert.match(consoleCtx, /if\s*\(next\.length === 0\)\s*toastsPausedRef\.current = false/)
+
+  // 3. ProxiesView reverseRouteDirection clears pinned tunnelId/connectEndpointId on 'auto' hops so dual-inbound reverse re-resolves cleanly
+  assert.match(proxies, /const isAuto = link\.dialMode === 'auto'/)
+
+  // 4. NodeOnboardingModal tracks rotatedLastSeen so rotating credentials on an online node waits for a fresh post-rotation heartbeat
+  assert.match(onboarding, /rotatedLastSeen/)
+
+  // 5. NotificationCenter restores focus to bell trigger ONLY when closed via keyboard/close button (not outside mousedown)
+  assert.match(notif, /restoreFocusRef\.current/)
+
+  // 6. TopologyView SearchInput sits directly under .topology-toolbar-start and CSS matches descendant .toolbar-search
+  assert.match(css, /\.topology-toolbar-start\s+\.toolbar-search/)
+  assert.doesNotMatch(topoView, /<div style=\{\{\s*minWidth:\s*180,\s*maxWidth:\s*260/)
+
+  // 7. ConsoleContext syncPageData uses dedicated lastAuditSyncAtRef so fast page transitions never skip /audit
+  assert.match(consoleCtx, /lastAuditSyncAtRef/)
 })

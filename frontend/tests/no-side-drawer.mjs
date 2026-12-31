@@ -39,7 +39,7 @@ test('Centered DetailModal replaces InspectorDrawer with focus trap, keyboard â†
   assert.match(detailBlock, /e\.key === 'ArrowDown'/)
   assert.match(detailBlock, /e\.key === 'Tab'/)
   assert.match(detailBlock, /acquireModalLock/)
-  assert.match(detailBlock, /openerRef\.current\?\.isConnected/)
+  assert.match(detailBlock, /focusFallbackOverlayPanel\(openerRef\.current\)|openerRef\.current\?\.isConnected/)
 })
 
 test('NodesView and ProxiesView inspect details in centered DetailModal', () => {

@@ -110,13 +110,48 @@ test('ProxiesView, LogsView, AuditView, SettingsView, and AccountView satisfy re
   assert.match(settings, /routeTab/)
   assert.match(settings, /setRouteTab/)
   assert.doesNotMatch(settings, /status\.active_version/, 'SettingsView must not duplicate version display — version lives solely on /about')
-  assert.match(settings, /<Modal\b/)
+  assert.match(settings, /<(?:Confirm)?Modal\b/)
 
-  // AccountView: Checkbox (no Switch inside save-button password form), centered Modal for revoking other sessions, inputMode/enterKeyHint
+  // AccountView: Checkbox (no Switch inside save-button password form), centered ConfirmModal for revoking other sessions, inputMode/enterKeyHint
   assert.doesNotMatch(account, /<Switch\b/)
   assert.match(account, /<Checkbox\b/)
-  assert.match(account, /<Modal\b/)
+  assert.match(account, /<(?:Confirm)?Modal\b/)
   assert.doesNotMatch(account, /<Popconfirm\b/)
   assert.match(account, /inputMode="email"/)
   assert.match(account, /enterKeyHint=/)
+})
+
+test('LogsView, AuditView, SettingsView, AboutView, and AccountView UX audit fixes: liveFollow SSE pause buffering, filter reset, Settings dirty guard, About page refresh, and zero-CLS Account password toggles', () => {
+  const logs = read('../src/views/LogsView.tsx')
+  const audit = read('../src/views/AuditView.tsx')
+  const settings = read('../src/views/SettingsView.tsx')
+  const about = read('../src/views/AboutView.tsx')
+  const account = read('../src/views/AccountView.tsx')
+  const consoleCtx = read('../src/context/ConsoleContext.tsx')
+
+  // 1. LogsView: true liveFollow pause buffering for SSE + polling, scrolledAwayRef reset on filter change, SearchInput, and 1-click filter clear
+  assert.match(logs, /liveFollow/)
+  assert.match(logs, /!liveFollowRef\.current/)
+  assert.match(logs, /<SearchInput/)
+  assert.match(logs, /清除筛选/)
+
+  // 2. AuditView & ConsoleContext: SearchInput, filter-no-match reset in EmptyState, and silent reload /audit sync
+  assert.match(audit, /<SearchInput/)
+  assert.match(audit, /清除筛选/)
+  assert.match(consoleCtx, /needAudit/)
+
+  // 3. SettingsView: savedService baseline, isDirty silent-refresh protection, pre-ConfirmModal validation, and no duplicate post-save Alert
+  assert.match(settings, /savedService/)
+  assert.match(settings, /isDirtyRef\.current/)
+  assert.match(settings, /handleRequestSaveService/)
+
+  // 4. AboutView: registerPageRefresh + checking spinner & completion toast
+  assert.match(about, /registerPageRefresh/)
+  assert.match(about, /checking/)
+  assert.match(about, /toast\(/)
+
+  // 5. AccountView: .auth-eye-btn password reveal toggles, always-mounted .strength-bars, and Toast validation without InlineAlert layout shift
+  assert.match(account, /auth-eye-btn/)
+  assert.doesNotMatch(account, /pwNext\.length > 0 && \(\s*<div className="strength-bars/)
+  assert.doesNotMatch(account, /<InlineAlert/)
 })

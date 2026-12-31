@@ -9,7 +9,7 @@ const FOCUSABLE_SELECTOR =
 
 let activeModalLocks = 0
 let nextOverlayLayerId = 1
-const overlayLayerStack: Array<{ id: number; blocking: boolean }> = []
+const overlayLayerStack: Array<{ id: number; blocking: boolean; getPanel?: () => HTMLElement | null }> = []
 
 export function acquireModalLock(): () => void {
   if (typeof document === 'undefined') return () => {}
@@ -23,15 +23,33 @@ export function acquireModalLock(): () => void {
   }
 }
 
-export function pushOverlayLayer(blocking = false): { id: number; release: () => void } {
+export function pushOverlayLayer(
+  blocking = false,
+  getPanel?: () => HTMLElement | null,
+): { id: number; release: () => void } {
   const id = nextOverlayLayerId++
-  overlayLayerStack.push({ id, blocking })
+  overlayLayerStack.push({ id, blocking, getPanel })
   return {
     id,
     release: () => {
       const idx = overlayLayerStack.findIndex((item) => item.id === id)
       if (idx !== -1) overlayLayerStack.splice(idx, 1)
     },
+  }
+}
+
+function focusFallbackOverlayPanel(opener: HTMLElement | null) {
+  if (overlayLayerStack.length > 0) {
+    const topPanel = overlayLayerStack[overlayLayerStack.length - 1]?.getPanel?.() || null
+    if (opener?.isConnected && (!topPanel || topPanel.contains(opener))) {
+      opener.focus({ preventScroll: true })
+    } else if (topPanel?.isConnected) {
+      topPanel.focus({ preventScroll: true })
+    }
+    return
+  }
+  if (opener?.isConnected) {
+    opener.focus({ preventScroll: true })
   }
 }
 
@@ -101,6 +119,7 @@ export function Modal({
   hideSave = false,
   disabled = false,
   onSubmit,
+  onError,
   children,
 }: {
   open: boolean
@@ -117,6 +136,7 @@ export function Modal({
   hideSave?: boolean
   disabled?: boolean
   onSubmit?: () => Promise<boolean> | boolean
+  onError?: (msg: string) => void
   children: ReactNode
 }) {
   const titleId = useId()
@@ -124,6 +144,7 @@ export function Modal({
   const [error, setError] = useState('')
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
+  const errorAnchorRef = useRef<HTMLDivElement>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const composingRef = useRef(false)
   const compEndRef = useRef(0)
@@ -154,11 +175,11 @@ export function Modal({
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(isFormRef.current)
+    const layer = pushOverlayLayer(isFormRef.current, () => panelRef.current)
 
     // Focus panel for immediate keyboard accessibility without hijacking mobile keyboards
     const rafId = window.requestAnimationFrame(() => {
-      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+      if (isTopOverlayLayer(layer.id) && panelRef.current && !panelRef.current.contains(document.activeElement)) {
         panelRef.current.focus({ preventScroll: true })
       }
     })
@@ -186,11 +207,17 @@ export function Modal({
       window.removeEventListener('keydown', onKey)
       layer.release()
       releaseLock()
-      if (openerRef.current?.isConnected) {
-        openerRef.current.focus({ preventScroll: true })
-      }
+      focusFallbackOverlayPanel(openerRef.current)
     }
   }, [open])
+
+  useEffect(() => {
+    if (!error) return
+    const id = window.requestAnimationFrame(() => {
+      errorAnchorRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(id)
+  }, [error])
 
   if (!open) return null
 
@@ -208,7 +235,9 @@ export function Modal({
         onClose()
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失败')
+      const msg = err instanceof Error ? err.message : '操作失败'
+      setError(msg)
+      onError?.(msg)
     } finally {
       setBusy(false)
     }
@@ -236,6 +265,7 @@ export function Modal({
         aria-labelledby={titleId}
       >
         <form
+          noValidate
           onSubmit={handleFormSubmit}
           onCompositionStart={() => { composingRef.current = true }}
           onCompositionEnd={() => {
@@ -255,32 +285,13 @@ export function Modal({
             </button>
           </header>
 
-          {confirmDiscard && (
-            <div className="modal-discard-bar" role="alert">
-              <span>有未保存的更改，确定放弃并关闭吗？</span>
-              <div className="action-group-end">
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDiscard(false)}>
-                  继续编辑
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger-solid"
-                  onClick={() => {
-                    setConfirmDiscard(false)
-                    onClose()
-                  }}
-                >
-                  放弃更改
-                </button>
-              </div>
-            </div>
-          )}
-
           <div className="overlay-body">
             <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, display: 'flex', flexDirection: 'column', flexShrink: 0, gap: 16, minWidth: 0 }}>
               {children}
             </fieldset>
-            <InlineAlert message={error} />
+            <div ref={errorAnchorRef}>
+              <InlineAlert message={error} />
+            </div>
           </div>
 
           {!hideFooter && (
@@ -306,6 +317,19 @@ export function Modal({
           )}
         </form>
       </div>
+      <ConfirmModal
+        open={confirmDiscard}
+        onClose={() => setConfirmDiscard(false)}
+        title="放弃未保存的更改？"
+        description="当前表单有未保存的更改，关闭后本次修改将不会生效。"
+        cancelLabel="继续编辑"
+        confirmLabel="放弃更改"
+        danger
+        onConfirm={() => {
+          setConfirmDiscard(false)
+          onClose()
+        }}
+      />
     </div>,
     document.body,
   )
@@ -363,10 +387,10 @@ export function DetailModal({
     if (!open) return
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(false)
+    const layer = pushOverlayLayer(false, () => panelRef.current)
 
     const rafId = window.requestAnimationFrame(() => {
-      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+      if (isTopOverlayLayer(layer.id) && panelRef.current && !panelRef.current.contains(document.activeElement)) {
         panelRef.current.focus({ preventScroll: true })
       }
     })
@@ -398,9 +422,7 @@ export function DetailModal({
       window.removeEventListener('keydown', onKey)
       layer.release()
       releaseLock()
-      if (openerRef.current?.isConnected) {
-        openerRef.current.focus({ preventScroll: true })
-      }
+      focusFallbackOverlayPanel(openerRef.current)
     }
   }, [open])
 
@@ -472,6 +494,155 @@ export function DetailModal({
 }
 
 /* ============================================================================
+   2.5 ConfirmModal — Stacked Centered Secondary Action Confirmation
+       - Replaces all inline discard/draft banners & Popconfirm bubbles
+       - Renders above active Modal (z-index 1680) and intercepts Esc in capture
+         phase with stopImmediatePropagation so underlying Modal stays open
+   ============================================================================ */
+export function ConfirmModal({
+  open,
+  onClose,
+  onCancel,
+  onConfirm,
+  title,
+  description,
+  kicker,
+  confirmLabel,
+  cancelLabel = '取消',
+  danger = false,
+  closeOnBackdrop = false,
+}: {
+  open: boolean
+  onClose: () => void
+  onCancel?: () => void
+  onConfirm: () => Promise<void> | void
+  title: string
+  description?: ReactNode
+  kicker?: string
+  confirmLabel: string
+  cancelLabel?: string
+  danger?: boolean
+  closeOnBackdrop?: boolean
+}) {
+  const titleId = useId()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const panelRef = useRef<HTMLDivElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  const busyRef = useRef(busy)
+  onCloseRef.current = onClose
+  busyRef.current = busy
+
+  useEffect(() => {
+    if (!open) {
+      setBusy(false)
+      setError('')
+      return
+    }
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const releaseLock = acquireModalLock()
+    const layer = pushOverlayLayer(true, () => panelRef.current)
+    const rafId = window.requestAnimationFrame(() => {
+      if (isTopOverlayLayer(layer.id) && panelRef.current && !panelRef.current.contains(document.activeElement)) {
+        panelRef.current.focus({ preventScroll: true })
+      }
+    })
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!isTopOverlayLayer(layer.id)) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        if (!busyRef.current) onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab') {
+        trapTabWithinContainer(e, panelRef.current)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKey, true)
+      layer.release()
+      releaseLock()
+      focusFallbackOverlayPanel(openerRef.current)
+    }
+  }, [open])
+
+  if (!open) return null
+
+  const handleConfirm = async () => {
+    if (busy) return
+    triggerHaptic(danger ? 16 : 10)
+    setBusy(true)
+    setError('')
+    try {
+      await onConfirm()
+      setBusy(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '操作失败')
+      setBusy(false)
+    }
+  }
+
+  return createPortal(
+    <div
+      className="overlay-backdrop is-confirm-layer"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && closeOnBackdrop && !danger && !busy) onClose()
+      }}
+    >
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className="modal-panel modal-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+      >
+        <header className="overlay-head">
+          <div style={{ minWidth: 0 }}>
+            {kicker && <p className={`overlay-kicker ${danger ? 'is-danger' : ''}`.trim()}>{kicker}</p>}
+            <h2 id={titleId}>{title}</h2>
+          </div>
+          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </header>
+
+        {(description || error) && (
+          <div className="overlay-body">
+            {description && (
+              <p style={{ margin: 0, fontSize: 'var(--fs-body)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                {description}
+              </p>
+            )}
+            <InlineAlert message={error} />
+          </div>
+        )}
+
+        <footer className="overlay-foot elastic-bar">
+          <button type="button" className="btn aux-action" disabled={busy} onClick={() => (onCancel ?? onClose)()}>
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            className={`btn ${danger ? 'btn-danger-solid' : 'btn-primary'} primary-action ${busy ? 'is-loading' : ''}`.trim()}
+            disabled={busy}
+            onClick={() => void handleConfirm()}
+          >
+            {busy ? '处理中…' : confirmLabel}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+/* ============================================================================
    3. AlertDialog — Irreversible destructive ops (blocks Esc & backdrop click)
    ============================================================================ */
 export function AlertDialog({
@@ -488,7 +659,7 @@ export function AlertDialog({
   onClose: () => void
   title: string
   lossSummary: string
-  description?: string
+  description?: ReactNode
   confirmLabel: string
   cancelLabel?: string
   onConfirm: () => Promise<void> | void
@@ -507,9 +678,9 @@ export function AlertDialog({
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(true)
+    const layer = pushOverlayLayer(true, () => panelRef.current)
     const rafId = window.requestAnimationFrame(() => {
-      if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+      if (isTopOverlayLayer(layer.id) && panelRef.current && !panelRef.current.contains(document.activeElement)) {
         panelRef.current.focus({ preventScroll: true })
       }
     })
@@ -534,9 +705,7 @@ export function AlertDialog({
       window.removeEventListener('keydown', onTab)
       layer.release()
       releaseLock()
-      if (openerRef.current?.isConnected) {
-        openerRef.current.focus({ preventScroll: true })
-      }
+      focusFallbackOverlayPanel(openerRef.current)
     }
   }, [open])
 
@@ -749,9 +918,9 @@ export function ActionSheet({
     if (!open) return
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(false)
+    const layer = pushOverlayLayer(false, () => sheetRef.current)
     const rafId = window.requestAnimationFrame(() => {
-      if (sheetRef.current && !sheetRef.current.contains(document.activeElement)) {
+      if (isTopOverlayLayer(layer.id) && sheetRef.current && !sheetRef.current.contains(document.activeElement)) {
         sheetRef.current.focus({ preventScroll: true })
       }
     })
@@ -771,9 +940,7 @@ export function ActionSheet({
       window.removeEventListener('keydown', onKey)
       layer.release()
       releaseLock()
-      if (openerRef.current?.isConnected) {
-        openerRef.current.focus({ preventScroll: true })
-      }
+      focusFallbackOverlayPanel(openerRef.current)
     }
   }, [open])
 

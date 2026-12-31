@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertCircle, AlertTriangle, Info } from 'lucide-react'
+import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react'
 import type { Tone } from '../../format'
 
 export function Badge({
@@ -180,20 +180,25 @@ export function Tooltip({
 
 export function Alert({
   tone = 'warn',
+  title,
   children,
   action,
 }: {
-  tone?: 'warn' | 'bad' | 'info'
+  tone?: 'warn' | 'bad' | 'info' | 'good'
+  title?: string
   children: ReactNode
   action?: ReactNode
 }) {
-  const Icon = tone === 'bad' ? AlertCircle : tone === 'warn' ? AlertTriangle : Info
+  const Icon = tone === 'bad' ? AlertCircle : tone === 'warn' ? AlertTriangle : tone === 'good' ? CheckCircle2 : Info
   return (
     <div className={`page-banner-alert tone-${tone}`} role={tone === 'bad' ? 'alert' : 'status'}>
       <span className="inline-icon" aria-hidden="true" style={{ marginBlockStart: 2 }}>
         <Icon size={16} />
       </span>
-      <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        {title ? <strong style={{ display: 'block', marginBlockEnd: 2 }}>{title}</strong> : null}
+        {children}
+      </div>
       {action}
     </div>
   )

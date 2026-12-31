@@ -8,6 +8,23 @@ Release。
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-31
+
+### Web Console UX & Interaction Polish
+
+- **全局 Toast 通知、居中二次确认（`ConfirmModal`）与零布局偏移登录/初始化体验**（`ToastRegion.tsx` / `Overlays.tsx` / `ConsoleContext.tsx` / `LoginView.tsx` / `SetupView.tsx` / `AccountView.tsx`）：
+  - 右上角通知升级为统一 `360px` 定宽卡片（最多并列 2 条，按 `key`/文案原地去重更新并支持鼠标悬停/键盘聚焦暂停自动关闭计时）；节点管理页全局刷新收敛为单条汇总通知，非节点页手动刷新收敛至 `<= 3.8s` 并提供统一完成反馈。
+  - 全站二次确认（脏表单放弃修改、未提交草稿恢复/丢弃、节点凭据与令牌轮换、Master 监听保存、注销其它会话与退出登录）统一采用视口正中央叠层 `ConfirmModal`（`z-index: 1680`，最顶层 `Escape` 独立拦截不穿透底表）。
+  - 重构 `LoginView`、`SetupView` 与 `AccountView` 表单校验反馈为右上角去重 Toast + 自动焦点定位，补齐账户页全部密码框显隐切换与常驻强度指示条，实现 `0px` CLS 零高度跳动。
+- **节点编辑器公网地址防呆、多协议跨 Tab 错误定位与快捷接入实时上线闭环**（`nodePayload.ts` / `NodeEditorModal.tsx` / `NodeOnboardingModal.tsx` / `NodesView.tsx`）：
+  - 新建入站监听节点默认公网地址留空（杜绝静默预填 `127.0.0.1` 导致远端拨号回环），编辑已上线节点时自动预填上报的真实公网 IP，手动填入回环地址时显示醒目告警；新建节点默认 `UUIDv4` 名称支持聚焦一键全选与快捷随机/清空。
+  - `<Modal>` 表单统一接管跨字段/跨协议校验，错误提示自动平滑滚入视野并同步弹出右上角错误 Toast；多协议节点保存校验失败时按 `tunnelIndex` 自动切换回出错协议 Tab。
+  - 快捷接入弹窗实时订阅节点状态（不重复刷掉已签发令牌），展示令牌到期时刻，并在节点连入控制面后即时切换展示绿色在线与配置修订同步横幅。
+- **多跳路由编排效率增强、拓扑画布交互升级与实时日志暂停缓冲**（`ProxiesView.tsx` / `DashboardView.tsx` / `TopologyView.tsx` / `TopologyCanvas.tsx` / `LogsView.tsx` / `AuditView.tsx` / `SettingsView.tsx` / `AboutView.tsx` / `Controls.tsx` / `Tour.tsx`）：
+  - 路由构建器新增一键「反转链路方向」、双纯出站跳段内联「插入入站中转节点」、下拉节点占用/停用标注与环路即时提示；总览仪表盘移除顶部冗余新建路由按钮与旧拓扑横条，并将已导出的脱机独立路由计入就绪态。
+  - 拓扑页单击选中节点或链路时在顶部工具栏提供零遮挡「查看详情」入口，支持 `> 4px` 全画布任意位置拖拽平移、`Enter` 查看详情 / `Space` 子图高亮、右键菜单键盘自动聚焦及筛选键控防 SSE 重置缩放。
+  - 实时日志流升级为真 `liveFollow` 暂停/跟随开关（暂停期间后台 SSE 新日志进入 `pendingLogs` 计数缓冲，绝不刷走当前阅读行）；全站 5 处列表工具栏统一接入带 `×`/`Esc` 清空的 `SearchInput` 与无匹配一键「清除筛选」；`Select` 与 `Dropdown` 按视口上下可用空间动态钳制高度并在父滚动容器裁剪越界时自动收起；修复移动端 `<= 768px` 新手引导聚光灯定位与二级页面底部「更多」导航高亮；系统设置增加脏数据防静默刷新覆盖保护；全站 7 种语言统一术语为「正向转发」并清理前端敏感词。
+
 ## [0.9.0] - 2026-12-31
 
 ### Unified Equal Peer Nodes & Forward / Multi-Hop Transit
@@ -15,7 +32,7 @@ Release。
 - **统一对等节点架构（`role="peer"` / `veilink node`）与四种转发及穿透拓扑**（`model.rs` / `store.rs` / `httpapi.rs` / `cli.rs` / `node.rs` / `tunnel/peer_route.rs` / `tunnel/mod.rs`）：
   - 将原本硬性割裂的 `server` / `client` 角色统一为能力对称的对等节点（`role="peer"`，新增 `veilink node` 子命令并 100% 向后兼容 `veilink server` / `veilink client` 别名与 `docker-healthcheck.sh` 探活）；每个节点默认零入站监听（纯出站拨号可跑默认 Bridge 网络），按需开启 `0..=8` 路抗审查入站协议栈即可同时承接下游连入与主动拨号上游。
   - 原生支持四种流量拓扑，底层建连方向与业务转发方向彻底解耦：
-    1. **单跳 0-RTT 正向真转发（`A ──主动拨号──> B ──> Target`）**：本地/境内入口节点 `A` 监听业务端口并主动拨号远端落地节点 `B`（支持单跳 `VLESS + REALITY/TLS + Vision` 零额外头部直通拼接）；
+    1. **单跳 0-RTT 正向转发（`A ──主动拨号──> B ──> Target`）**：本地/境内入口节点 `A` 监听业务端口并主动拨号远端落地节点 `B`（支持单跳 `VLESS + REALITY/TLS + Vision` 零额外头部直通拼接）；
     2. **多跳无落地链式中转（`A -> B -> C -> Target`）**：最多 `4` 跳任意协议异构组合（如 `REALITY -> Hysteria2 -> Tsubasa`），中间节点零明文业务监听端口、内存流式直通转发；
     3. **双 NAT 无公网桥接（`A ──主动拨号──> B <──主动拨号── C`）**：两端无公网 IP 的节点同时主动连向公网中继节点 `B`，在 `B` 内部完成跨会话零端口桥接；
     4. **传统单跳/多跳反向穿透（FRP 模式，`A <──主动拨号── B`）**：保持原有内网穿透体验零改动。
@@ -38,7 +55,7 @@ Release。
 
 - **Titanium Stage 控制台重设计、统一「节点管理」与多跳 Peer DAG 拓扑工作台**（`frontend/src/*`）：
   - 采用暗黑钛金层阶与暖纸浅色双主题重构全站界面，合并原「公网网关 / 内网节点」为统一 `/nodes` 节点管理页（保留 `/servers`、`/clients` 路由自动重定向），新建节点默认填充随机 `UUIDv4` 名称，支持入站监听按需开关与节点实时主机配置/CPU/内存/上下行网速展示。
-  - 重构 `/proxies` 转发与中转路由构建器（直观切换「正向真转发」「反向穿透」「多跳链式中转 / 双 NAT 桥接」，逐跳可视化拨号方向箭头与协议入口选择）以及 `/topology` `2..=5` 列自适应多跳有向无环图（Peer DAG）画布。
+  - 重构 `/proxies` 转发与中转路由构建器（直观切换「正向转发」「反向穿透」「多跳链式中转 / 双 NAT 桥接」，逐跳可视化拨号方向箭头与协议入口选择）以及 `/topology` `2..=5` 列自适应多跳有向无环图（Peer DAG）画布。
   - 全站严格执行居中模态弹窗（零侧边抽屉）与跨语言（含阿拉伯语 `[dir='rtl']`）底栏/表单/卡片操作按钮物理靠右停靠规范。
 
 ### Licensing & Upstream Attribution

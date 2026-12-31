@@ -50,7 +50,7 @@ import {
   type TopologyZoomCommand,
 } from '../components/TopologyCanvas'
 import { Alert, Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { PageHeaderActions, Segmented, Select } from '../components/ui/Controls'
+import { PageHeaderActions, SearchInput, Segmented, Select } from '../components/ui/Controls'
 import { DetailModal } from '../components/ui/Overlays'
 import { SkeletonTopology } from '../components/ui/Skeleton'
 
@@ -314,6 +314,9 @@ export function TopologyView() {
   // Dismiss right-click context menu on outside click, wheel, resize, or Esc (capture phase)
   useEffect(() => {
     if (!contextMenu) return
+    const focusRaf = window.requestAnimationFrame(() => {
+      menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
+    })
     const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current?.contains(e.target as globalThis.Node)) return
       closeContextMenu()
@@ -345,6 +348,7 @@ export function TopologyView() {
     window.addEventListener('resize', onResize)
     window.addEventListener('keydown', onKey, true)
     return () => {
+      window.cancelAnimationFrame(focusRaf)
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('wheel', onWheel)
       window.removeEventListener('resize', onResize)
@@ -440,10 +444,17 @@ export function TopologyView() {
   return (
     <div className="topology-page">
       <PageHeaderActions>
-        <button type="button" className="btn btn-sm domain-switcher-fallback" onClick={() => navigate('proxies')}>
-          <ArrowLeftRight size={14} />
-          <span>{dict.pages.proxies.title}</span>
-        </button>
+        {counts.total >= 2 ? (
+          <button type="button" className="btn btn-sm btn-soft" onClick={() => navigate('proxies', { create: true })}>
+            <ArrowLeftRight size={14} />
+            <span>{dict.proxies.newMapping}</span>
+          </button>
+        ) : (
+          <button type="button" className="btn btn-sm domain-switcher-fallback" onClick={() => navigate('proxies')}>
+            <ArrowLeftRight size={14} />
+            <span>{dict.pages.proxies.title}</span>
+          </button>
+        )}
         <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('nodes', { create: true })}>
           <Plus size={14} />
           <span>{dict.nodes.newNode}</span>
@@ -472,19 +483,41 @@ export function TopologyView() {
               ariaLabel={dict.topology.allProtocols}
             />
           </div>
-          <div className="toolbar-search" style={{ minWidth: 180, maxWidth: 260 }}>
-            <Search size={14} className="toolbar-search-icon" />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={dict.topology.searchPlaceholder}
-              aria-label={dict.topology.searchPlaceholder}
-            />
-          </div>
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder={dict.topology.searchPlaceholder}
+            ariaLabel={dict.topology.searchPlaceholder}
+            style={{ minWidth: 180, maxWidth: 260, flex: '1 1 180px' }}
+          />
         </div>
 
-        <div className="topology-zoom-group" role="group" aria-label={dict.topology.zoomFit}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {selection && (
+            <div className="action-group-end">
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                onClick={() => openSelectionDetail(selection)}
+              >
+                <Eye size={13} />
+                <span>{dict.topology.viewDetails}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label={dict.topology.clearSelection}
+                onClick={() => {
+                  setSelection(null)
+                  closeDetail()
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          <div className="topology-zoom-group" role="group" aria-label={dict.topology.zoomFit}>
           <Tooltip content={dict.topology.zoomOut}>
             <button
               type="button"
@@ -522,6 +555,7 @@ export function TopologyView() {
             <Maximize2 size={13} />
             <span>{dict.topology.zoomFit}</span>
           </button>
+          </div>
         </div>
       </div>
 
@@ -533,6 +567,7 @@ export function TopologyView() {
             mappings={filteredData.mappings}
             statuses={mappingStatuses}
             now={renderNow}
+            filterKey={`${statusFilter}:${protocolFilter}:${query.trim()}`}
             selection={selection}
             onSelect={handleCanvasSelect}
             onInspectNode={(node) => openSelectionDetail({ kind: 'node', nodeId: node.id, label: node.name })}

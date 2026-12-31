@@ -878,6 +878,24 @@ export function effectiveNodeIps(node: Node): { ipv4?: string; ipv6?: string } {
   return out
 }
 
+export function isLoopbackHost(raw: string): boolean {
+  const clean = stripIpBrackets(raw || '').trim().toLowerCase()
+  if (!clean) return false
+  if (clean === 'localhost' || clean.endsWith('.localhost')) return true
+  const ip = normalizedIP(clean)
+  if (!ip) return false
+  if (ip.includes('.')) return ip.startsWith('127.')
+  return ip === '0000:0000:0000:0000:0000:0000:0000:0001'
+}
+
+export function detectedPublicHost(node?: Node | null): string {
+  if (!node) return ''
+  const { ipv4, ipv6 } = effectiveNodeIps(node)
+  if (ipv4 && isPublicIpv4(ipv4)) return ipv4
+  if (ipv6 && isPublicIpv6(ipv6)) return ipv6
+  return ''
+}
+
 export function applyNodeTelemetryPatch(prev: Node[], payload: unknown): Node[] {
   if (!payload || typeof payload !== 'object') return prev
   const { node_id, telemetry } = payload as { node_id?: unknown; telemetry?: NodeTelemetry | null }

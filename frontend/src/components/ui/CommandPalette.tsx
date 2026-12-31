@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Search } from 'lucide-react'
+import { Search, X } from 'lucide-react'
 import { acquireModalLock, isTopOverlayLayer, pushOverlayLayer, trapTabWithinContainer } from './Overlays'
 
 export interface CommandEntry {
@@ -27,11 +27,14 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0)
   const boxRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const onCloseRef = useRef(onClose)
+  const queryRef = useRef(query)
   const filteredRef = useRef<CommandEntry[]>([])
   const activeIdxRef = useRef(0)
   onCloseRef.current = onClose
+  queryRef.current = query
 
   useEffect(() => {
     if (!open) {
@@ -42,7 +45,19 @@ export function CommandPalette({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return commands.slice(0, 24)
+    if (!q) {
+      const byGroup = new Map<string, CommandEntry[]>()
+      for (const cmd of commands) {
+        const bucket = byGroup.get(cmd.group)
+        if (!bucket) byGroup.set(cmd.group, [cmd])
+        else if (bucket.length < 8) bucket.push(cmd)
+      }
+      const balanced: CommandEntry[] = []
+      for (const bucket of byGroup.values()) {
+        balanced.push(...bucket)
+      }
+      return balanced.slice(0, 32)
+    }
     return commands.filter((c) => `${c.group} ${c.label} ${c.hint || ''}`.toLowerCase().includes(q)).slice(0, 40)
   }, [commands, query])
   filteredRef.current = filtered
@@ -53,15 +68,19 @@ export function CommandPalette({
   }, [query])
 
   useEffect(() => {
+    if (!open || activeIndex < 0 || !listRef.current) return
+    const item = listRef.current.children[activeIndex] as HTMLElement | undefined
+    item?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIndex])
+
+  useEffect(() => {
     if (!open) return
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(false)
+    const layer = pushOverlayLayer(false, () => boxRef.current)
     const rafId = window.requestAnimationFrame(() => {
-      if (window.innerWidth > 768) {
+      if (isTopOverlayLayer(layer.id)) {
         inputRef.current?.focus({ preventScroll: true })
-      } else {
-        boxRef.current?.focus({ preventScroll: true })
       }
     })
     const onKey = (e: KeyboardEvent) => {
@@ -70,6 +89,7 @@ export function CommandPalette({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        if (queryRef.current.length > 0) { setQuery(''); return }
         onCloseRef.current()
       } else if (e.key === 'Tab') {
         trapTabWithinContainer(e, boxRef.current)
@@ -118,9 +138,22 @@ export function CommandPalette({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={placeholder}
           />
+          {query.length > 0 && (
+            <button
+              type="button"
+              className="icon-btn icon-btn-inline"
+              aria-label="清空关键词"
+              onClick={() => {
+                setQuery('')
+                inputRef.current?.focus()
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
           <span className="cmdk-kbd">ESC</span>
         </div>
-        <div className="cmdk-results" role="listbox">
+        <div ref={listRef} className="cmdk-results" role="listbox">
           {filtered.length === 0 ? (
             <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 'var(--fs-body)' }}>
               没有找到匹配的页面或对象

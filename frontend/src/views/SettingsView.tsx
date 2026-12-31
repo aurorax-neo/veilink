@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Compass, Save, Server } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Compass, RotateCcw, Save, Server } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { useConsole } from '../context/ConsoleContext'
 import { LOCALES } from '../i18n'
@@ -7,7 +7,7 @@ import { registerPageRefresh } from '../pageRefresh'
 import type { LocaleCode, MasterServiceConfig, WebStatus } from '../types'
 import { Alert, Badge, EmptyState } from '../components/ui/Badge'
 import { PageTabBar, Segmented, Select } from '../components/ui/Controls'
-import { Modal } from '../components/ui/Overlays'
+import { ConfirmModal } from '../components/ui/Overlays'
 import { SkeletonCards } from '../components/ui/Skeleton'
 
 type SettingsTab = 'service' | 'appearance'
@@ -22,9 +22,18 @@ export function SettingsView() {
   const [loadError, setLoadError] = useState('')
 
   const [service, setService] = useState<MasterServiceConfig>({ listen_addr: '', scheme: 'http', cert_file: '', key_file: '' })
+  const [savedService, setSavedService] = useState<MasterServiceConfig | null>(null)
   const [serviceLoaded, setServiceLoaded] = useState(false)
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false)
   const [serviceNotice, setServiceNotice] = useState<{ text: string; bad: boolean } | null>(null)
+  const listenInputRef = useRef<HTMLInputElement | null>(null)
+
+  const isDirty = useMemo(
+    () => Boolean(serviceLoaded && savedService && JSON.stringify(service) !== JSON.stringify(savedService)),
+    [serviceLoaded, service, savedService],
+  )
+  const isDirtyRef = useRef(false)
+  isDirtyRef.current = isDirty
 
   const loadAll = useCallback(async (silent = false) => {
     if (!silent) {
@@ -42,8 +51,12 @@ export function SettingsView() {
 
     try {
       const cfg = await api<MasterServiceConfig>('/master/config')
-      setService(cfg)
+      setSavedService(cfg)
+      if (!silent || !isDirtyRef.current) {
+        setService(cfg)
+      }
       setServiceLoaded(true)
+      setServiceNotice(null)
     } catch (e) {
       setServiceNotice({ text: e instanceof ApiError ? e.message : '服务配置加载失败', bad: true })
     }
@@ -54,13 +67,37 @@ export function SettingsView() {
     return registerPageRefresh(() => loadAll(true))
   }, [loadAll])
 
-  const commitSaveService = async (): Promise<boolean> => {
+  const resetService = () => {
+    if (savedService) setService(savedService)
+  }
+
+  const handleRequestSaveService = () => {
+    if (!service.listen_addr.trim()) {
+      toast('请填写监听地址（例如 127.0.0.1:2545）。', true, 'settings-err')
+      listenInputRef.current?.focus()
+      return
+    }
+    if (service.scheme === 'https' && (!service.cert_file.trim() || !service.key_file.trim())) {
+      toast('启用 HTTPS 管理面时，请填写 TLS 证书与私钥文件路径。', true, 'settings-err')
+      return
+    }
+    setConfirmSaveOpen(true)
+  }
+
+  const commitSaveService = async (): Promise<void> => {
     setServiceNotice(null)
-    const res = await api<{ ok: boolean; need_restart?: string[] }>('/master/config', 'POST', service)
+    const payload: MasterServiceConfig = {
+      listen_addr: service.listen_addr.trim(),
+      scheme: service.scheme,
+      cert_file: service.cert_file.trim(),
+      key_file: service.key_file.trim(),
+    }
+    const res = await api<{ ok: boolean; need_restart?: string[] }>('/master/config', 'POST', payload)
     const text = res.need_restart?.length ? '监听配置已保存，重启 Master 后生效。' : '监听配置已保存。'
-    setServiceNotice({ text, bad: false })
-    toast(text)
-    return true
+    setService(payload)
+    setSavedService(payload)
+    setConfirmSaveOpen(false)
+    toast(text, false, 'settings-ok')
   }
 
   if (loading) return <SkeletonCards count={2} />
@@ -99,6 +136,7 @@ export function SettingsView() {
               <div className="field">
                 <label className="field-label" htmlFor="svc-listen">监听地址（IP:Port）</label>
                 <input
+                  ref={listenInputRef}
                   id="svc-listen"
                   className="mono ltr-force"
                   type="text"
@@ -152,15 +190,8 @@ export function SettingsView() {
               <Alert tone={serviceNotice.bad ? 'bad' : 'info'}>{serviceNotice.text}</Alert>
             )}
             <div className="form-actions">
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={!serviceLoaded}
-                onClick={() => setConfirmSaveOpen(true)}
-              >
-                <Save size={14} />
-                <span>{dict.settings.saveConfig}</span>
-              </button>
+              {isDirty && <button type="button" className="btn btn-sm btn-ghost" onClick={resetService}><RotateCcw size={13} /><span>{dict.common.reset}</span></button>}
+              <button type="button" className="btn btn-sm btn-primary" disabled={!isDirty} onClick={handleRequestSaveService}><Save size={14} /><span>{dict.settings.saveConfig}</span></button>
             </div>
           </div>
         </section>
@@ -204,19 +235,19 @@ export function SettingsView() {
         </section>
       )}
 
-      <Modal
+      <ConfirmModal
         open={confirmSaveOpen}
         onClose={() => setConfirmSaveOpen(false)}
-        size="sm"
         title="保存 Master 监听配置"
-        saveLabel="确认保存"
+        description={
+          <>
+            即将写入新监听地址 <code className="ltr-force">{`${service.scheme}://${service.listen_addr || '—'}`}</code>。变更后需重启 Master 进程方可生效，请确认监听地址与证书路径正确。
+          </>
+        }
+        confirmLabel="确认保存"
         cancelLabel={dict.common.cancel}
-        onSubmit={commitSaveService}
-      >
-        <p style={{ color: 'var(--text-secondary)' }}>
-          即将写入新监听地址 <code className="ltr-force">{`${service.scheme}://${service.listen_addr || '—'}`}</code>。变更后需重启 Master 进程方可生效，请确认监听地址与证书路径正确。
-        </p>
-      </Modal>
+        onConfirm={commitSaveService}
+      />
     </div>
   )
 }

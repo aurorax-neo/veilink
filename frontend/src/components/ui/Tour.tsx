@@ -9,6 +9,22 @@ export interface TourStep {
   description: string
 }
 
+function findVisibleTargetRect(selector: string): DOMRect | null {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return null
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>(selector))
+  for (const el of nodes) {
+    if (window.getComputedStyle(el).visibility === 'hidden' || window.getComputedStyle(el).display === 'none') {
+      continue
+    }
+    const r = el.getBoundingClientRect()
+    if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.left >= window.innerWidth) {
+      continue
+    }
+    return r
+  }
+  return null
+}
+
 export function Tour({
   open,
   steps,
@@ -34,9 +50,9 @@ export function Tour({
     }
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const releaseLock = acquireModalLock()
-    const layer = pushOverlayLayer(false)
+    const layer = pushOverlayLayer(false, () => cardRef.current)
     const rafId = window.requestAnimationFrame(() => {
-      if (cardRef.current && !cardRef.current.contains(document.activeElement)) {
+      if (isTopOverlayLayer(layer.id) && cardRef.current && !cardRef.current.contains(document.activeElement)) {
         cardRef.current.focus({ preventScroll: true })
       }
     })
@@ -66,12 +82,7 @@ export function Tour({
     const update = () => {
       const step = stepsRef.current[index]
       if (!step) return
-      const el = document.querySelector(step.selector)
-      if (el) {
-        setRect(el.getBoundingClientRect())
-      } else {
-        setRect(null)
-      }
+      setRect(findVisibleTargetRect(step.selector))
     }
     update()
     window.addEventListener('resize', update)
@@ -85,13 +96,24 @@ export function Tour({
   if (!open || !steps[index]) return null
   const current = steps[index]
   const isLast = index === steps.length - 1
+  const isRtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl'
+  const isTallSidebar = Boolean(rect && rect.height > window.innerHeight * 0.6)
 
-  const cardTop = rect
-    ? Math.min(window.innerHeight - 210, Math.max(16, rect.bottom + 14 > window.innerHeight - 200 ? rect.top - 190 : rect.bottom + 14))
-    : window.innerHeight / 2 - 90
-  const cardLeft = rect
-    ? Math.min(window.innerWidth - 356, Math.max(12, rect.left))
-    : window.innerWidth / 2 - 170
+  const cardTop = !rect
+    ? Math.max(16, window.innerHeight / 2 - 90)
+    : isTallSidebar
+      ? Math.min(window.innerHeight - 210, 68)
+      : Math.min(
+          window.innerHeight - 210,
+          Math.max(16, rect.bottom + 14 > window.innerHeight - 200 ? rect.top - 190 : rect.bottom + 14),
+        )
+  const cardLeft = !rect
+    ? Math.max(12, window.innerWidth / 2 - 170)
+    : isTallSidebar
+      ? isRtl
+        ? Math.max(12, rect.left - 354)
+        : Math.min(window.innerWidth - 356, Math.max(12, rect.right + 14))
+      : Math.min(window.innerWidth - 356, Math.max(12, rect.left))
 
   return createPortal(
     <div className="tour-spotlight-layer" role="dialog" aria-modal="true" aria-label={current.title}>
@@ -117,7 +139,7 @@ export function Tour({
         </div>
         <h3 style={{ fontSize: 'var(--fs-body)' }}>{current.title}</h3>
         <p style={{ fontSize: 'var(--fs-caption)', color: 'var(--text-secondary)' }}>{current.description}</p>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBlockStart: 6, gap: 8 }}>
+        <div className="action-group-end" style={{ width: '100%', marginBlockStart: 6 }}>
           <button
             type="button"
             className="btn btn-sm btn-ghost"

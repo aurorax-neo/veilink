@@ -53,8 +53,8 @@ import { compareNullable, cycleSort, sortRows, type SortState } from '../lib/tab
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, MappingHopStatus, Node, RouteHopSpec, TrafficRow } from '../types'
 import { Alert, Badge, EmptyState, InlineAlert } from '../components/ui/Badge'
-import { Checkbox, Dropdown, PageHeaderActions, Segmented, Select, Switch } from '../components/ui/Controls'
-import { ActionSheet, AlertDialog, DetailModal, Modal } from '../components/ui/Overlays'
+import { Checkbox, Dropdown, PageHeaderActions, SearchInput, Segmented, Select, Switch } from '../components/ui/Controls'
+import { ActionSheet, AlertDialog, ConfirmModal, DetailModal, Modal } from '../components/ui/Overlays'
 import { Pagination, SortHeaderButton } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -190,6 +190,7 @@ export function ProxiesView() {
   const [hasSavedDraft, setHasSavedDraft] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Mapping | null>(null)
   const [mobileSheet, setMobileSheet] = useState<Mapping | null>(null)
+  const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set())
 
   const activePeers = useMemo(() => nodes.filter((n) => !n.revoked).sort(byNameAndId), [nodes])
   const inboundPeers = useMemo(() => activePeers.filter((n) => nodeHasInbound(n)), [activePeers])
@@ -298,13 +299,41 @@ export function ProxiesView() {
     [peerMap],
   )
 
-  const peerSelectOptions = useMemo(
-    () =>
-      activePeers.map((p) => ({
-        value: p.id,
-        label: nodeHasInbound(p) ? `${p.name} · ${dict.nodes.filterInbound}` : `${p.name} · ${dict.nodes.pureOutboundBadge}`,
-      })),
-    [activePeers, dict.nodes.filterInbound, dict.nodes.pureOutboundBadge],
+  const chainIdsList = useMemo(
+    () => [draft.ingressNodeId, ...draft.relays, draft.egressNodeId].filter(Boolean),
+    [draft.ingressNodeId, draft.relays, draft.egressNodeId],
+  )
+
+  const cycleDuplicateNames = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const id of chainIdsList) counts.set(id, (counts.get(id) || 0) + 1)
+    return [...counts.entries()]
+      .filter(([, count]) => count > 1)
+      .map(([id]) => nodeName(nodes, id))
+  }, [chainIdsList, nodes])
+
+  const optionsForChainSlot = useCallback(
+    (currentSlotId: string) => {
+      const usedElsewhere = new Set<string>()
+      let skippedCurrent = false
+      for (const id of chainIdsList) {
+        if (id === currentSlotId && !skippedCurrent) {
+          skippedCurrent = true
+          continue
+        }
+        usedElsewhere.add(id)
+      }
+      return activePeers.map((p) => {
+        const cap = nodeHasInbound(p) ? dict.nodes.filterInbound : dict.nodes.pureOutboundBadge
+        const disabledTag = p.disabled ? ' · 已停用' : ''
+        const usedTag = usedElsewhere.has(p.id) ? ' · 已在链路中' : ''
+        return {
+          value: p.id,
+          label: `${p.name} · ${cap}${disabledTag}${usedTag}`,
+        }
+      })
+    },
+    [activePeers, chainIdsList, dict.nodes.filterInbound, dict.nodes.pureOutboundBadge],
   )
 
   const openEditor = (mapping?: Mapping) => {
@@ -388,8 +417,9 @@ export function ProxiesView() {
           }
         })
       }
-      setHasSavedDraft(false)
-    } catch { /* ignore */ }
+    } catch {
+      try { globalThis.sessionStorage?.removeItem(MAPPING_DRAFT_KEY) } catch { /* ignore */ }
+    } finally { setHasSavedDraft(false) }
   }
 
   const discardDraft = () => {
@@ -412,6 +442,49 @@ export function ProxiesView() {
       const lastIdx = nextLinks.length - 1
       if (lastIdx >= 0) nextLinks[lastIdx] = emptyHopLink()
       return { ...prev, egressNodeId, hopLinks: nextLinks }
+    })
+  }
+
+  const insertRelayAtHop = (hopIdx: number) => {
+    setExpandedHops({})
+    setDraft((prev) => {
+      if (prev.relays.length >= MAX_INTERMEDIATE_RELAYS) return prev
+      const used = new Set([prev.ingressNodeId, ...prev.relays, prev.egressNodeId])
+      const candidate =
+        inboundPeers.find((n) => !used.has(n.id) && !n.disabled)?.id ||
+        inboundPeers.find((n) => !used.has(n.id))?.id ||
+        inboundPeers[0]?.id ||
+        ''
+      if (!candidate) return prev
+      const nextRelays = [...prev.relays]
+      nextRelays.splice(hopIdx, 0, candidate)
+      const nextLinks = [...prev.hopLinks]
+      nextLinks.splice(hopIdx, 1, emptyHopLink(), emptyHopLink())
+      return { ...prev, relays: nextRelays, hopLinks: nextLinks }
+    })
+  }
+
+  const reverseRouteDirection = () => {
+    setExpandedHops({})
+    setDraft((prev) => {
+      const flippedLinks = [...prev.hopLinks].reverse().map((link) => {
+        const isAuto = link.dialMode === 'auto'
+        return {
+          dialMode: (link.dialMode === 'forward' ? 'reverse' : link.dialMode === 'reverse' ? 'forward' : 'auto') as HopDialMode,
+          tunnelId: isAuto ? '' : link.tunnelId,
+          connectEndpointId: isAuto ? '' : link.connectEndpointId,
+        }
+      })
+      return {
+        ...prev,
+        ingressNodeId: prev.egressNodeId,
+        egressNodeId: prev.ingressNodeId,
+        relays: [...prev.relays].reverse(),
+        hopLinks:
+          flippedLinks.length === prev.relays.length + 1
+            ? flippedLinks
+            : Array.from({ length: prev.relays.length + 1 }, emptyHopLink),
+      }
     })
   }
 
@@ -564,6 +637,7 @@ export function ProxiesView() {
   }
 
   const toggleMapping = async (mapping: Mapping) => {
+    if (togglingIds.has(mapping.id)) return
     const wasEnabled = mapping.enabled
     if (!wasEnabled) {
       const nextDraft = { ...mappingToDraft(mapping), enabled: true }
@@ -592,6 +666,7 @@ export function ProxiesView() {
       }
     }
     triggerHaptic(12)
+    setTogglingIds((prev) => new Set(prev).add(mapping.id))
     try {
       const saved = await api<Mapping>(`/mappings/${encodeURIComponent(mapping.id)}`, 'PUT', {
         ...mapping,
@@ -622,6 +697,14 @@ export function ProxiesView() {
       )
     } catch (err) {
       toast(err instanceof Error ? err.message : '切换失败', true)
+    } finally {
+      if (activeRef.current) {
+        setTogglingIds((prev) => {
+          const next = new Set(prev)
+          next.delete(mapping.id)
+          return next
+        })
+      }
     }
   }
 
@@ -887,6 +970,12 @@ export function ProxiesView() {
         : link.dialMode === 'reverse'
           ? dict.proxies.dialReverse
           : dict.proxies.dialAuto
+    const canInsertInboundRelay =
+      !resolved.ok &&
+      !samePeer &&
+      Boolean(fromNode && toNode && !nodeHasInbound(fromNode) && !nodeHasInbound(toNode)) &&
+      inboundPeers.length > 0 &&
+      draft.relays.length < MAX_INTERMEDIATE_RELAYS
 
     return (
       <div key={`hop-connector-${hopIdx}`} className={`route-hop-card ${!resolved.ok ? 'is-error' : ''}`.trim()}>
@@ -913,15 +1002,27 @@ export function ProxiesView() {
             )}
           </div>
 
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            aria-expanded={isExpanded}
-            onClick={() => setExpandedHops((prev) => ({ ...prev, [hopIdx]: !isExpanded }))}
-          >
-            <span>{dialModeLabel}</span>
-            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} className="rtl-flip" />}
-          </button>
+          <div className="action-group-end">
+            {canInsertInboundRelay && (
+              <button
+                type="button"
+                className="btn btn-sm btn-soft"
+                onClick={() => insertRelayAtHop(hopIdx)}
+              >
+                <Plus size={13} />
+                <span>插入入站中转节点</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              aria-expanded={isExpanded}
+              onClick={() => setExpandedHops((prev) => ({ ...prev, [hopIdx]: !isExpanded }))}
+            >
+              <span>{dialModeLabel}</span>
+              {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} className="rtl-flip" />}
+            </button>
+          </div>
         </div>
 
         {isExpanded && (
@@ -991,6 +1092,9 @@ export function ProxiesView() {
   }
 
   const canCreateRoute = activePeers.length >= 2 && inboundPeers.length >= 1
+  const enabledRouteCount = useMemo(() => mappings.filter((m) => m.enabled).length, [mappings])
+  const disabledRouteCount = mappings.length - enabledRouteCount
+  const hasActiveRouteFilter = filter !== 'all' || peerFilter !== '' || query.trim().length > 0
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -1008,8 +1112,8 @@ export function ProxiesView() {
           onChange={changeFilter}
           options={[
             { value: 'all', label: `${dict.common.all} (${mappings.length})` },
-            { value: 'on', label: dict.proxies.enabledOnly },
-            { value: 'off', label: dict.proxies.disabledOnly },
+            { value: 'on', label: `${dict.proxies.enabledOnly} (${enabledRouteCount})` },
+            { value: 'off', label: `${dict.proxies.disabledOnly} (${disabledRouteCount})` },
           ]}
         />
 
@@ -1024,31 +1128,48 @@ export function ProxiesView() {
           </div>
         )}
 
-        <div className="toolbar-search">
-          <Search size={15} className="toolbar-search-icon" />
-          <input
-            type="search"
-            value={query}
-            aria-label="搜索转发路由"
-            placeholder={dict.proxies.searchPlaceholder}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          ariaLabel="搜索转发路由"
+          placeholder={dict.proxies.searchPlaceholder}
+        />
       </div>
 
       <div className="panel">
         {filteredRows.length === 0 ? (
-          <EmptyState
-            icon={<ArrowLeftRight size={20} />}
-            title={dict.proxies.noMappings}
-            description={dict.proxies.noMappingsHint}
-            action={
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => openEditor()}>
-                <Plus size={14} />
-                <span>{dict.proxies.newMapping}</span>
-              </button>
-            }
-          />
+          mappings.length > 0 && hasActiveRouteFilter ? (
+            <EmptyState
+              icon={<Search size={20} />}
+              title="未找到匹配的转发路由"
+              description="当前筛选状态、参与节点或搜索关键字下没有符合条件的路由。"
+              action={
+                <button
+                  type="button"
+                  className="btn btn-sm btn-soft"
+                  onClick={() => {
+                    changeFilter('all')
+                    setPeerFilter('')
+                    setQuery('')
+                  }}
+                >
+                  <span>清除筛选</span>
+                </button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={<ArrowLeftRight size={20} />}
+              title={dict.proxies.noMappings}
+              description={dict.proxies.noMappingsHint}
+              action={
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => openEditor()}>
+                  <Plus size={14} />
+                  <span>{dict.proxies.newMapping}</span>
+                </button>
+              }
+            />
+          )
         ) : (
           <>
             <div className="table-scroll desktop-table-wrap">
@@ -1185,11 +1306,15 @@ export function ProxiesView() {
 
                         <td className="sticky-col-end" onClick={(e) => e.stopPropagation()}>
                           <div className="row-actions">
-                            <Switch
-                              checked={m.enabled}
-                              label=""
-                              onChange={() => void toggleMapping(m)}
-                            />
+                            <span style={{ display: 'inline-flex', marginInlineEnd: 6 }}>
+                              <Switch
+                                checked={m.enabled}
+                                disabled={togglingIds.has(m.id)}
+                                ariaLabel={`${m.enabled ? '停用' : '启用'}路由 ${m.name}`}
+                                label=""
+                                onChange={() => void toggleMapping(m)}
+                              />
+                            </span>
                             <button type="button" className="btn btn-sm btn-ghost" onClick={() => openEditor(m)}>
                               <Edit3 size={13} />
                               <span>{dict.common.edit}</span>
@@ -1529,20 +1654,11 @@ export function ProxiesView() {
         title={draft.id ? `编辑路由 · ${draft.name}` : dict.proxies.newMapping}
         saveLabel={draft.id ? dict.common.save : '创建'}
         disabled={!canCreateRoute}
+        onError={(msg) => toast(msg, true, 'modal-err')}
         onSubmit={saveMapping}
       >
-        {hasSavedDraft && !draft.id && (
-          <div className="draft-banner" role="status">
-            <span>检测到上次未提交的转发路由草稿</span>
-            <div className="action-group-end">
-              <button type="button" className="btn btn-sm btn-ghost" onClick={discardDraft}>忽略</button>
-              <button type="button" className="btn btn-sm btn-primary" onClick={restoreDraft}>恢复草稿</button>
-            </div>
-          </div>
-        )}
-
         {!canCreateRoute && (
-          <Alert tone="warn">请先创建至少两个可用的对等节点，且其中至少一个节点开启入站抗审查隧道监听。</Alert>
+          <Alert tone="warn">请先创建至少两个可用的对等节点，且其中至少一个节点开启入站加密隧道监听。</Alert>
         )}
 
         <div className="field">
@@ -1559,6 +1675,20 @@ export function ProxiesView() {
         </div>
 
         {/* Multi-Hop Peer Route Chain Builder */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <span className="form-section-title">对等转发链路</span>
+          <div className="action-group-end">
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={!draft.ingressNodeId && !draft.egressNodeId}
+              onClick={reverseRouteDirection}
+            >
+              <ArrowLeftRight size={13} />
+              <span>反转链路方向</span>
+            </button>
+          </div>
+        </div>
         <div className="route-builder-chain">
           {/* Step 1: Ingress Node + Listen IP/Port */}
           <div className="route-node-card">
@@ -1581,7 +1711,7 @@ export function ProxiesView() {
                 ariaLabel={dict.proxies.ingressNode}
                 value={draft.ingressNodeId}
                 disabled={!activePeers.length}
-                options={peerSelectOptions}
+                options={optionsForChainSlot(draft.ingressNodeId)}
                 onChange={updateIngressNode}
               />
             </div>
@@ -1664,7 +1794,7 @@ export function ProxiesView() {
                       ariaLabel={`${dict.proxies.relayHopLabel} #${rIdx + 1}`}
                       value={relayId}
                       disabled={!activePeers.length}
-                      options={peerSelectOptions}
+                      options={optionsForChainSlot(relayId)}
                       onChange={(val) => updateRelayNode(rIdx, val)}
                     />
                   </div>
@@ -1711,7 +1841,7 @@ export function ProxiesView() {
                 ariaLabel={dict.proxies.egressNode}
                 value={draft.egressNodeId}
                 disabled={!activePeers.length}
-                options={peerSelectOptions}
+                options={optionsForChainSlot(draft.egressNodeId)}
                 onChange={updateEgressNode}
               />
             </div>
@@ -1743,6 +1873,12 @@ export function ProxiesView() {
               </div>
             </div>
           </div>
+
+          {cycleDuplicateNames.length > 0 && (
+            <InlineAlert
+              message={`转发链路包含重复节点（${cycleDuplicateNames.join('、')}），请为每一跳选择不同节点以避免环路。`}
+            />
+          )}
         </div>
 
         <div className="form-grid-2">
@@ -1803,6 +1939,17 @@ export function ProxiesView() {
 
         <Checkbox checked={draft.enabled} label="保存后立即启用此路由" onChange={(enabled) => setDraft((p) => ({ ...p, enabled }))} />
       </Modal>
+
+      <ConfirmModal
+        open={editorOpen && hasSavedDraft && !draft.id}
+        onClose={() => setHasSavedDraft(false)}
+        onCancel={discardDraft}
+        title="恢复未提交的路由草稿？"
+        description="检测到上次尚未保存的转发路由草稿，是否载入并继续编辑？"
+        cancelLabel="丢弃草稿"
+        confirmLabel="恢复草稿"
+        onConfirm={restoreDraft}
+      />
 
       <ActionSheet
         open={!!mobileSheet}

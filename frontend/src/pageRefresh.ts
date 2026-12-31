@@ -40,40 +40,49 @@ export async function askNodes(ids: string[]) {
   return connected
 }
 
-function waitEventOrSleep(ms: number) {
-  return new Promise<void>(resolve => {
-    const bus = (globalThis as Record<string, unknown>).__veilinkStream as { on?: (type: string, fn: (data?: { node_id?: string }) => void) => () => void } | undefined
-    let offNode: (() => void) | undefined
-    let offTunnel: (() => void) | undefined
-    const done = () => {
-      offNode?.()
-      offTunnel?.()
-      clearTimeout(timer)
-      resolve()
+export async function waitForReports(load: () => Promise<void>, pending: () => boolean, deadline = Date.now() + 3800) {
+  const bus = (globalThis as Record<string, unknown>).__veilinkStream as { on?: (type: string, fn: (data?: { node_id?: string }) => void) => () => void } | undefined
+  let wakeResolve: (() => void) | null = null
+  const onBusEvent = (data?: { node_id?: string }) => {
+    if (data?.node_id) freshlyReported.add(data.node_id)
+    if (wakeResolve) {
+      const r = wakeResolve
+      wakeResolve = null
+      r()
     }
-    const timer = setTimeout(done, ms)
-    offNode = bus?.on?.('node', (data) => {
-      if (data?.node_id) freshlyReported.add(data.node_id)
-      done()
-    })
-    offTunnel = bus?.on?.('tunnel', (data) => {
-      if (data?.node_id) freshlyReported.add(data.node_id)
-      done()
-    })
-  })
-}
+  }
+  const offNode = bus?.on?.('node', onBusEvent)
+  const offTunnel = bus?.on?.('tunnel', onBusEvent)
 
-export async function waitForReports(load: () => Promise<void>, pending: () => boolean, deadline = Date.now() + 15000) {
-  while (pending() && Date.now() <= deadline) {
-    if (freshlyReported.size > 0) {
-      const batch = [...freshlyReported]
-      freshlyReported.clear()
-      await load()
-      for (const id of batch) reloadedAfterReport.add(id)
+  try {
+    while (pending() && Date.now() <= deadline) {
+      if (freshlyReported.size > 0) {
+        const batch = [...freshlyReported]
+        freshlyReported.clear()
+        await load()
+        for (const id of batch) reloadedAfterReport.add(id)
+        if (!pending()) return
+      }
+      await new Promise<void>(resolve => {
+        if (freshlyReported.size > 0) {
+          resolve()
+          return
+        }
+        const timer = setTimeout(() => {
+          if (wakeResolve === done) wakeResolve = null
+          resolve()
+        }, 200)
+        const done = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        wakeResolve = done
+      })
       if (!pending()) return
+      await load()
     }
-    await waitEventOrSleep(200)
-    if (!pending()) return
-    await load()
+  } finally {
+    offNode?.()
+    offTunnel?.()
   }
 }

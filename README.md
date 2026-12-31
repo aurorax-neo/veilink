@@ -6,7 +6,7 @@
 
 **面向跨境专线中转与内网穿透的纯 Rust 私有抗审查对等（Peer）转发系统**
 
-单文件静态二进制 · 内嵌 React 19 管理控制台 · 0-RTT 正向真转发 · 多跳无落地链式中转 · 双 NAT 桥接 · 原生反向穿透
+单文件静态二进制 · 内嵌 React 19 管理控制台 · 0-RTT 正向转发 · 多跳无落地链式中转 · 双 NAT 桥接 · 原生反向穿透
 
 <p align="center">
   <a href="https://github.com/aurorax-neo/veilink/releases"><img src="https://img.shields.io/github/v/release/aurorax-neo/veilink?style=flat-square&label=release&labelColor=555555&color=5e6ad2" alt="release" /></a>
@@ -28,7 +28,7 @@
 
 **Veilink** 是一套由 Web 集中编排、零外部代理内核依赖的**私有加密中转与内网穿透系统**。与传统将节点硬性割裂为 `Server / Client` 且仅支持单向反向回连的穿透工具不同，Veilink 将所有数据面节点统一为能力对称的**对等节点（Equal Peer，`veilink node`）**，将「底层抗审查隧道的建连方向」与「上层业务流量的转发方向」彻底解耦。
 
-只需分发**同一个静态编译单文件二进制**（或统一多架构 Docker 镜像），即可在 Web 控制台中可视化编排 **单跳 0-RTT 正向真转发、最多 4 跳异构协议无落地链式中转、双 NAT 无公网桥接** 与 **传统 FRP 反向穿透**，同时在控制台实时观测各节点的主机硬件配置、CPU/内存负载与物理网卡网速。
+只需分发**同一个静态编译单文件二进制**（或统一多架构 Docker 镜像），即可在 Web 控制台中可视化编排 **单跳 0-RTT 正向转发、最多 4 跳异构协议无落地链式中转、双 NAT 无公网桥接** 与 **传统 FRP 反向穿透**，同时在控制台实时观测各节点的主机硬件配置、CPU/内存负载与物理网卡网速。
 
 > [!NOTE]
 > **定位与安全边界**：Veilink 是面向自有基础设施的**私有授权四层（TCP/UDP）端口中转与内网穿透系统**，所有中转跳点与落地目标均由 Master 签发快照白名单严格钉死（防横向越权扫描）。它**不是**三层虚拟网卡组网工具（不创建 TUN/TAP 虚拟内网 IP），**不是**开放式正向代理（SOCKS/HTTP Proxy），也不承诺与外部第三方 Xray、mihomo、Hysteria2 或独立 Tsubasa CLI 客户端直接混连互通。
@@ -55,7 +55,7 @@
 
 | 能力维度 | 传统反向穿透 (`frp` / `rathole`) | 手工拼装多跳代理 (`Xray` / `sing-box`) | **Veilink `v0.9.0`** |
 | :--- | :--- | :--- | :--- |
-| **建连与流量方向** | 仅支持 `Client -> Server` 反向穿透 | 支持正向/链式，但无内建集中编排 | **正向真转发 + 多跳链式 + 双 NAT 桥接 + 反向穿透全统一** |
+| **建连与流量方向** | 仅支持 `Client -> Server` 反向穿透 | 支持正向/链式，但无内建集中编排 | **正向转发 + 多跳链式 + 双 NAT 桥接 + 反向穿透全统一** |
 | **抗审查协议指纹** | 普通 TLS / Noise，易被主动探测识别 | 完整抗审查协议，但需手写多端 JSON | **纯 Rust 原生 REALITY / Chrome 158 PQ QUIC / Tsubasa FEC / XHTTP MASP** |
 | **配置与密钥分发** | 双端手动同步 TOML/INI | 每跳手工维护 UUID / 公私钥 / 端口 | **Web 集中编排，自动派生最小权限快照，服务端私钥永不下发** |
 | **多跳中间节点安全** | 需逐跳开明文端口串联 | 可链式转发但缺少路由级目标钉死 | **内存零端口直通 + 路由后缀与 `FinalTarget` 全链路白名单校验** |
@@ -82,7 +82,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph Mode1["① 单跳 0-RTT 正向真转发 (Forward True Transit)"]
+    subgraph Mode1["① 单跳 0-RTT 正向转发 (Forward Transit)"]
         direction LR
         V1["访问者"] -->|"本地业务端口"| A1["Peer A (入口节点)"]
         A1 ===|"A 主动拨号 B (0-RTT 携带目标)"| B1["Peer B (远端落地)"]
@@ -157,7 +157,7 @@ docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
    - **纯出站节点**（如国内拨号机或内网穿透客户端）：保持「开启入站隧道监听」未勾选，直接保存即可；
    - **可被连入的中转 / 落地 / 公网网关节点**：勾选「开启入站隧道监听」，配置 `1–8` 路协议（支持在弹窗内一键生成 X25519 / ML-DSA-65 / VLESS PQ-Enc / Tsubasa 密钥或自签 TLS 证书）及对外连接入口（`Connect Endpoints`）。
 2. **一键复制接入命令**：在节点行点击「快捷接入」，填写 Master 外部可达 URL，直接复制自动生成的 Docker 或单二进制启动命令在目标机器执行。
-3. **创建转发或中转路由（`/proxies`）**：点击「新建路由」，选择**正向真转发**、**反向穿透**或**多跳链式中转 / 双 NAT 桥接**，依次指定入口节点、中间跳（可选）、出口节点、监听端口、目标地址与连接池大小（`Pool 1–32`），保存后秒级热下发零重启生效。
+3. **创建转发或中转路由（`/proxies`）**：点击「新建路由」，选择**正向转发**、**反向穿透**或**多跳链式中转 / 双 NAT 桥接**，依次指定入口节点、中间跳（可选）、出口节点、监听端口、目标地址与连接池大小（`Pool 1–32`），保存后秒级热下发零重启生效。
 
 ---
 
@@ -369,7 +369,7 @@ Veilink **不使用任何本地 YAML/TOML 业务配置文件**（拒绝 `-config
 
 | 拓扑架构 | 链路协议组合 | 节点进程数 | TCP 单流 | TCP 8 并发流 | 8 流每核效率 | `64B` RTT `p50` | 无损 UDP 吞吐 | 集群总稳态内存 |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **单跳正向真转发** | `VLESS + REALITY (raw)` | 2 | **2.37 Gbps** | **13.83 Gbps** | 1.14 Gbps/core | 246.1 µs | 192.5 Mbps (`XUDP`) | 25.0 MiB |
+| **单跳正向转发** | `VLESS + REALITY (raw)` | 2 | **2.37 Gbps** | **13.83 Gbps** | 1.14 Gbps/core | 246.1 µs | 192.5 Mbps (`XUDP`) | 25.0 MiB |
 | **单跳反向穿透** | `VLESS + REALITY (raw)` | 2 | **2.28 Gbps** | **13.52 Gbps** | 1.13 Gbps/core | 225.1 µs | 579.7 Mbps (`XUDP`) | 25.4 MiB |
 | **单跳正向 0-RTT 直通** | `VLESS + TLS 1.3 + Vision` | 2 | **2.50 Gbps** | **14.19 Gbps** | **1.20 Gbps/core** | **214.3 µs** | — | 25.3 MiB |
 | **单跳正向后量子加密** | `VLESS PQ-Enc (mlkem768 xorpub)` | 2 | **2.48 Gbps** | **14.45 Gbps** | 1.17 Gbps/core | 224.9 µs | — | 25.5 MiB |
@@ -447,7 +447,7 @@ tools/backup-master.sh restore master \
 
 - **完全支持「先升 Master、后逐台滚动升节点」**：
   - Master 升级至 `v0.9.0` 后，尚未升级的 `v0.8.x` `server` / `client` 节点拉取配置时会自动收到严格向后兼容的 `v0.8` 投影快照（保留既有单跳反向穿透业务零中断）；
-  - 当旧节点原地替换镜像为 `v0.9.0`（即使保持原有 `server` 或 `client` 启动子命令无需改脚本），首次连入 Master 通过凭据认证后会自动提权为完整对等节点能力（`peer_capable`），立即解锁**正向真转发、多跳链式中转、双 NAT 桥接与实时主机遥测**；
+  - 当旧节点原地替换镜像为 `v0.9.0`（即使保持原有 `server` 或 `client` 启动子命令无需改脚本），首次连入 Master 通过凭据认证后会自动提权为完整对等节点能力（`peer_capable`），立即解锁**正向转发、多跳链式中转、双 NAT 桥接与实时主机遥测**；
   - 既有 `v0.8` 脱机节点在未绑定 `0.9` 新路由前继续导出 `v0.8` 兼容快照；一旦将其加入任何正向或多跳路由并重新导出，系统将自动升级为 `v0.9` `veilink node` 对等快照。
 
 <details>

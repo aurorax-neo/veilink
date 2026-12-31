@@ -1,6 +1,6 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown, Copy, Eye, EyeOff, Minus, PanelRightOpen, Search } from 'lucide-react'
+import { Check, ChevronDown, Copy, Eye, EyeOff, Minus, PanelRightOpen, Search, X } from 'lucide-react'
 import { copyText, triggerHaptic } from '../../format'
 
 export interface OptionItem<T extends string = string> {
@@ -18,6 +18,21 @@ export interface PageTabItem<T extends string = string> {
 
 function preventMultiClickSelect(e: ReactMouseEvent) {
   if (e.detail > 1) e.preventDefault()
+}
+
+function isClippedByScrollParent(el: HTMLElement | null): boolean {
+  if (!el || typeof window === 'undefined') return false
+  const rect = el.getBoundingClientRect()
+  let cur = el.parentElement
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const cs = window.getComputedStyle(cur)
+    if (/(auto|scroll|hidden)/.test(`${cs.overflow}${cs.overflowY}`)) {
+      const pr = cur.getBoundingClientRect()
+      if (rect.bottom < pr.top + 4 || rect.top > pr.bottom - 4) return true
+    }
+    cur = cur.parentElement
+  }
+  return false
 }
 
 /* ============================================================================
@@ -120,11 +135,13 @@ export function Switch({
   checked,
   onChange,
   label,
+  ariaLabel,
   disabled = false,
 }: {
   checked: boolean
   onChange: (next: boolean) => void
   label: string
+  ariaLabel?: string
   disabled?: boolean
 }) {
   return (
@@ -133,6 +150,7 @@ export function Switch({
         type="button"
         role="switch"
         aria-checked={checked}
+        aria-label={ariaLabel || label || undefined}
         disabled={disabled}
         className="switch-track"
         data-checked={checked ? 'true' : 'false'}
@@ -145,6 +163,61 @@ export function Switch({
       </button>
       {label && <span style={{ fontSize: 'var(--fs-body)', color: 'var(--text-primary)' }}>{label}</span>}
     </label>
+  )
+}
+
+/* ============================================================================
+   SearchInput — Toolbar search input with explicit Clear (×) & Esc-to-clear
+   ============================================================================ */
+export function SearchInput({
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  className = 'toolbar-search',
+  style,
+}: {
+  value: string
+  onChange: (next: string) => void
+  placeholder?: string
+  ariaLabel: string
+  className?: string
+  style?: CSSProperties
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  return (
+    <div className={className} style={style}>
+      <Search size={15} className="toolbar-search-icon" />
+      <input
+        ref={inputRef}
+        type="search"
+        value={value}
+        aria-label={ariaLabel}
+        placeholder={placeholder}
+        style={value ? { paddingInlineEnd: 34 } : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && value.length > 0) {
+            e.preventDefault()
+            e.stopPropagation()
+            onChange('')
+          }
+        }}
+      />
+      {value.length > 0 && (
+        <button
+          type="button"
+          className="icon-btn icon-btn-inline toolbar-search-clear"
+          aria-label="清空搜索"
+          onClick={() => {
+            onChange('')
+            inputRef.current?.focus()
+          }}
+        >
+          <X size={14} />
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -229,7 +302,7 @@ export function Select<T extends string>({
   ariaLabel?: string
 }) {
   const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState<{ top: number; left: number; width: number; openUp: boolean } | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; width: number; openUp: boolean; listMaxHeight: number } | null>(null)
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -281,14 +354,30 @@ export function Select<T extends string>({
 
   useEffect(() => {
     if (!open) return
-    const updatePos = () => {
+    const updatePos = (evt?: Event) => {
+      if (evt && popRef.current && evt.target instanceof Node && popRef.current.contains(evt.target)) {
+        return
+      }
+      if (isClippedByScrollParent(rootRef.current)) {
+        setOpen(false)
+        return
+      }
       const rect = rootRef.current?.getBoundingClientRect()
       if (!rect) return
-      const popWidth = Math.min(Math.max(rect.width, 180), Math.min(360, window.innerWidth - 24))
-      const openUp = window.innerHeight - rect.bottom < 300
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const popWidth = Math.min(Math.max(rect.width, 180), Math.max(180, vw - 24))
+      const spaceBelow = vh - rect.bottom - 14
+      const spaceAbove = rect.top - 14
+      const openUp = spaceBelow < 230 && spaceAbove > spaceBelow
+      const avail = Math.max(80, openUp ? spaceAbove : spaceBelow)
+      const chromeH = autoSearch ? (vw <= 768 ? 64 : 54) : 14
+      const listMaxHeight = Math.min(264, Math.max(48, Math.floor(avail - chromeH)))
       const top = openUp ? rect.top - 6 : rect.bottom + 6
-      const left = Math.min(window.innerWidth - popWidth - 12, Math.max(12, rect.left))
-      setPos({ top, left, width: popWidth, openUp })
+      const isRtl = document.documentElement.dir === 'rtl'
+      const rawLeft = isRtl ? rect.right - popWidth : rect.left
+      const left = Math.min(vw - popWidth - 12, Math.max(12, rawLeft))
+      setPos({ top, left, width: popWidth, openUp, listMaxHeight })
     }
     updatePos()
     const onDocDown = (e: MouseEvent) => {
@@ -315,7 +404,7 @@ export function Select<T extends string>({
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
-  }, [open])
+  }, [open, autoSearch])
 
   const commitActive = () => {
     const item = filtered[activeIndex]
@@ -415,7 +504,13 @@ export function Select<T extends string>({
                 />
               </div>
             )}
-            <div ref={listRef} className="select-list" role="listbox" aria-label={ariaLabel || placeholder}>
+            <div
+              ref={listRef}
+              className="select-list"
+              role="listbox"
+              aria-label={ariaLabel || placeholder}
+              style={{ maxHeight: pos.listMaxHeight }}
+            >
               {filtered.length === 0 ? (
                 <div style={{ padding: '12px 10px', fontSize: 'var(--fs-caption)', color: 'var(--text-muted)', textAlign: 'center' }}>
                   无匹配项
@@ -474,7 +569,7 @@ export function Dropdown({
   menuLabel?: string
 }) {
   const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState<{ top: number; left: number; openUp: boolean } | null>(null)
+  const [pos, setPos] = useState<{ top: number; left: number; openUp: boolean; maxHeight: number } | null>(null)
   const [activeIndex, setActiveIndex] = useState(-1)
   const rootRef = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -505,17 +600,28 @@ export function Dropdown({
 
   useEffect(() => {
     if (!open) return
-    const updatePos = () => {
+    const updatePos = (evt?: Event) => {
+      if (evt && menuRef.current && evt.target instanceof Node && menuRef.current.contains(evt.target)) {
+        return
+      }
+      if (isClippedByScrollParent(rootRef.current)) {
+        setOpen(false)
+        return
+      }
       const rect = rootRef.current?.getBoundingClientRect()
       if (!rect) return
-      const estW = 210
+      const estW = Math.min(220, window.innerWidth - 24)
       const isRtl = document.documentElement.dir === 'rtl'
       const alignRight = isRtl ? align === 'start' : align === 'end'
-      const openUp = window.innerHeight - rect.bottom < 220
+      const spaceBelow = window.innerHeight - rect.bottom - 14
+      const spaceAbove = rect.top - 14
+      const openUp = spaceBelow < 200 && spaceAbove > spaceBelow
+      const avail = Math.max(80, openUp ? spaceAbove : spaceBelow)
+      const maxHeight = Math.min(320, Math.floor(avail))
       const top = openUp ? rect.top - 6 : rect.bottom + 6
       const rawLeft = alignRight ? rect.right - estW : rect.left
       const left = Math.min(window.innerWidth - estW - 12, Math.max(12, rawLeft))
-      setPos({ top, left, openUp })
+      setPos({ top, left, openUp, maxHeight })
     }
     updatePos()
     const onDocDown = (e: MouseEvent) => {
@@ -585,7 +691,11 @@ export function Dropdown({
               inset: 'auto',
               top: pos.top,
               left: pos.left,
-              width: 210,
+              minWidth: 188,
+              maxWidth: 'min(280px, calc(100vw - 24px))',
+              maxHeight: pos.maxHeight,
+              overflowY: 'auto',
+              overscrollBehaviorY: 'contain',
               transform: pos.openUp ? 'translateY(-100%)' : undefined,
             }}
             role="menu"
@@ -607,7 +717,7 @@ export function Dropdown({
                   }}
                 >
                   {item.icon}
-                  <span>{item.label}</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
                 </button>
               </div>
             ))}
@@ -682,7 +792,7 @@ export function SecretField({
   const fieldId = id || autoId
   const [revealed, setRevealed] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [copyMsg, setCopyMsg] = useState('')
+  const [copyFailed, setCopyFailed] = useState(false)
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
@@ -696,14 +806,17 @@ export function SecretField({
       await copyText(value)
       triggerHaptic(12)
       setCopied(true)
-      setCopyMsg('已复制，请妥善保管剪贴板内容。')
+      setCopyFailed(false)
       if (timerRef.current) clearTimeout(timerRef.current)
       timerRef.current = setTimeout(() => {
         setCopied(false)
-        setCopyMsg('')
-      }, 2500)
+      }, 2200)
     } catch {
-      setCopyMsg('复制失败，请显示后手动复制。')
+      setCopyFailed(true)
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => {
+        setCopyFailed(false)
+      }, 2500)
     }
   }
 
@@ -729,7 +842,7 @@ export function SecretField({
             onClick={doCopy}
           >
             {copied ? <Check size={14} style={{ color: 'var(--good)' }} /> : <Copy size={14} />}
-            <span>{copied ? '已复制' : '复制'}</span>
+            <span>{copied ? '已复制' : copyFailed ? '复制失败' : '复制'}</span>
           </button>
         </div>
       </div>
@@ -761,11 +874,6 @@ export function SecretField({
       )}
       {multiline && !readonly && !revealed && (
         <span className="field-help">点击「显示」后可直接粘贴或编辑私钥 PEM。</span>
-      )}
-      {copyMsg && (
-        <span className="field-help" role="status">
-          {copyMsg}
-        </span>
       )}
     </div>
   )

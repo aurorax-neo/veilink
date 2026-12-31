@@ -5,7 +5,7 @@ import { actionLabel, actionTone, copyText, formatTime, relativeAge, serverNowMs
 import { computeAuditRange, type AuditTimePreset } from '../lib/auditTime'
 import type { Audit, PageId } from '../types'
 import { Badge, EmptyState } from '../components/ui/Badge'
-import { PageHeaderActions, Segmented } from '../components/ui/Controls'
+import { PageHeaderActions, SearchInput, Segmented } from '../components/ui/Controls'
 import { Pagination } from '../components/ui/Pagination'
 import { SkeletonTable } from '../components/ui/Skeleton'
 
@@ -102,6 +102,7 @@ export function AuditView() {
       await copyText(id)
       triggerHaptic(10)
       setCopiedKey(key)
+      toast('已复制到剪贴板。', false, 'copy-ok')
       window.setTimeout(() => setCopiedKey((curr) => (curr === key ? '' : curr)), 2500)
     } catch {
       toast('复制失败。', true)
@@ -156,16 +157,12 @@ export function AuditView() {
           ]}
         />
 
-        <div className="toolbar-search">
-          <Search size={15} className="toolbar-search-icon" />
-          <input
-            type="search"
-            value={query}
-            aria-label="搜索审计"
-            placeholder={dict.audit.searchPlaceholder}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          ariaLabel="搜索审计"
+          placeholder={dict.audit.searchPlaceholder}
+        />
       </div>
 
       {rangeInfo.label && (
@@ -187,7 +184,28 @@ export function AuditView() {
         </header>
 
         {rows.length === 0 ? (
-          <EmptyState icon={<FileClock size={20} />} title="暂无记录" />
+          audit.length > 0 && hasActiveFilters ? (
+            <EmptyState
+              icon={<Search size={20} />}
+              title="未找到匹配的审计记录"
+              description="当前分类、时间区间或搜索关键字下没有符合条件的审计事件。"
+              action={
+                <button
+                  type="button"
+                  className="btn btn-sm btn-soft"
+                  onClick={() => {
+                    setQuery('')
+                    changeCategory('all')
+                    setTimePreset('all')
+                  }}
+                >
+                  <span>清除筛选</span>
+                </button>
+              }
+            />
+          ) : (
+            <EmptyState icon={<FileClock size={20} />} title="暂无记录" />
+          )
         ) : (
           <>
             <ol className="audit-list">

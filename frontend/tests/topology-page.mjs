@@ -99,7 +99,7 @@ test('Standalone /topology route is registered in types, router, i18n, AppShell,
   assert.match(app, /page === 'topology'.*<TopologyView/)
   assert.match(shell, /'topology'/)
   assert.doesNotMatch(dash, /<TopologyCanvas\b/, 'DashboardView must no longer embed cramped TopologyCanvas')
-  assert.match(dash, /navigate\('topology'\)|buildRouteUrl\('topology'\)/, 'DashboardView must provide direct link to /topology')
+  assert.doesNotMatch(dash, /topology-entry-bar/, 'DashboardView must omit redundant topology-entry-bar status ribbon')
 
   assert.match(topoView, /buildTopologyLayout/)
   assert.match(topoView, /computeFitTransform/)
@@ -271,4 +271,20 @@ test('buildTopologyLayout layers multi-hop peer DAG chains into 2..5 horizontal 
   })
   assert.equal(biRes.columns.length, 2)
   assert.equal(biRes.edges.length, 2)
+})
+
+test('TopologyView and TopologyCanvas UX upgrades: toolbar inspect button, SearchInput, quick route creation, context-menu auto-focus, Enter->inspect vs Space->highlight, >4px drag-pan anywhere, and filter-keyed auto-fit', () => {
+  const topoView = readSrc('views/TopologyView.tsx')
+  const topoCanvas = readSrc('components/TopologyCanvas.tsx')
+
+  assert.match(topoView, /<SearchInput/)
+  assert.match(topoView, /selection && \(\s*<div/)
+  assert.match(topoView, /navigate\('proxies',\s*\{\s*create:\s*true\s*\}\)/)
+  assert.match(topoView, /querySelector<HTMLButtonElement>\('\[role="menuitem"\]:not\(:disabled\)'\)\?\.focus\(\)/)
+  assert.doesNotMatch(topoView, /<InspectorDrawer\b|<Drawer\b|topology-selection-bar/)
+
+  assert.match(topoCanvas, /filterKey\?:\s*string/)
+  assert.match(topoCanvas, /Math\.hypot\(dx,\s*dy\)\s*>\s*4/)
+  assert.match(topoCanvas, /suppressClickRef/)
+  assert.match(topoCanvas, /if\s*\(e\.key === 'Enter'\)\s*\{\s*e\.preventDefault\(\);\s*(?:const sel =[\s\S]*?)?onInspectSelection\?\./)
 })

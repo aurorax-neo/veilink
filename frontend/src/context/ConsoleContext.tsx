@@ -7,7 +7,7 @@ import { buildRouteUrl, parseRoute, type RouteState } from '../lib/router'
 import { runPageRefresh } from '../pageRefresh'
 import { stream, type StreamState } from '../stream'
 import type { Audit, AuthStatusResponse, AuthUser, LocaleCode, Mapping, MappingStatus, Node, PageId, ThemeMode, TrafficRow } from '../types'
-import { Modal } from '../components/ui/Overlays'
+import { ConfirmModal } from '../components/ui/Overlays'
 import { ToastRegion, type SnackbarItem, type ToastItem } from '../components/ui/ToastRegion'
 
 export interface NavigateOptions {
@@ -82,7 +82,7 @@ export interface ConsoleState {
   refreshMappingStatuses: () => Promise<void>
   triggerPageRefresh: () => Promise<void>
 
-  toast: (text: string, bad?: boolean) => void
+  toast: (text: string, bad?: boolean, key?: string) => void
   showSnackbar: (text: string, onUndo: () => void | Promise<void>, undoLabel?: string) => void
 }
 
@@ -163,6 +163,8 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const genRef = useRef(0)
   const statusGenRef = useRef(0)
   const toastIdRef = useRef(0)
+  const toastTimersRef = useRef<Map<number, { dueAt: number; remainingMs: number; timer?: ReturnType<typeof setTimeout> }>>(new Map())
+  const toastsPausedRef = useRef(false)
   const snackbarTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const loadingRef = useRef(false)
   const refreshingRef = useRef(false)
@@ -170,6 +172,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const lastNodesSyncAtRef = useRef(0)
   const lastTunnelSyncAtRef = useRef(0)
   const lastStatsSyncAtRef = useRef(0)
+  const lastAuditSyncAtRef = useRef(0)
   const pageSyncAtRef = useRef(0)
   const scheduleLiveRef = useRef<(kind: 'state' | 'stats' | 'full', minIntervalMs?: number) => void>(() => {})
   const phaseRef = useRef(phase)
@@ -184,17 +187,95 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   refreshingRef.current = refreshing
 
   const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id))
+    const entry = toastTimersRef.current.get(id)
+    if (entry?.timer !== undefined) {
+      clearTimeout(entry.timer)
+    }
+    toastTimersRef.current.delete(id)
+    setToasts((prev) => {
+      const next = prev.filter((item) => item.id !== id)
+      if (next.length === 0) toastsPausedRef.current = false
+      return next
+    })
   }, [])
 
-  const toast = useCallback((text: string, bad = false) => {
-    if (!text) return
-    const id = ++toastIdRef.current
-    setToasts((prev) => [...prev.slice(-2), { id, text, bad }])
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id))
-    }, bad ? 6500 : 3500)
+  const scheduleToastExpiry = useCallback((id: number, ttlMs: number) => {
+    const prevEntry = toastTimersRef.current.get(id)
+    if (prevEntry?.timer !== undefined) clearTimeout(prevEntry.timer)
+    if (toastsPausedRef.current) {
+      toastTimersRef.current.set(id, { dueAt: 0, remainingMs: ttlMs })
+      return
+    }
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id)
+      setToasts((curr) => curr.filter((item) => item.id !== id))
+    }, ttlMs)
+    toastTimersRef.current.set(id, { dueAt: Date.now() + ttlMs, remainingMs: ttlMs, timer })
   }, [])
+
+  const setToastsPaused = useCallback((paused: boolean) => {
+    if (toastsPausedRef.current === paused) return
+    toastsPausedRef.current = paused
+    const nowMs = Date.now()
+    for (const [id, entry] of toastTimersRef.current.entries()) {
+      if (paused) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer)
+        const rem = entry.dueAt > 0 ? Math.max(1200, entry.dueAt - nowMs) : entry.remainingMs
+        toastTimersRef.current.set(id, { dueAt: 0, remainingMs: rem })
+      } else {
+        const ttl = Math.max(1200, entry.remainingMs || 2500)
+        const timer = window.setTimeout(() => {
+          toastTimersRef.current.delete(id)
+          setToasts((curr) => curr.filter((item) => item.id !== id))
+        }, ttl)
+        toastTimersRef.current.set(id, { dueAt: nowMs + ttl, remainingMs: ttl, timer })
+      }
+    }
+  }, [])
+
+  const dismissToastByKey = useCallback((targetKey: string) => {
+    setToasts((prev) => {
+      let changed = false
+      const next = prev.filter((item) => {
+        if (item.key !== targetKey) return true
+        changed = true
+        const entry = toastTimersRef.current.get(item.id)
+        if (entry?.timer !== undefined) clearTimeout(entry.timer)
+        toastTimersRef.current.delete(item.id)
+        return false
+      })
+      if (!changed) return prev
+      if (next.length === 0) toastsPausedRef.current = false
+      return next
+    })
+  }, [])
+
+  const toast = useCallback((text: string, bad = false, key?: string) => {
+    const clean = text?.trim()
+    if (!clean) return
+    const ttlMs = bad ? 5600 : 3200
+    setToasts((prev) => {
+      const matchIdx = prev.findIndex((item) => (key ? item.key === key : item.text === clean && Boolean(item.bad) === bad))
+      if (matchIdx !== -1) {
+        const existing = prev[matchIdx]
+        scheduleToastExpiry(existing.id, ttlMs)
+        const updated: ToastItem = { ...existing, text: clean, bad, ...(key ? { key } : {}) }
+        const next = [...prev]
+        next[matchIdx] = updated
+        return next
+      }
+
+      const id = ++toastIdRef.current
+      const evicted = prev.length >= 2 ? prev.slice(0, prev.length - 1) : []
+      for (const old of evicted) {
+        const oldEntry = toastTimersRef.current.get(old.id)
+        if (oldEntry?.timer !== undefined) clearTimeout(oldEntry.timer)
+        toastTimersRef.current.delete(old.id)
+      }
+      scheduleToastExpiry(id, ttlMs)
+      return [...prev.slice(-1), { id, text: clean, bad, ...(key ? { key } : {}) }]
+    })
+  }, [scheduleToastExpiry])
 
   const dismissSnackbar = useCallback(() => {
     if (snackbarTimerRef.current) clearTimeout(snackbarTimerRef.current)
@@ -344,9 +425,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           const curPage = pageRef.current
           const needStatus = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies' || curPage === 'nodes'
           const needTraffic = curPage === 'dashboard' || curPage === 'topology' || curPage === 'proxies'
-          const [fetchedNodes, fetchedMappings] = await Promise.all([
+          const needAudit = curPage === 'audit' || curPage === 'dashboard'
+          const [fetchedNodes, fetchedMappings, fetchedAudit] = await Promise.all([
             api<Node[] | null>('/nodes'),
             api<Mapping[] | null>('/mappings'),
+            needAudit ? api<Audit[] | null>('/audit').catch(() => null) : Promise.resolve(undefined),
           ])
           if (ticket !== genRef.current) return
           if (fetchedNodes !== null && !Array.isArray(fetchedNodes)) throw new ApiError('API 数据格式不正确。', 200)
@@ -355,6 +438,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           setLastSyncedAt(serverNowMs())
           setNodes(fetchedNodes || [])
           setMappings(fetchedMappings || [])
+          if (needAudit && Array.isArray(fetchedAudit)) {
+            setAudit(fetchedAudit)
+          }
           await Promise.all([
             needTraffic ? loadTraffic(ticket) : Promise.resolve(),
             needStatus ? refreshMappingStatuses() : Promise.resolve(),
@@ -416,6 +502,19 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
 
   const syncPageData = useCallback((next: PageId) => {
     const nowMs = Date.now()
+    if (next === 'audit') {
+      if (nowMs - lastAuditSyncAtRef.current < 500) return
+      lastAuditSyncAtRef.current = nowMs
+      const ticket = genRef.current
+      void api<Audit[] | null>('/audit')
+        .then((rows) => {
+          if (ticket === genRef.current && phaseRef.current === 'app' && Array.isArray(rows)) {
+            setAudit(rows)
+          }
+        })
+        .catch(() => {})
+      return
+    }
     if (nowMs - pageSyncAtRef.current < 1_000) return
     if (next === 'dashboard' || next === 'topology' || next === 'proxies') {
       if (nowMs - Math.min(lastNodesSyncAtRef.current, lastTunnelSyncAtRef.current, lastStatsSyncAtRef.current) > 3_000) {
@@ -514,6 +613,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       if (user) setCurrentUser(user)
       setPhase('app')
       setAuthError('')
+      dismissToastByKey('auth-notice')
       void reloadVersion()
       if (!user) void refreshAccount()
       if (typeof EventSource !== 'undefined') {
@@ -523,7 +623,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         await reload()
       } catch { /* error shown in view */ }
     },
-    [reload, reloadVersion, refreshAccount],
+    [dismissToastByKey, reload, reloadVersion, refreshAccount],
   )
 
   const completeSetup = useCallback(
@@ -540,12 +640,14 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         await enterApp(res.user)
         toast('管理员账户已初始化，公开注册已永久锁定。')
       } catch (reason) {
-        setAuthError(reason instanceof Error ? reason.message : '初始化失败')
+        const msg = reason instanceof Error ? reason.message : '初始化失败'
+        setAuthError(msg)
+        toast(msg, true, 'auth-notice')
       } finally {
         setAuthBusy(false)
       }
     },
-    [enterApp, toast],
+    [dismissToastByKey, enterApp, toast],
   )
 
   const submitLogin = useCallback(
@@ -563,14 +665,17 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         if (reason instanceof ApiError && reason.status === 409) {
           setPhase('setup')
           setAuthError('')
+          dismissToastByKey('auth-notice')
         } else {
-          setAuthError(reason instanceof Error ? reason.message : '登录失败')
+          const msg = reason instanceof Error ? reason.message : '登录失败'
+          setAuthError(msg)
+          toast(msg, true, 'auth-notice')
         }
       } finally {
         setAuthBusy(false)
       }
     },
-    [enterApp],
+    [dismissToastByKey, enterApp, toast],
   )
 
   const logout = useCallback(async () => {
@@ -595,10 +700,13 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
     try {
       await reload()
       await runPageRefresh()
+      if (pageRef.current !== 'nodes') {
+        toast('页面状态已同步刷新。', false, 'page-refresh')
+      }
     } catch { /* desk shows error */ } finally {
       setRefreshing(false)
     }
-  }, [reload])
+  }, [reload, toast])
 
   useEffect(() => {
     if (phase === 'app') {
@@ -616,7 +724,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       clearSessionToken()
       resetAll()
       setPhase('login')
-      setAuthError('登录会话已过期，请重新输入管理员邮箱与密码。')
+      const msg = '登录会话已过期，请重新输入管理员邮箱与密码。'
+      setAuthError(msg)
+      toast(msg, true, 'auth-notice')
     })
 
     const onPopState = () => {
@@ -694,6 +804,15 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
               }),
             )
             tasks.push(refreshMappingStatuses())
+          }
+          if (curPage === 'audit') {
+            tasks.push(
+              api<Audit[] | null>('/audit').then((rows) => {
+                if (ticket === genRef.current && phaseRef.current === 'app' && Array.isArray(rows)) {
+                  setAudit(rows)
+                }
+              }),
+            )
           }
         }
         if (doStats && needTraffic) {
@@ -821,6 +940,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', onWake)
       window.clearInterval(timer)
       if (coalesceTimer) clearTimeout(coalesceTimer)
+      for (const entry of toastTimersRef.current.values()) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer)
+      }
+      toastTimersRef.current.clear()
+      if (snackbarTimerRef.current !== undefined) clearTimeout(snackbarTimerRef.current)
       offState()
       offNode()
       offTunnel()
@@ -828,7 +952,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       offTelemetry()
       stream.disconnect()
     }
-  }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll, syncPageData])
+  }, [enterApp, loadTraffic, refreshMappingStatuses, reload, resetAll, syncPageData, toast])
 
   const value: ConsoleState = {
     phase,
@@ -893,28 +1017,24 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   return (
     <ConsoleCtx.Provider value={value}>
       {children}
-      <Modal
+      <ConfirmModal
         open={logoutConfirmOpen && phase === 'app'}
         onClose={() => setLogoutConfirmOpen(false)}
-        size="sm"
         title={dict.common.signOutConfirm}
+        description={currentUser?.email || undefined}
         cancelLabel={dict.common.cancel}
-        saveLabel={dict.common.signOut}
+        confirmLabel={dict.common.signOut}
         danger
-        onSubmit={async () => {
+        onConfirm={async () => {
           await logout()
-          return true
         }}
-      >
-        <p style={{ margin: 0, fontSize: 'var(--fs-body)', color: 'var(--text-secondary)' }}>
-          {currentUser?.email || ''}
-        </p>
-      </Modal>
+      />
       <ToastRegion
         toasts={toasts}
         snackbar={snackbar}
         onDismissToast={dismissToast}
         onDismissSnackbar={dismissSnackbar}
+        onPauseChange={setToastsPaused}
       />
     </ConsoleCtx.Provider>
   )

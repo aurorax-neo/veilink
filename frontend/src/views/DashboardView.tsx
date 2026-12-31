@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeftRight, Cpu, HelpCircle, Laptop, Network, Plus, Server } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, ArrowLeftRight, Cpu, Laptop, Plus, Server } from 'lucide-react'
 import { useConsole } from '../context/ConsoleContext'
 import {
   actionLabel,
@@ -12,13 +12,14 @@ import {
   endpoint,
   formatBytes,
   formatRateBps,
-  formatTime,
   formatUsagePct,
   hasActiveTextSelection,
   heartbeatOnline,
   isOfflineNode,
   mappingApplyFailed,
   mappingLinked,
+  mappingNodeChain,
+  mappingUpgradeRequired,
   nodeHasInbound,
   nodeMatchesProtocol,
   nodeName,
@@ -35,11 +36,9 @@ import {
   usageTone,
   type Tone,
 } from '../format'
-import { buildRouteUrl } from '../lib/router'
 import { askNodes, nodeBaseline, nodeChanged, registerPageRefresh, waitForReports } from '../pageRefresh'
 import type { Mapping, Node } from '../types'
-import { Badge, EmptyState, Tooltip } from '../components/ui/Badge'
-import { PageHeaderActions } from '../components/ui/Controls'
+import { Badge, EmptyState } from '../components/ui/Badge'
 import { SkeletonKpiGrid, SkeletonTable } from '../components/ui/Skeleton'
 
 function primaryGatewayEndpoint(node: Node): string {
@@ -74,7 +73,6 @@ export function DashboardView() {
     mappingStatuses,
     traffic,
     audit,
-    lastSyncedAt,
     loaded,
     loading,
     error,
@@ -120,9 +118,40 @@ export function DashboardView() {
     [inboundPeers, renderNow],
   )
   const enabledMappings = useMemo(() => mappings.filter((m) => m.enabled).length, [mappings])
+  const peerById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
+
+  const isMappingReadyOnDashboard = useCallback(
+    (m: Mapping): { ready: boolean; offlineReady: boolean } => {
+      if (!m.enabled) return { ready: false, offlineReady: false }
+      const st = mappingStatuses[m.id]
+      if (mappingUpgradeRequired(st) || mappingApplyFailed(st)) return { ready: false, offlineReady: false }
+      if (mappingLinked(st)) return { ready: true, offlineReady: false }
+      const chainNodes = mappingNodeChain(m).map((id) => peerById.get(id))
+      if (chainNodes.length < 2 || chainNodes.some((n) => !n || n.revoked || n.disabled)) {
+        return { ready: false, offlineReady: false }
+      }
+      const valid = chainNodes as Node[]
+      const offlineList = valid.filter((n) => isOfflineNode(n))
+      if (offlineList.length === 0) return { ready: false, offlineReady: false }
+      const allOfflineExported = offlineList.every(
+        (n) => n.desired_revision > 0 && (n.exported_revision || 0) >= n.desired_revision,
+      )
+      if (!allOfflineExported) return { ready: false, offlineReady: false }
+      const onlineList = valid.filter((n) => !isOfflineNode(n))
+      if (onlineList.some((n) => !heartbeatOnline(n, renderNow))) {
+        return { ready: false, offlineReady: false }
+      }
+      if (st?.hops && st.hops.length > 0 && !st.hops.every((h) => h.linked || h.reason === 'offline_exported')) {
+        return { ready: false, offlineReady: false }
+      }
+      return { ready: true, offlineReady: true }
+    },
+    [mappingStatuses, peerById, renderNow],
+  )
+
   const linkedMappings = useMemo(
-    () => mappings.filter((m) => m.enabled && mappingLinked(mappingStatuses[m.id])).length,
-    [mappings, mappingStatuses],
+    () => mappings.filter((m) => isMappingReadyOnDashboard(m).ready).length,
+    [mappings, isMappingReadyOnDashboard],
   )
   const degradedMappings = Math.max(0, enabledMappings - linkedMappings)
 
@@ -257,8 +286,8 @@ export function DashboardView() {
     const rank = (m: Mapping): number => {
       if (!m.enabled) return 3
       const st = mappingStatuses[m.id]
-      if (mappingApplyFailed(st)) return 0
-      if (!mappingLinked(st)) return 1
+      if (mappingUpgradeRequired(st) || mappingApplyFailed(st)) return 0
+      if (!isMappingReadyOnDashboard(m).ready) return 1
       return 2
     }
     return [...mappings].sort((a, b) => {
@@ -266,13 +295,16 @@ export function DashboardView() {
       if (r !== 0) return r
       return a.name.localeCompare(b.name)
     })
-  }, [mappings, mappingStatuses])
+  }, [mappings, mappingStatuses, isMappingReadyOnDashboard])
 
   const mappingBadge = (m: Mapping): { text: string; tone: Tone } => {
     if (!m.enabled) return { text: dict.common.disabled, tone: 'neutral' }
     const st = mappingStatuses[m.id]
+    if (mappingUpgradeRequired(st)) return { text: dict.proxies.upgradeRequired, tone: 'bad' }
     if (mappingApplyFailed(st)) return { text: dict.dashboard.mapApplyFailed, tone: 'bad' }
+    const readiness = isMappingReadyOnDashboard(m)
     if (mappingLinked(st)) return { text: dict.dashboard.mapLinked, tone: 'good' }
+    if (readiness.offlineReady) return { text: dict.common.standalone, tone: 'info' }
     return { text: dict.dashboard.mapPending, tone: 'warn' }
   }
 
@@ -296,8 +328,6 @@ export function DashboardView() {
       </div>
     )
   }
-
-  const totalAttention = attentionPeers + degradedMappings
 
   const peerKpiClass = allPeers.length === 0 ? '' : attentionPeers > 0 ? 'is-warn' : 'is-good'
   const peerKpiLine1 =
@@ -331,16 +361,13 @@ export function DashboardView() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <PageHeaderActions>
-        <button type="button" className="btn btn-sm btn-primary" onClick={() => navigate('proxies', { create: true })}>
-          <Plus size={14} />
-          <span>{dict.proxies.newMapping}</span>
-        </button>
-      </PageHeaderActions>
-
       {/* 4 Horizontal Instrument Telemetry Tiles */}
       <section className="kpi-grid" aria-label={dict.pages.dashboard.title}>
-        <button type="button" className="kpi-card" onClick={() => navigate('nodes')}>
+        <button
+          type="button"
+          className="kpi-card"
+          onClick={() => navigate('nodes', attentionPeers > 0 ? { tab: 'attention' } : undefined)}
+        >
           <div className="kpi-main">
             <div className="kpi-top">
               <Server size={13} />
@@ -410,53 +437,6 @@ export function DashboardView() {
             </div>
           </div>
         </button>
-      </section>
-
-      {/* Compact Posture & Sync Ribbon linking to standalone /topology */}
-      <section className="panel topology-entry-bar">
-        <div className="topology-entry-main">
-          <span className="topology-entry-icon" aria-hidden="true">
-            <Network size={15} />
-          </span>
-          {totalAttention > 0 ? (
-            <Badge
-              text={fmt(dict.dashboard.itemsNeedAttention, { n: totalAttention })}
-              tone="warn"
-              dot
-              className="badge-sm tabular"
-            />
-          ) : (
-            <Badge text={dict.dashboard.fleetHealthy} tone="good" dot className="badge-sm" />
-          )}
-          <Badge
-            text={fmt(dict.dashboard.activeLinksCount, { n: activePairCount })}
-            tone="neutral"
-            className="badge-sm tabular"
-          />
-          <span className="cell-sub tabular ltr-force">
-            {dict.dashboard.updatedAt} {formatTime(lastSyncedAt)} (Asia/Shanghai)
-          </span>
-          <Tooltip content={dict.dashboard.metricHelp}>
-            <button type="button" className="btn-inline-help">
-              <HelpCircle size={13} />
-              <span>{dict.dashboard.metricHelpLabel}</span>
-            </button>
-          </Tooltip>
-        </div>
-        <a
-          href={buildRouteUrl('topology')}
-          draggable={false}
-          className="btn btn-sm btn-ghost"
-          onClick={(e) => {
-            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-              e.preventDefault()
-              if (e.detail > 0) e.currentTarget.blur()
-              navigate('topology')
-            }
-          }}
-        >
-          <span>{dict.topology.viewFull}</span>
-        </a>
       </section>
 
       {/* Live Online Fleet Resource Overview Strip (rendered when >= 1 online node reports telemetry.metrics) */}
