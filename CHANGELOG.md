@@ -8,6 +8,22 @@ Release。
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-31
+
+### Bug Fixes
+
+- **修复 Tsubasa v2 远端流 ID 水印被长连接阻塞导致的新连接静默黑洞（`stream.rs`）**：
+  - 将原绑定在最低未回收流上的 `retired_remote_watermark` + `retired_remote_set` 重构为 QUIC 风格的前沿水位追踪器 `next_expected_remote_id: u64` 与有界未见空洞集 `unseen_remote_ids: BTreeSet<u32>`（单次前沿乱序窗口 `8,192`，空洞上限 `4,096`）。
+  - 彻底解决当会话内存在任意长期存活连接（如数小时不断的 SSH / WebSocket 流或反向穿透 `PORT_CONTROL` 常驻控制流）且累计新建关闭超过 `5,120` 条短连接后，后续新 `ST_OPEN` / `ST_DATA` / `ST_FIN` 因超出旧水印窗口而被静默丢弃的“假活黑洞”问题，同时消除超过 `4,096` 条流后的已退役流墓碑 FIFO 淘汰复活隐患。
+  - 修复流收到 `ST_RST` 后排空 `read_ready` 已缓冲数据时对连接级流控窗口 `conn_read_offset` 的重复记账，补齐流重置路径上的 `ST_MAXDATA(0)` 即时刷新，并在 31 位本地流 ID 空间耗尽时安全关闭当前 Mux 会话供连接池平滑换新（不回绕覆盖常驻低 ID 流）。
+  - 线格式与外层包纹零改动，与既有 `v0.9.1` 节点 100% 互通，支持原地平滑滚动升级。
+
+### Documentation & Repository Layout
+
+- **官方文档门户上线与主分支目录深度归整**（`README.md` / `docker/*` / `tools/*` / `.github/workflows/*`）：
+  - 在独立 `doc` 分支上线中英双语官方文档门户（https://aurorax-neo.github.io/veilink/ ，含四种对等拓扑交互沙盒、`⌘K` 全文检索、深浅双主题与 `/llms.txt`），并将主分支 `README.md` 精简为任务导向速查门面。
+  - 归整仓库根目录：容器构建与探活脚本统一收拢至 `docker/`，部署引导与运维校验脚本统一合并至 `tools/`（`verify-node.py` 同步适配 `veilink node` 对等角色），加固 `.dockerignore` 并新增自动化打包路径契约单测。
+
 ## [0.9.1] - 2026-12-31
 
 ### Web Console UX & Interaction Polish
