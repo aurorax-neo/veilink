@@ -91,7 +91,7 @@ def main():
         raise RuntimeError(label + ' timed out: ' + last)
 
     def external_nodes():
-        return [n for n in api('/nodes') if n['role'] in ('server', 'client') and not n.get('embedded')]
+        return [n for n in api('/nodes') if n['role'] in ('peer', 'server', 'client') and not n.get('embedded')]
 
     def converged():
         ns = external_nodes()
@@ -186,7 +186,7 @@ def main():
             cycles += 1
         summary['roles'] = {}
         for role in ('master', 'server', 'client'):
-            content = command('docker', 'exec', names[role], 'sh', '-c', 'test -s /usr/local/html/index.html && sha256sum /usr/local/bin/veilink && /usr/local/bin/docker-healthcheck.sh').stdout.decode().strip()
+            content = command('docker', 'exec', names[role], 'sh', '-c', 'test -s /usr/local/share/doc/veilink/LICENSE && sha256sum /usr/local/bin/veilink && /usr/local/bin/docker-healthcheck.sh').stdout.decode().strip()
             health = command('docker', 'inspect', '--format', '{{.State.Health.Status}}', names[role]).stdout.decode().strip()
             if health != 'healthy':
                 raise RuntimeError(role + ' not healthy')

@@ -95,6 +95,9 @@ docker exec veilink-master /usr/local/bin/veilink admin show-install-secret
 (cd frontend && npm ci && npm test && npm run build)
 rm -rf backend/internal/webui/dist/* && cp -R frontend/dist/. backend/internal/webui/dist/
 (cd backend && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo build --release --locked)
+
+# 可选：本地构建统一 Docker 镜像
+docker build -f docker/Dockerfile -t veilink:local .
 ```
 
 ---

@@ -4,7 +4,8 @@ unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy
 D=${1:?scratch directory required}
 variant=${2:-standard}
 label=${3:-$variant}
-python3 tests/perf/mihomo-configs.py "$D" "$variant"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$SCRIPT_DIR/mihomo-configs.py" "$D" "$variant"
 "$D/mihomo" -t -d "$D/server" -f "$D/mihomo-server.json" > "$D/check-$label-server.log" 2>&1
 "$D/mihomo" -t -d "$D/client" -f "$D/mihomo-client.json" > "$D/check-$label-client.log" 2>&1
 "$D/mihomo" -d "$D/server" -f "$D/mihomo-server.json" > "$D/run-$label-server.log" 2>&1 & S=$!

@@ -22,11 +22,19 @@ def docker_bytes(container, *args):
     return p.stdout
 
 
+def _role_matches(actual_role, reported_role):
+    if actual_role not in ('node', 'server', 'client'):
+        return False
+    if reported_role == 'peer':
+        return True
+    return reported_role in ('server', 'client') and actual_role in ('node', reported_role)
+
+
 def evaluate(expected, actual, node):
     checks = {
         'binary_sha256': actual['sha256'] == expected['sha256'],
         'process_node_id': actual['node_id'] == expected['node_id'],
-        'process_role': actual['role'] == node.get('role') and actual['role'] in ('server', 'client'),
+        'process_role': _role_matches(actual['role'], node.get('role')),
         'binary_version': actual['version_output'] == 'veilink %s (%s)' % (expected['version'], expected['commit']),
         'reported_version': node.get('software_version') == expected['version'],
         'reported_commit': node.get('software_commit') == expected['commit'],

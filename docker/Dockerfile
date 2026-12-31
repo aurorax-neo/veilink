@@ -17,6 +17,7 @@ WORKDIR /src/backend
 ARG APK_MIRROR
 RUN if [ -n "$APK_MIRROR" ] && [ "$APK_MIRROR" != "https://dl-cdn.alpinelinux.org/alpine" ]; then printf '%s/v3.21/main\n%s/v3.21/community\n' "$APK_MIRROR" "$APK_MIRROR" > /etc/apk/repositories; fi \
  && apk add --no-cache build-base musl-dev pkgconfig
+COPY VERSION /src/VERSION
 COPY backend/ ./
 COPY --from=build-web /src/frontend/dist ./internal/webui/dist/
 ARG TARGETOS

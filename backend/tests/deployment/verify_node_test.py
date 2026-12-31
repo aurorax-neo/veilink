@@ -34,6 +34,12 @@ class VerificationTests(unittest.TestCase):
     def test_missing_report_not_verified(self):
         self.assertFalse(verify.evaluate(self.expected, self.actual, {})['verified'])
 
+    def test_unified_peer_node_role(self):
+        peer_node = dict(self.node, role='peer')
+        self.assertTrue(verify.evaluate(self.expected, dict(self.actual, role='node'), peer_node)['verified'])
+        self.assertTrue(verify.evaluate(self.expected, dict(self.actual, role='client'), peer_node)['verified'])
+        self.assertFalse(verify.evaluate(self.expected, dict(self.actual, role='master'), peer_node)['verified'])
+
 
 if __name__ == '__main__':
     unittest.main()

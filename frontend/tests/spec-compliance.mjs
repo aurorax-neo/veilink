@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { test } from 'node:test'
 import ts from 'typescript'
@@ -1618,4 +1618,72 @@ test('Final review fix pass: Dropdown maxHeight clamping & Select mobile chrome 
 
   // 7. ConsoleContext syncPageData uses dedicated lastAuditSyncAtRef so fast page transitions never skip /audit
   assert.match(consoleCtx, /lastAuditSyncAtRef/)
+})
+
+test('Packaging workflows, Dockerfiles, and .dockerignore match reorganized repository layout', () => {
+  const existsAtRepo = (repoRel) => existsSync(new URL(`../../${repoRel}`, import.meta.url))
+
+  // 1. Canonical reorganized directories and root packaging inputs exist; stale root files stay removed
+  for (const requiredPath of [
+    'VERSION',
+    'CHANGELOG.md',
+    'LICENSE',
+    'NOTICE',
+    'THIRD_PARTY_NOTICES.md',
+    'README.md',
+    'docker/Dockerfile',
+    'docker/Dockerfile.release',
+    'docker/docker-entrypoint.sh',
+    'docker/docker-healthcheck.sh',
+    'tools/backup-master.sh',
+    'tools/verify-node.py',
+    'tools/install.sh',
+    'tools/install.ps1',
+  ]) {
+    assert.ok(existsAtRepo(requiredPath), `Expected repository path ${requiredPath} to exist`)
+  }
+  for (const removedPath of [
+    'Dockerfile',
+    'Dockerfile.release',
+    'docker-entrypoint.sh',
+    'docker-healthcheck.sh',
+    'RELEASE_NOTES.md',
+    'scripts',
+  ]) {
+    assert.ok(!existsAtRepo(removedPath), `Expected stale root path ${removedPath} to stay removed`)
+  }
+
+  // 2. GitHub Actions workflows reference docker/Dockerfile* and valid root archive files
+  const releaseYml = read('../../.github/workflows/release.yml')
+  const devYml = read('../../.github/workflows/development-artifacts.yml')
+  assert.match(releaseYml, /file:\s*docker\/Dockerfile\.release\b/)
+  assert.doesNotMatch(releaseYml, /file:\s*Dockerfile\.release\b/)
+  assert.match(devYml, /file:\s*docker\/Dockerfile\b/)
+
+  // 3. Every local COPY source in docker/Dockerfile and docker/Dockerfile.release (except CI-staged docker-bin) exists
+  for (const dfRel of ['../../docker/Dockerfile', '../../docker/Dockerfile.release']) {
+    const df = read(dfRel)
+    for (const line of df.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('COPY ') || trimmed.includes('--from=')) continue
+      const parts = trimmed.replace(/^COPY\s+/, '').split(/\s+/)
+      const sources = parts.slice(0, -1)
+      for (const src of sources) {
+        if (src.startsWith('docker-bin/')) continue
+        const cleanSrc = src.replace(/\/+$/, '')
+        assert.ok(existsAtRepo(cleanSrc), `${dfRel} COPY source "${src}" does not exist in repo root context`)
+      }
+    }
+  }
+  assert.match(read('../../docker/Dockerfile'), /COPY VERSION \/src\/VERSION/)
+
+  // 4. .dockerignore excludes heavy backend/target & node_modules while keeping docker-bin and docker/ unignored
+  const dockerignoreLines = read('../../.dockerignore')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+  assert.ok(dockerignoreLines.includes('backend/target'), '.dockerignore must exclude backend/target')
+  assert.ok(dockerignoreLines.includes('frontend/node_modules'), '.dockerignore must exclude frontend/node_modules')
+  assert.ok(!dockerignoreLines.includes('docker-bin'), '.dockerignore must NOT exclude CI-staged docker-bin')
+  assert.ok(!dockerignoreLines.includes('docker'), '.dockerignore must NOT exclude docker/')
 })
