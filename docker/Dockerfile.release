@@ -24,7 +24,7 @@ LABEL org.opencontainers.image.title="veilink" \
 # invokes a compiler and only selects the native binary for TARGETARCH.
 COPY docker-bin/${TARGETARCH}/veilink /usr/local/bin/veilink
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /usr/local/share/doc/veilink/
-COPY docker-entrypoint.sh docker-healthcheck.sh /usr/local/bin/
+COPY docker/docker-entrypoint.sh docker/docker-healthcheck.sh /usr/local/bin/
 
 RUN chmod 755 /usr/local/bin/veilink /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-healthcheck.sh
 

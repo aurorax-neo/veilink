@@ -1,5 +1,5 @@
 ﻿# install.ps1 — Docker 统一镜像部署引导脚本
-# 用法: .\scripts\install.ps1 [-Version latest]
+# 用法: .\tools\install.ps1 [-Version latest]
 
 param(
     [string]$Version = "latest",

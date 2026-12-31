@@ -1,6 +1,6 @@
 #!/bin/sh
 # install.sh — Docker 统一镜像部署引导脚本
-# 用法: sh scripts/install.sh [version]
+# 用法: sh tools/install.sh [version]
 set -eu
 
 IMAGE_REPO="${IMAGE_REPO:-ghcr.io/aurorax-neo/veilink}"

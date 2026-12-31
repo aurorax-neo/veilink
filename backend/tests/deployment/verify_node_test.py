@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location('verify_node', Path(__file__).resolve().parents[2] / 'tools/verify-node.py')
+spec = importlib.util.spec_from_file_location('verify_node', Path(__file__).resolve().parents[3] / 'tools/verify-node.py')
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 

@@ -4,6 +4,8 @@
 
 # Editor and agent state
 .pi/
+.cursor/
+.superpowers/
 .idea/
 .vscode/
 *.swp
@@ -24,8 +26,6 @@ Thumbs.db
 /backend/target/
 /veilink
 /veilink.exe
-go.work
-go.work.sum
 
 # Secrets, certificates, and databases
 .env
@@ -38,12 +38,9 @@ go.work.sum
 *.crt
 .state-*
 
-# Go build, test, and coverage output
+# Native build artifacts
 *.exe
 *.dll
 *.so
 *.dylib
-*.test
 *.out
-coverage.*
-*.coverprofile

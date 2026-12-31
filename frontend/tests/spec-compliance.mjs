@@ -1367,7 +1367,7 @@ test('ConsoleContext avoids shallow stale-field resurrection and views use per-h
 
 test('New node modal defaults to a fresh random UUIDv4 and docker-healthcheck.sh accepts unified node role', () => {
   const nodesView = read('../src/views/NodesView.tsx')
-  const healthcheck = read('../../docker-healthcheck.sh')
+  const healthcheck = read('../../docker/docker-healthcheck.sh')
 
   assert.match(nodesView, /generateDefaultNodeName/)
   assert.doesNotMatch(
