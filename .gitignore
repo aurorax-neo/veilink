@@ -38,7 +38,9 @@ Thumbs.db
 *.crt
 .state-*
 
-# Native build artifacts
+# Native & Python build/cache artifacts
+__pycache__/
+*.py[cod]
 *.exe
 *.dll
 *.so
