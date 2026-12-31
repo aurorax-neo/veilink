@@ -9,7 +9,7 @@
 统一 Docker 镜像与单一可执行文件 · 内嵌 React 19 管理控制台 · 0-RTT 正向转发 · 1–4 跳无落地链式中转 · 双 NAT 桥接 · 反向内网穿透
 
 <p align="center">
-  <a href="https://aurorax-neo.github.io/veilink/"><img src="https://img.shields.io/static/v1?label=docs&message=aurorax-neo.github.io%2Fveilink&labelColor=555555&color=0e7c86&style=flat-square" alt="docs" /></a>
+  <a href="https://aurorax-neo.github.io/veilink/"><img src="https://img.shields.io/static/v1?label=docs&message=official%20guide&labelColor=555555&color=0e7c86&style=flat-square" alt="docs" /></a>
   <a href="https://github.com/aurorax-neo/veilink/releases"><img src="https://img.shields.io/github/v/release/aurorax-neo/veilink?style=flat-square&label=release&labelColor=555555&color=5e6ad2" alt="release" /></a>
   <a href="https://github.com/aurorax-neo/veilink/stargazers"><img src="https://img.shields.io/github/stars/aurorax-neo/veilink?style=flat-square&label=stars&labelColor=555555&color=e6b450" alt="stars" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/static/v1?label=license&message=PolyForm-Noncommercial-1.0.0&labelColor=555555&color=7c8ba1&style=flat-square" alt="license" /></a>
