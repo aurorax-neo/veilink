@@ -1055,7 +1055,10 @@ cp -R frontend/dist/. backend/internal/webui/dist/
   cargo build --release --locked
 )
 
-# 3. Whitespace & patch hygiene
+# 3. Optional: build unified Docker image locally
+docker build -f docker/Dockerfile -t veilink:local .
+
+# 4. Whitespace & patch hygiene
 git diff --check`
             },
             {

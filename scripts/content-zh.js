@@ -1115,7 +1115,10 @@ cp -R frontend/dist/. backend/internal/webui/dist/
   cargo build --release --locked
 )
 
-# 3. 格式与空白检查
+# 3. 可选：本地构建统一 Docker 镜像
+docker build -f docker/Dockerfile -t veilink:local .
+
+# 4. 格式与空白检查
 git diff --check`
             },
             {
