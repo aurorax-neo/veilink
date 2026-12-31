@@ -3,7 +3,7 @@ export const CONTENT_ZH = {
   metaTitle: 'Veilink 文档 — 纯 Rust 对等（Peer）转发与内网穿透官方指南',
   ui: {
     mobileSub: '文档',
-    docVersionLabel: '官方文档 · v0.9.1',
+    docVersionLabel: '官方文档 · v0.9.2',
     searchPlaceholder: '搜索文档、CLI 或排障…',
     searchModalPlaceholder: '搜索章节、CLI 参数、协议栈、Nginx 配置或错误现象…',
     searchEmpty: '未找到匹配内容，请尝试搜索如 REALITY、Tsubasa、offline、Nginx 或 403。',
@@ -19,7 +19,7 @@ export const CONTENT_ZH = {
     expandSidebar: '展开侧边导航',
     externalLinks: [
       { label: 'GitHub 仓库', href: 'https://github.com/aurorax-neo/veilink' },
-      { label: '发行版下载 (v0.9.1)', href: 'https://github.com/aurorax-neo/veilink/releases' },
+      { label: '发行版下载 (v0.9.2)', href: 'https://github.com/aurorax-neo/veilink/releases' },
       { label: 'Docker 镜像 (GHCR)', href: 'https://github.com/aurorax-neo/veilink/pkgs/container/veilink' }
     ],
     footerLeft: 'Veilink 原创代码与文档采用 PolyForm-Noncommercial-1.0.0 许可发布。',
@@ -53,7 +53,7 @@ export const CONTENT_ZH = {
   overview: {
     id: 'overview',
     navTitle: '总览门户',
-    eyebrow: 'Veilink v0.9.1 · 纯 Rust 对等（Peer）转发与内网穿透系统',
+    eyebrow: 'Veilink v0.9.2 · 纯 Rust 对等（Peer）转发与内网穿透系统',
     titleHtml: '把隧道建连方向，<br />与<span class="hero-mark">业务流量方向</span>彻底解耦。',
     lead:
       'Veilink 将所有数据面节点统一为能力对称的对等节点（Equal Peer，veilink node）。只需部署同一个多架构 Docker 镜像（或单一纯 Rust 静态可执行文件），即可在内嵌的 React 19 控制台中集中编排单跳 0-RTT 正向转发、1–4 跳无落地异构链式中转、双 NAT 桥接与反向内网穿透。',
@@ -208,7 +208,7 @@ export const CONTENT_ZH = {
       {
         kicker: '基准与运维',
         title: '实机吞吐/弱网 FEC 基准与滚动升级',
-        desc: '24 核实机 14.45 Gbps 吞吐与 5% 双向丢包 FEC 实测表、离线成套备份恢复、v0.8 -> v0.9.1 滚动升级与分层排障。',
+        desc: '24 核实机 14.45 Gbps 吞吐与 5% 双向丢包 FEC 实测表、离线成套备份恢复、v0.8 -> v0.9.2 滚动升级与分层排障。',
         cta: '查看性能与运维手册',
         href: '#/benchmarks'
       }
@@ -216,7 +216,7 @@ export const CONTENT_ZH = {
     compareHeading: '为什么采用统一对等转发架构',
     compareSub: '对比传统反向内网穿透工具与手工维护多端 JSON 的通用代理内核：',
     compareTable: {
-      headers: ['能力维度', '传统反向穿透 (frp / rathole)', '手工拼装多跳代理 (Xray / sing-box)', 'Veilink v0.9.1'],
+      headers: ['能力维度', '传统反向穿透 (frp / rathole)', '手工拼装多跳代理 (Xray / sing-box)', 'Veilink v0.9.2'],
       rows: [
         [
           '<strong>建连与流量方向</strong>',
@@ -927,7 +927,7 @@ curl -fsS https://panel.example.com:8843/api/version`
       breadcrumb: '运维与工程 / 生产运维、升级与排障',
       title: '生产运维、滚动升级、故障排查与构建',
       lead:
-        '涵盖生产环境状态信号的确切语义边界、令牌桶热限速、离线成套备份与隔离恢复、从 v0.8.x 及早期版本向 v0.9.1 的平滑滚动升级、分层故障排查手册以及本地源码构建流程。',
+        '涵盖生产环境状态信号的确切语义边界、令牌桶热限速、离线成套备份与隔离恢复、从 v0.8.x 及早期版本向 v0.9.2 的平滑滚动升级、分层故障排查手册以及本地源码构建流程。',
       sections: [
         {
           id: 'status-and-ratelimit',
@@ -1001,7 +1001,7 @@ docker start veilink-node`
         },
         {
           id: 'rolling-upgrade',
-          title: '3. 从 v0.8.x 及历史版本平滑滚动升级至 v0.9.1',
+          title: '3. 从 v0.8.x 及历史版本平滑滚动升级至 v0.9.2',
           level: 2,
           blocks: [
             {
@@ -1015,7 +1015,7 @@ docker start veilink-node`
               type: 'list',
               ordered: false,
               items: [
-                '<strong>原地替换镜像自动提权</strong>：当旧节点原地替换镜像升级至 <code>v0.9.1</code>（即使启动脚本仍保留原有的 <code>veilink server</code> 或 <code>veilink client</code> 子命令无需修改），首次连入 Master 完成凭据认证后会自动提权为完整对等节点能力（<code>peer_capable</code>），立即解锁<strong>正向转发、多跳链式中转、双 NAT 桥接与实时主机遥测</strong>。',
+                '<strong>原地替换镜像自动提权</strong>：当旧节点原地替换镜像升级至 <code>v0.9.2</code>（即使启动脚本仍保留原有的 <code>veilink server</code> 或 <code>veilink client</code> 子命令无需修改），首次连入 Master 完成凭据认证后会自动提权为完整对等节点能力（<code>peer_capable</code>），立即解锁<strong>正向转发、多跳链式中转、双 NAT 桥接与实时主机遥测</strong>。',
                 '<strong>脱机节点平滑过渡</strong>：既有 <code>v0.8</code> 脱机节点在未绑定 <code>v0.9</code> 新拓扑路由前继续导出 <code>v0.8</code> 兼容快照；一旦将其加入任何正向转发或多跳路由并重新导出，系统会自动升级为 <code>v0.9</code> <code>veilink node</code> 对等快照。',
                 '<strong>从 <code>v0.7.x</code> 升级至 <code>v0.8.0+</code></strong>：<code>Hysteria2</code> 自 <code>v0.8.0</code> 起将网关密码通过 HMAC-SHA256 绑定进 <code>/auth</code> 握手头以支持即时密码轮换吊销，使用 <code>Hysteria2</code> 的两端节点需同步升至 <code>&gt;= v0.8.0</code>。',
                 '<strong>从 <code>v0.4.23</code> 及更早版本升级至 <code>v0.5.0+</code></strong>：节点、映射与长期凭据 100% 无损保留；Web 登录升级为唯一管理员邮箱 + 密码，升级启动后执行 <code>docker exec veilink-master /usr/local/bin/veilink admin show-install-secret</code> 获取一次性安全令牌完成管理员认领即可。',

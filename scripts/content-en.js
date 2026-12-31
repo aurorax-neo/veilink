@@ -3,7 +3,7 @@ export const CONTENT_EN = {
   metaTitle: 'Veilink Docs — Pure-Rust Equal-Peer Transit & NAT Penetration Guide',
   ui: {
     mobileSub: 'Docs',
-    docVersionLabel: 'Official Docs · v0.9.1',
+    docVersionLabel: 'Official Docs · v0.9.2',
     searchPlaceholder: 'Search docs, CLI, or errors…',
     searchModalPlaceholder: 'Search chapters, CLI flags, protocols, Nginx config, or symptoms…',
     searchEmpty: 'No matching sections found. Try keywords like REALITY, Tsubasa, offline, Nginx, or 403.',
@@ -19,7 +19,7 @@ export const CONTENT_EN = {
     expandSidebar: 'Expand navigation',
     externalLinks: [
       { label: 'GitHub Repository', href: 'https://github.com/aurorax-neo/veilink' },
-      { label: 'Releases (v0.9.1)', href: 'https://github.com/aurorax-neo/veilink/releases' },
+      { label: 'Releases (v0.9.2)', href: 'https://github.com/aurorax-neo/veilink/releases' },
       { label: 'Docker Image (GHCR)', href: 'https://github.com/aurorax-neo/veilink/pkgs/container/veilink' }
     ],
     footerLeft: 'Veilink original code and documentation are licensed under PolyForm-Noncommercial-1.0.0.',
@@ -53,7 +53,7 @@ export const CONTENT_EN = {
   overview: {
     id: 'overview',
     navTitle: 'Overview',
-    eyebrow: 'Veilink v0.9.1 · Pure-Rust Equal-Peer Transit & NAT Penetration',
+    eyebrow: 'Veilink v0.9.2 · Pure-Rust Equal-Peer Transit & NAT Penetration',
     titleHtml: 'Decouple tunnel dialing<br />from <span class="hero-mark">application traffic flow</span>.',
     lead:
       'Veilink unifies every data-plane host into a symmetric Equal Peer (veilink node). Ship one statically linked pure-Rust binary (or multi-arch container image) and orchestrate 1-hop 0-RTT forward transit, 1–4 hop portless heterogeneous relay chains, dual-NAT bridges, and reverse NAT penetration from an embedded React 19 console.',
@@ -208,7 +208,7 @@ export const CONTENT_EN = {
       {
         kicker: 'Benchmarks & Ops',
         title: '14.45 Gbps / Lossy WAN Benchmarks & Upgrades',
-        desc: '24-vCPU throughput & 5% bidirectional loss FEC tables, offline backup/restore, v0.8 -> v0.9.1 rolling upgrade, and troubleshooting.',
+        desc: '24-vCPU throughput & 5% bidirectional loss FEC tables, offline backup/restore, v0.8 -> v0.9.2 rolling upgrade, and troubleshooting.',
         cta: 'Read Benchmarks & Ops',
         href: '#/benchmarks'
       }
@@ -216,7 +216,7 @@ export const CONTENT_EN = {
     compareHeading: 'Why Unified Equal-Peer Transit',
     compareSub: 'How Veilink compares against traditional reverse-only NAT tools and hand-wired proxy cores:',
     compareTable: {
-      headers: ['Capability', 'Reverse-Only Tunnels (frp / rathole)', 'Hand-Wired Proxy Cores (Xray / sing-box)', 'Veilink v0.9.1'],
+      headers: ['Capability', 'Reverse-Only Tunnels (frp / rathole)', 'Hand-Wired Proxy Cores (Xray / sing-box)', 'Veilink v0.9.2'],
       rows: [
         [
           '<strong>Dial vs. Traffic Direction</strong>',
@@ -911,7 +911,7 @@ curl -fsS https://panel.example.com:8843/api/version`
       breadcrumb: 'Operations & Engineering / Operations & Upgrades',
       title: 'Operations, Rolling Upgrades, Troubleshooting & Build',
       lead:
-        'Exact health signal semantics, live token-bucket bandwidth limiting, offline atomic backup/restore, zero-downtime rolling upgrades from v0.8.x to v0.9.1, layered troubleshooting, and building from source.',
+        'Exact health signal semantics, live token-bucket bandwidth limiting, offline atomic backup/restore, zero-downtime rolling upgrades from v0.8.x to v0.9.2, layered troubleshooting, and building from source.',
       sections: [
         {
           id: 'status-and-ratelimit',
@@ -980,7 +980,7 @@ docker start veilink-node`
         },
         {
           id: 'rolling-upgrade',
-          title: '3. Zero-Downtime Rolling Upgrade from v0.8.x to v0.9.1',
+          title: '3. Zero-Downtime Rolling Upgrade from v0.8.x to v0.9.2',
           level: 2,
           blocks: [
             {
@@ -988,13 +988,13 @@ docker start veilink-node`
               tone: 'good',
               title: 'Upgrade Master First, Then Roll Peers One by One',
               html:
-                'After upgrading Master to <code>v0.9.1</code>, un-upgraded <code>v0.8.x</code> <code>server</code> / <code>client</code> nodes automatically receive backward-compatible <code>v0.8</code> projected snapshots so existing reverse routes stay online without interruption.'
+                'After upgrading Master to <code>v0.9.2</code>, un-upgraded <code>v0.8.x</code> <code>server</code> / <code>client</code> nodes automatically receive backward-compatible <code>v0.8</code> projected snapshots so existing reverse routes stay online without interruption.'
             },
             {
               type: 'list',
               ordered: false,
               items: [
-                '<strong>Automatic Peer Promotion</strong>: Replacing a node’s image with <code>v0.9.1</code>—even while keeping existing <code>veilink server</code> or <code>veilink client</code> scripts unchanged—automatically promotes it to <code>peer_capable</code> upon reconnect, unlocking forward transit, multi-hop chains, dual-NAT bridging, and live host telemetry.',
+                '<strong>Automatic Peer Promotion</strong>: Replacing a node’s image with <code>v0.9.2</code>—even while keeping existing <code>veilink server</code> or <code>veilink client</code> scripts unchanged—automatically promotes it to <code>peer_capable</code> upon reconnect, unlocking forward transit, multi-hop chains, dual-NAT bridging, and live host telemetry.',
                 '<strong>Historical Upgrades</strong>: From <code>v0.7.x</code> to <code>v0.8.0+</code>, upgrade both ends of <code>Hysteria2</code> links together (HMAC-SHA256 bound <code>/auth</code>). From <code>v0.4.23</code> or earlier, claim the sole admin account via <code>veilink admin show-install-secret</code>. From legacy Go <code>v0.4.13</code>, upgrade Master and peers together and remove obsolete Nginx <code>grpc_pass</code> stanzas.'
               ]
             }
