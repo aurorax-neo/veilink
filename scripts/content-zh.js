@@ -8,8 +8,8 @@ export const CONTENT_ZH = {
     searchModalPlaceholder: '搜索章节、CLI 参数、协议栈、Nginx 配置或错误现象…',
     searchEmpty: '未找到匹配内容，请尝试搜索如 REALITY、Tsubasa、offline、Nginx 或 403。',
     searchClose: '关闭',
-    calloutTitle: '从单二进制快速开始',
-    calloutSub: '对等节点 · 零本地配置 · 热下发',
+    calloutTitle: '60 秒快速部署',
+    calloutSub: '一行 Docker 启动 · Web 集中编排',
     tocHeader: '本页目录',
     copyCode: '复制',
     copiedCode: '已复制',
@@ -53,10 +53,10 @@ export const CONTENT_ZH = {
   overview: {
     id: 'overview',
     navTitle: '总览门户',
-    eyebrow: 'Veilink v0.9.1 · 纯 Rust 单二进制对等转发系统',
+    eyebrow: 'Veilink v0.9.1 · 纯 Rust 对等（Peer）转发与内网穿透系统',
     titleHtml: '把隧道建连方向，<br />与<span class="hero-mark">业务流量方向</span>彻底解耦。',
     lead:
-      'Veilink 将所有数据面节点统一为能力对称的对等节点（Equal Peer，veilink node）。只需分发同一个纯 Rust 静态单文件二进制（或统一多架构容器镜像），即可在内嵌的 React 19 控制台中集中编排单跳 0-RTT 正向转发、1–4 跳无落地异构链式中转、双 NAT 桥接与反向内网穿透。',
+      'Veilink 将所有数据面节点统一为能力对称的对等节点（Equal Peer，veilink node）。只需部署同一个多架构 Docker 镜像（或单一纯 Rust 静态可执行文件），即可在内嵌的 React 19 控制台中集中编排单跳 0-RTT 正向转发、1–4 跳无落地异构链式中转、双 NAT 桥接与反向内网穿透。',
     primaryCta: { label: '60 秒快速启动', target: '#/quickstart' },
     secondaryCta: { label: '查看协议栈与 CLI 参考', target: '#/protocols' },
     pillars: [
@@ -73,8 +73,8 @@ export const CONTENT_ZH = {
         desc: '服务端私钥永不下发至拨号节点；每一跳经由 Master 快照白名单钉死路由后缀与落地目标。'
       },
       {
-        title: '单文件与脱机运行',
-        desc: '内嵌 Web 控制台与观察者门控实时主机遥测，同时支持导出 offline-state.json 在物理隔离网独立运行。'
+        title: '统一镜像与脱机运行',
+        desc: '同一 Docker 镜像（或单一可执行文件）内嵌 Web 控制台与按需主机遥测，同时支持导出 offline-state.json 在物理隔离网独立运行。'
       }
     ],
     sandbox: {
@@ -250,9 +250,9 @@ export const CONTENT_ZH = {
         ],
         [
           '<strong>交付与隔离部署</strong>',
-          '双二进制，无内嵌管理台',
+          '服务端/客户端分离，无内嵌管理台',
           '无中心控制台',
-          '<strong>单静态二进制内嵌 Web / 单 Docker 镜像 / 支持完全脱机独立运行</strong>'
+          '<strong>统一 Docker 镜像与单一可执行文件（内嵌 Web）/ 支持完全脱机独立运行</strong>'
         ]
       ]
     }
@@ -332,7 +332,7 @@ docker run -itd --restart unless-stopped --name veilink-master \\
               ordered: true,
               items: [
                 '<strong>创建对等节点（<code>/nodes</code>）</strong>：点击「新建节点」（名称默认自动生成随机 <code>UUIDv4</code>，可自定义备注名）。若为<strong>纯出站节点</strong>（如本地拨号入口机或内网穿透客户端），保持「开启入站隧道监听」未勾选直接保存；若为<strong>可被连入的中转 / 落地 / 公网网关节点</strong>，勾选「开启入站隧道监听」，配置 <code>1–8</code> 路协议（支持在居中弹窗内一键生成 X25519 / ML-DSA-65 / VLESS PQ-Enc / Tsubasa 密钥或自签 TLS 证书）及对外连接入口（<code>Connect Endpoints</code>）。',
-                '<strong>一键复制接入命令</strong>：在节点行点击「快捷接入」，填写 Master 外部可达 URL，直接复制自动生成的 Docker 或单二进制启动命令在目标机器执行。',
+                '<strong>一键复制接入命令</strong>：在节点行点击「快捷接入」，填写 Master 外部可达 URL，直接复制自动生成的 Docker 或宿主机二进制启动命令在目标机器执行。',
                 '<strong>创建转发或中转路由（<code>/proxies</code>）</strong>：点击「新建路由」，选择<strong>正向转发</strong>、<strong>反向穿透</strong>或<strong>多跳链式中转 / 双 NAT 桥接</strong>，依次指定入口节点、中间跳（可选）、出口节点、监听端口、目标地址与连接池大小（<code>Pool 1–32</code>），保存后秒级热下发零重启生效。'
               ]
             }
@@ -650,7 +650,7 @@ curl -fsS https://panel.example.com:8843/api/version`
             {
               type: 'code',
               lang: 'sh',
-              label: 'Shell · 单二进制脱机独立模式启动',
+              label: 'Shell · 宿主机脱机独立模式启动',
               code: `veilink node \\
   -master-addr 'offline' \\
   -node-id '<节点 ID>' \\
@@ -1075,7 +1075,7 @@ docker start veilink-node`
               type: 'table',
               headers: ['源码路径', '模块职责说明'],
               rows: [
-                ['<code>backend/src/main.rs</code>, <code>cli.rs</code>, <code>config.rs</code>', '统一单二进制 CLI 入口、<code>master / node / server / client / admin / keys</code> 参数解析'],
+                ['<code>backend/src/main.rs</code>, <code>cli.rs</code>, <code>config.rs</code>', '统一可执行文件 CLI 入口、<code>master / node / server / client / admin / keys</code> 参数解析'],
                 ['<code>backend/src/master.rs</code>, <code>control.rs</code>, <code>node.rs</code>', 'Master 服务生命周期、纯 HTTP 长轮询控制面、统一对等节点运行时与离线引导'],
                 ['<code>backend/src/auth.rs</code>, <code>store.rs</code>, <code>httpapi.rs</code>', '防抢注安装锁、SQLite 状态机与多跳绑定拓扑生成、<code>v0.8</code> 兼容投影、REST + SSE API'],
                 ['<code>backend/src/sysmetrics.rs</code>', '跨平台（Linux / macOS）轻量级主机配置采集与观察者门控实时负载/网速遥测'],
@@ -1107,7 +1107,7 @@ docker start veilink-node`
 rm -rf backend/internal/webui/dist/*
 cp -R frontend/dist/. backend/internal/webui/dist/
 
-# 2. 后端严格 Clippy 静态检查、全套单元测试与 Release 单二进制构建
+# 2. 后端严格 Clippy 静态检查、全套单元测试与 Release 静态二进制构建
 (
   cd backend &&
   cargo clippy --locked --all-targets -- -D warnings &&

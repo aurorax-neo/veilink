@@ -8,8 +8,8 @@ export const CONTENT_EN = {
     searchModalPlaceholder: 'Search chapters, CLI flags, protocols, Nginx config, or symptoms…',
     searchEmpty: 'No matching sections found. Try keywords like REALITY, Tsubasa, offline, Nginx, or 403.',
     searchClose: 'Close',
-    calloutTitle: 'Start with a Single Binary',
-    calloutSub: 'Equal Peer · Zero local config · Hot push',
+    calloutTitle: '60-Second Quickstart',
+    calloutSub: 'One-line Docker · Central Web UI',
     tocHeader: 'On this page',
     copyCode: 'Copy',
     copiedCode: 'Copied',
@@ -53,7 +53,7 @@ export const CONTENT_EN = {
   overview: {
     id: 'overview',
     navTitle: 'Overview',
-    eyebrow: 'Veilink v0.9.1 · Pure-Rust Single-Binary Peer Transit System',
+    eyebrow: 'Veilink v0.9.1 · Pure-Rust Equal-Peer Transit & NAT Penetration',
     titleHtml: 'Decouple tunnel dialing<br />from <span class="hero-mark">application traffic flow</span>.',
     lead:
       'Veilink unifies every data-plane host into a symmetric Equal Peer (veilink node). Ship one statically linked pure-Rust binary (or multi-arch container image) and orchestrate 1-hop 0-RTT forward transit, 1–4 hop portless heterogeneous relay chains, dual-NAT bridges, and reverse NAT penetration from an embedded React 19 console.',
