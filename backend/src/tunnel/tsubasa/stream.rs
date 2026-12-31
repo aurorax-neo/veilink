@@ -1,6 +1,6 @@
 //! Striped 0-RTT reliable bidirectional stream multiplexer over Tsubasa datagrams.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,9 +56,8 @@ const MAX_DATAGRAM_QUEUE: usize = 512;
 const MAX_OOO_CHUNKS_PER_STREAM: usize = 4096;
 const MAX_CONCURRENT_REMOTE_STREAMS: usize = 1024;
 const MAX_GAP_TRACK_ENTRIES: usize = 512;
-const MAX_RETIRED_REMOTE_IDS: usize = 4096;
-const MAX_REMOTE_STREAM_ID_WINDOW: u64 =
-    (MAX_CONCURRENT_REMOTE_STREAMS + MAX_RETIRED_REMOTE_IDS) as u64 * 2;
+const MAX_UNSEEN_REMOTE_IDS: usize = 4096;
+const MAX_REMOTE_STREAM_ID_WINDOW: u64 = (MAX_UNSEEN_REMOTE_IDS as u64) * 2;
 const INITIAL_SRTT_MS: f64 = 120.0;
 const INITIAL_RTTVAR_MS: f64 = 60.0;
 const MIN_RTO_MS: u64 = 45;
@@ -423,7 +422,7 @@ impl StreamState {
 
 struct MuxInner {
     is_client: bool,
-    next_stream_id: u32,
+    next_stream_id: u64,
     max_payload: usize,
     fec_enabled: bool,
     stream_fec_active: bool,
@@ -438,9 +437,8 @@ struct MuxInner {
     use_wall_clock: bool,
 
     streams: HashMap<u32, StreamState>,
-    retired_remote_watermark: u32,
-    retired_remote_set: HashSet<u32>,
-    retired_remote_fifo: VecDeque<u32>,
+    next_expected_remote_id: u64,
+    unseen_remote_ids: BTreeSet<u32>,
     accept_queue: VecDeque<(u32, String)>,
     datagram_queue: VecDeque<Vec<u8>>,
     pending_tx: VecDeque<Vec<u8>>,
@@ -573,64 +571,45 @@ impl MuxInner {
 
     fn is_remote_retired(&self, id: u32) -> bool {
         self.is_remote_id(id)
-            && (id <= self.retired_remote_watermark || self.retired_remote_set.contains(&id))
+            && u64::from(id) < self.next_expected_remote_id
+            && !self.streams.contains_key(&id)
+            && !self.unseen_remote_ids.contains(&id)
     }
 
     fn remote_id_in_window(&self, id: u32) -> bool {
-        if !self.is_remote_id(id) || id <= self.retired_remote_watermark {
+        if !self.is_remote_id(id) {
             return false;
         }
-        u64::from(id - self.retired_remote_watermark) <= MAX_REMOTE_STREAM_ID_WINDOW
+        let id64 = u64::from(id);
+        if id64 < self.next_expected_remote_id {
+            return self.unseen_remote_ids.contains(&id);
+        }
+        id64 - self.next_expected_remote_id <= MAX_REMOTE_STREAM_ID_WINDOW
     }
 
-    fn retire_remote_id(&mut self, id: u32) {
-        if !self.is_remote_id(id) || id <= self.retired_remote_watermark {
+    fn admit_remote_id(&mut self, id: u32) {
+        debug_assert!(self.is_remote_id(id));
+        let id64 = u64::from(id);
+        if id64 < self.next_expected_remote_id {
+            self.unseen_remote_ids.remove(&id);
             return;
         }
-        if self.retired_remote_set.insert(id) {
-            self.retired_remote_fifo.push_back(id);
+        let mut gap = self.next_expected_remote_id;
+        while gap < id64 {
+            self.unseen_remote_ids.insert(gap as u32);
+            gap += 2;
         }
-        // Advance watermark strictly contiguously — never jump over open/unseen lower IDs.
-        loop {
-            let next = if self.retired_remote_watermark == 0 {
-                if self.is_client {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                match self.retired_remote_watermark.checked_add(2) {
-                    Some(v) => v,
-                    None => break,
-                }
-            };
-            if self.retired_remote_set.remove(&next) {
-                self.retired_remote_watermark = next;
-            } else {
-                break;
-            }
+        self.next_expected_remote_id = id64 + 2;
+        while self.unseen_remote_ids.len() > MAX_UNSEEN_REMOTE_IDS {
+            self.unseen_remote_ids.pop_first();
         }
-        let wm = self.retired_remote_watermark;
-        while self
-            .retired_remote_fifo
-            .front()
-            .is_some_and(|&front| front <= wm)
-        {
-            self.retired_remote_fifo.pop_front();
-        }
-        if self.retired_remote_fifo.len() > MAX_RETIRED_REMOTE_IDS * 2 {
-            self.retired_remote_fifo
-                .retain(|&x| self.retired_remote_set.contains(&x));
-        }
-        // Evict oldest tombstone FIFO without advancing retired_remote_watermark.
-        while self.retired_remote_set.len() > MAX_RETIRED_REMOTE_IDS {
-            let Some(oldest) = self.retired_remote_fifo.pop_front() else {
-                break;
-            };
-            if oldest <= wm {
-                continue;
-            }
-            self.retired_remote_set.remove(&oldest);
+    }
+
+    // Once removed from `streams`, any ID below `next_expected_remote_id` and absent from
+    // `unseen_remote_ids` is implicitly retired; keep defensive removal from `unseen_remote_ids`.
+    fn retire_remote_id(&mut self, id: u32) {
+        if self.is_remote_id(id) {
+            self.unseen_remote_ids.remove(&id);
         }
     }
 
@@ -883,7 +862,8 @@ impl TsubasaStreamMux {
         max_payload: usize,
         fec_enabled: bool,
     ) -> Arc<Self> {
-        let initial_id = if is_client { 1 } else { 2 };
+        let initial_id = if is_client { 1u64 } else { 2u64 };
+        let initial_remote_id = if is_client { 2u64 } else { 1u64 };
         Arc::new(Self {
             inner: Mutex::new(MuxInner {
                 is_client,
@@ -900,9 +880,8 @@ impl TsubasaStreamMux {
                 active_paths: 1,
                 use_wall_clock: false,
                 streams: HashMap::new(),
-                retired_remote_watermark: 0,
-                retired_remote_set: HashSet::new(),
-                retired_remote_fifo: VecDeque::new(),
+                next_expected_remote_id: initial_remote_id,
+                unseen_remote_ids: BTreeSet::new(),
                 accept_queue: VecDeque::new(),
                 datagram_queue: VecDeque::new(),
                 pending_tx: VecDeque::new(),
@@ -984,11 +963,22 @@ impl TsubasaStreamMux {
                 "target address exceeds stream frame payload limit",
             ));
         }
-        let id = inner.next_stream_id;
-        inner.next_stream_id = inner.next_stream_id.wrapping_add(2);
-        if inner.next_stream_id == 0 {
-            inner.next_stream_id = if inner.is_client { 1 } else { 2 };
+        if inner.next_stream_id > u64::from(u32::MAX) {
+            inner.closed = true;
+            self.closed_flag.store(true, Ordering::Release);
+            let wakers = inner.collect_wake_all();
+            drop(inner);
+            for w in wakers {
+                w.wake();
+            }
+            self.notify_all_closed();
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "stream ID space exhausted",
+            ));
         }
+        let id = inner.next_stream_id as u32;
+        inner.next_stream_id += 2;
         inner
             .streams
             .insert(id, StreamState::new_local(id, target_addr.to_string()));
@@ -1239,6 +1229,7 @@ impl TsubasaStreamMux {
                             {
                                 continue;
                             }
+                            inner.admit_remote_id(id);
                             inner
                                 .streams
                                 .insert(id, StreamState::new_remote(id, addr.clone(), false));
@@ -1309,6 +1300,7 @@ impl TsubasaStreamMux {
                         {
                             continue;
                         }
+                        inner.admit_remote_id(id);
                         inner
                             .streams
                             .insert(id, StreamState::new_remote(id, String::new(), true));
@@ -1371,7 +1363,7 @@ impl TsubasaStreamMux {
                     }
                     if conn_delta > 0 {
                         inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
-                        let now = inner.current_now_ms;
+                        let now = inner.effective_now_ms();
                         if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
                             inner.maybe_emit_conn_maxdata(false, now);
                         }
@@ -1404,6 +1396,7 @@ impl TsubasaStreamMux {
                         {
                             continue;
                         }
+                        inner.admit_remote_id(id);
                         inner
                             .streams
                             .insert(id, StreamState::new_remote(id, String::new(), true));
@@ -1453,9 +1446,15 @@ impl TsubasaStreamMux {
                         if !st.accepted {
                             remove_unaccepted = true;
                         }
+                    } else if inner.is_remote_id(id) && inner.remote_id_in_window(id) {
+                        inner.admit_remote_id(id);
                     }
                     if conn_delta > 0 {
                         inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                        let now = inner.effective_now_ms();
+                        if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                            inner.maybe_emit_conn_maxdata(false, now);
+                        }
                     }
                     if remove_unaccepted {
                         inner.accept_queue.retain(|&(qid, _)| qid != id);
@@ -1859,6 +1858,9 @@ impl TsubasaStreamMux {
                     }
                     if conn_delta > 0 {
                         inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
+                        if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                            inner.maybe_emit_conn_maxdata(false, Some(now_ms));
+                        }
                     }
                     if remove_unaccepted {
                         inner.accept_queue.retain(|&(qid, _)| qid != id);
@@ -1913,7 +1915,7 @@ impl TsubasaStreamMux {
                     inner.emit_tally_for_stream(id);
                 }
 
-                if !ids.is_empty() && inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
                     inner.maybe_emit_conn_maxdata(true, Some(now_ms));
                     for id in ids {
                         if inner.pending_tx.len() >= MAX_CTRL_PENDING_TX {
@@ -2111,13 +2113,14 @@ impl TsubasaStreamMux {
                 inner.flush_stream_open(id);
             }
 
-            let mut read_bytes = 0usize;
+            let mut conn_credit_bytes = 0u64;
             let poll_res;
             let mut check_maxdata = false;
 
             if let Some(st) = inner.streams.get_mut(&id) {
                 if !st.read_ready_is_empty() {
-                    read_bytes = st.read_into(buf);
+                    let _ = st.read_into(buf);
+                    conn_credit_bytes = st.read_offset.saturating_sub(st.credited_conn_offset);
                     st.credited_conn_offset = st.credited_conn_offset.max(st.read_offset);
                     check_maxdata = true;
                     poll_res = Poll::Ready(Ok(()));
@@ -2136,8 +2139,8 @@ impl TsubasaStreamMux {
                 poll_res = Poll::Ready(Ok(()));
             }
 
-            if read_bytes > 0 {
-                inner.conn_read_offset = inner.conn_read_offset.saturating_add(read_bytes as u64);
+            if conn_credit_bytes > 0 {
+                inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_credit_bytes);
             }
             if check_maxdata {
                 let now = inner.effective_now_ms();
@@ -2411,8 +2414,10 @@ impl TsubasaStreamMux {
             }
             if conn_delta > 0 {
                 inner.conn_read_offset = inner.conn_read_offset.saturating_add(conn_delta);
-                let now = inner.current_now_ms;
-                inner.maybe_emit_conn_maxdata(false, now);
+                let now = inner.effective_now_ms();
+                if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                    inner.maybe_emit_conn_maxdata(false, now);
+                }
             }
             inner.reap_finished();
             self.drain_tx_locked(&mut inner)
@@ -2510,6 +2515,10 @@ impl TsubasaBidiStream {
             }
             if delta > 0 {
                 inner.conn_read_offset = inner.conn_read_offset.saturating_add(delta);
+                let now = inner.effective_now_ms();
+                if inner.pending_tx.len() < MAX_CTRL_PENDING_TX {
+                    inner.maybe_emit_conn_maxdata(false, now);
+                }
             }
             if let Some(frame) = emit {
                 inner.emit_stream_source(frame, true);
@@ -3343,8 +3352,8 @@ mod tests {
         let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1200, false);
 
         // (a) Out-of-window sparse high remote IDs (e.g. 4,097 pairs starting at 1_000_001)
-        // must be rejected and must NOT advance retired_remote_watermark.
-        for i in 0..=(MAX_RETIRED_REMOTE_IDS as u32) {
+        // must be rejected and must NOT advance next_expected_remote_id or allocate unseen gaps.
+        for i in 0..=(MAX_UNSEEN_REMOTE_IDS as u32) {
             let high_id = 1_000_001 + i * 2;
             let mut open_f = vec![TYPE_STREAM];
             encode_open(&mut open_f, high_id, "127.0.0.1:9000");
@@ -3355,10 +3364,11 @@ mod tests {
         }
         while s_rx.try_recv().is_ok() {}
         assert_eq!(
-            server.inner.lock().retired_remote_watermark,
-            0,
-            "sparse out-of-window high IDs must not poison retired_remote_watermark"
+            server.inner.lock().next_expected_remote_id,
+            1,
+            "sparse out-of-window high IDs must not advance next_expected_remote_id"
         );
+        assert!(server.inner.lock().unseen_remote_ids.is_empty());
         assert_eq!(server.active_stream_count(), 0);
 
         // Open stream 1 and keep it open while skipping stream 3.
@@ -3370,7 +3380,7 @@ mod tests {
 
         // (b) Open + RST 4,097 valid in-window remote streams (5, 7, ..., 8197) while 1 stays open
         // and 3 has not arrived yet.
-        for i in 0..=(MAX_RETIRED_REMOTE_IDS as u32) {
+        for i in 0..=(MAX_UNSEEN_REMOTE_IDS as u32) {
             let id = 5 + i * 2;
             let mut open_f = vec![TYPE_STREAM];
             encode_open(&mut open_f, id, "127.0.0.1:8002");
@@ -3380,12 +3390,14 @@ mod tests {
             server.ingest_frame(&rst_f);
             while s_rx.try_recv().is_ok() {}
         }
-        assert_eq!(
-            server.inner.lock().retired_remote_watermark,
-            0,
-            "watermark must not jump over open stream 1 or unseen gap 3"
-        );
-        assert!(server.inner.lock().retired_remote_set.len() <= MAX_RETIRED_REMOTE_IDS);
+        {
+            let inner = server.inner.lock();
+            assert!(!inner.is_remote_retired(1), "active stream 1 must not be retired");
+            assert!(!inner.is_remote_retired(3), "unseen gap stream 3 must not be poisoned");
+            assert!(inner.is_remote_retired(5), "early retired stream 5 must stay retired");
+            assert!(inner.is_remote_retired(8197), "latest retired stream 8197 must be retired");
+            assert_eq!(inner.unseen_remote_ids.len(), 1);
+        }
 
         // Unseen valid remote stream 3 must still be accepted cleanly.
         let mut open3 = vec![TYPE_STREAM];
@@ -3678,6 +3690,250 @@ mod tests {
 
         drop(c_streams);
         drop(s_streams);
+        client.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn long_lived_pinned_stream_never_blocks_new_streams_past_window_or_forgets_retired_ids() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (c_tx, mut c_rx) = mpsc::channel(256);
+        let (s_tx, mut s_rx) = mpsc::channel(256);
+        let client = TsubasaStreamMux::new_with_fec(true, c_tx, 1250, false);
+        let server = TsubasaStreamMux::new_with_fec(false, s_tx, 1250, false);
+
+        let pump = |c_rx: &mut mpsc::Receiver<Vec<u8>>, s_rx: &mut mpsc::Receiver<Vec<u8>>| {
+            loop {
+                let mut moved = false;
+                while let Ok(p) = c_rx.try_recv() {
+                    server.ingest_frame(&p);
+                    moved = true;
+                }
+                while let Ok(p) = s_rx.try_recv() {
+                    client.ingest_frame(&p);
+                    moved = true;
+                }
+                if !moved {
+                    break;
+                }
+            }
+        };
+
+        // 1. Open long-lived stream 1 (e.g. persistent SSH/WebSocket/control stream) and keep it ESTAB.
+        let mut pinned_c = client.open_stream("127.0.0.1:2097").await.unwrap();
+        assert_eq!(pinned_c.id(), 1);
+        pinned_c.write_all(b"keepalive-init").await.unwrap();
+        pump(&mut c_rx, &mut s_rx);
+        let (mut pinned_s, pinned_addr) =
+            tokio::time::timeout(Duration::from_millis(200), server.accept_stream())
+                .await
+                .expect("accept pinned stream 1")
+                .unwrap();
+        assert_eq!(pinned_addr, "127.0.0.1:2097");
+        let mut init_buf = [0u8; 14];
+        pinned_s.read_exact(&mut init_buf).await.unwrap();
+        assert_eq!(&init_buf, b"keepalive-init");
+
+        // 2. While stream 1 stays open indefinitely, open, exchange data, and close 6,000 short-lived
+        //    streams (exceeding the 5,120-stream / 10,240-ID window).
+        for idx in 0..6_000u32 {
+            let mut cs = client.open_stream("127.0.0.1:443").await.unwrap();
+            let expected_id = 3 + idx * 2;
+            assert_eq!(cs.id(), expected_id);
+            cs.write_all(b"ping").await.unwrap();
+            cs.shutdown().await.unwrap();
+            pump(&mut c_rx, &mut s_rx);
+
+            let (mut ss, _) =
+                tokio::time::timeout(Duration::from_millis(100), server.accept_stream())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "new stream #{idx} (sid={expected_id}) silently blackholed while stream 1 stayed open"
+                        )
+                    })
+                    .unwrap();
+            let mut req = Vec::new();
+            ss.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"ping");
+            ss.write_all(b"pong").await.unwrap();
+            ss.shutdown().await.unwrap();
+            drop(ss);
+            pump(&mut c_rx, &mut s_rx);
+
+            let mut resp = Vec::new();
+            cs.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"pong");
+            drop(cs);
+            pump(&mut c_rx, &mut s_rx);
+        }
+
+        // Only the single long-lived stream 1 should remain active on both peers.
+        assert_eq!(server.active_stream_count(), 1);
+        assert_eq!(client.active_stream_count(), 1);
+
+        // 3. Late retransmission of an early retired stream (sid=3, >4,096 streams ago) must NOT resurrect it.
+        let mut late_open = vec![TYPE_STREAM];
+        encode_open(&mut late_open, 3, "127.0.0.1:443");
+        server.ingest_frame(&late_open);
+        assert!(
+            server.inner.lock().accept_queue.is_empty(),
+            "early retired stream 3 must not resurrect even after >4,096 subsequent streams"
+        );
+        assert_eq!(server.active_stream_count(), 1);
+
+        // 4. Long-lived stream 1 itself remains healthy in both directions.
+        pinned_c.write_all(b"still-estab").await.unwrap();
+        pump(&mut c_rx, &mut s_rx);
+        let mut live_buf = [0u8; 11];
+        pinned_s.read_exact(&mut live_buf).await.unwrap();
+        assert_eq!(&live_buf, b"still-estab");
+
+        // 5. Symmetric reverse direction (server -> client even stream 2 pinned + 6,000 reverse short streams).
+        let mut rev_pinned_s = server.open_stream("127.0.0.1:22").await.unwrap();
+        assert_eq!(rev_pinned_s.id(), 2);
+        rev_pinned_s.write_all(b"rev-estab").await.unwrap();
+        pump(&mut c_rx, &mut s_rx);
+        let (mut rev_pinned_c, _) =
+            tokio::time::timeout(Duration::from_millis(200), client.accept_stream())
+                .await
+                .expect("accept reverse pinned stream 2")
+                .unwrap();
+        let mut rev_init = [0u8; 9];
+        rev_pinned_c.read_exact(&mut rev_init).await.unwrap();
+        assert_eq!(&rev_init, b"rev-estab");
+
+        for idx in 0..6_000u32 {
+            let mut ss = server.open_stream("127.0.0.1:80").await.unwrap();
+            assert_eq!(ss.id(), 4 + idx * 2);
+            ss.write_all(b"rping").await.unwrap();
+            ss.shutdown().await.unwrap();
+            pump(&mut c_rx, &mut s_rx);
+            let (mut cs, _) =
+                tokio::time::timeout(Duration::from_millis(100), client.accept_stream())
+                    .await
+                    .unwrap_or_else(|_| panic!("reverse stream #{idx} blackholed while stream 2 stayed open"))
+                    .unwrap();
+            let mut r = Vec::new();
+            cs.read_to_end(&mut r).await.unwrap();
+            assert_eq!(r, b"rping");
+            cs.shutdown().await.unwrap();
+            drop(cs);
+            pump(&mut c_rx, &mut s_rx);
+            drop(ss);
+            pump(&mut c_rx, &mut s_rx);
+        }
+
+        // 6. Unseen gap ST_RST retires the gap cleanly, and > MAX_UNSEEN_REMOTE_IDS permanent gaps stay bounded.
+        let next_cli_id = server.inner.lock().next_expected_remote_id as u32;
+        let skipped_id = next_cli_id;
+        let after_skip_id = next_cli_id + 2;
+        let mut open_after = vec![TYPE_STREAM];
+        encode_open(&mut open_after, after_skip_id, "127.0.0.1:8080");
+        let mut rst_after = vec![TYPE_STREAM];
+        encode_rst(&mut rst_after, after_skip_id, 1);
+        server.ingest_frame(&open_after);
+        server.ingest_frame(&rst_after);
+        assert!(server.inner.lock().unseen_remote_ids.contains(&skipped_id));
+        let mut rst_skipped = vec![TYPE_STREAM];
+        encode_rst(&mut rst_skipped, skipped_id, 2);
+        server.ingest_frame(&rst_skipped);
+        assert!(
+            !server.inner.lock().unseen_remote_ids.contains(&skipped_id)
+                && server.inner.lock().is_remote_retired(skipped_id),
+            "ST_RST for unseen gap must immediately retire that stream ID"
+        );
+
+        let mut base = server.inner.lock().next_expected_remote_id as u32;
+        for _ in 0..(MAX_UNSEEN_REMOTE_IDS + 64) {
+            let jump_one = base + 2; // leaves `base` as a permanent dead gap
+            let mut o = vec![TYPE_STREAM];
+            encode_open(&mut o, jump_one, "127.0.0.1:8080");
+            let mut r = vec![TYPE_STREAM];
+            encode_rst(&mut r, jump_one, 1);
+            server.ingest_frame(&o);
+            server.ingest_frame(&r);
+            base = jump_one + 2;
+            while s_rx.try_recv().is_ok() {}
+        }
+        assert!(
+            server.inner.lock().unseen_remote_ids.len() <= MAX_UNSEEN_REMOTE_IDS,
+            "unseen_remote_ids must stay bounded by MAX_UNSEEN_REMOTE_IDS"
+        );
+
+        // 7. A single maximum in-window frontier jump must NOT self-evict `next_expected_remote_id`,
+        //    reading buffered bytes after ST_RST must NOT double-credit `conn_read_offset`,
+        //    and 31-bit stream ID exhaustion must fail cleanly instead of wrapping onto pinned stream 1.
+        {
+            let (tx_a, mut rx_a) = mpsc::channel(64);
+            let (tx_b, mut rx_b) = mpsc::channel(64);
+            let cli2 = TsubasaStreamMux::new_with_fec(true, tx_a, 1250, false);
+            let srv2 = TsubasaStreamMux::new_with_fec(false, tx_b, 1250, false);
+
+            // (7a) Max in-window jump preserves `1` in `unseen_remote_ids`.
+            let max_jump_id = (1 + MAX_REMOTE_STREAM_ID_WINDOW) as u32;
+            let mut open_jump = vec![TYPE_STREAM];
+            encode_open(&mut open_jump, max_jump_id, "127.0.0.1:443");
+            srv2.ingest_frame(&open_jump);
+            assert!(
+                srv2.inner.lock().unseen_remote_ids.contains(&1),
+                "max in-window frontier jump must not self-evict unseen stream 1"
+            );
+            let (jump_s, _) = srv2.accept_stream().await.unwrap();
+            assert_eq!(jump_s.id(), max_jump_id);
+            drop(jump_s);
+            while rx_b.try_recv().is_ok() {}
+
+            // (7b) Buffered read_ready bytes followed by ST_RST + read() credit conn_read_offset once (not 2x).
+            let mut cs1 = cli2.open_stream("127.0.0.1:8080").await.unwrap();
+            assert_eq!(cs1.id(), 1);
+            cs1.write_all(b"0123456789").await.unwrap();
+            while let Ok(p) = rx_a.try_recv() {
+                srv2.ingest_frame(&p);
+            }
+            let (mut ss1, _) = srv2.accept_stream().await.unwrap();
+            assert_eq!(ss1.id(), 1);
+            let base_conn_read = srv2.inner.lock().conn_read_offset;
+            let mut rst1 = vec![TYPE_STREAM];
+            encode_rst(&mut rst1, 1, 1);
+            srv2.ingest_frame(&rst1);
+            assert_eq!(srv2.inner.lock().conn_read_offset, base_conn_read + 10);
+            let mut drained = [0u8; 10];
+            tokio::time::timeout(Duration::from_millis(200), ss1.read_exact(&mut drained))
+                .await
+                .expect("drain buffered bytes after ST_RST")
+                .unwrap();
+            assert_eq!(&drained, b"0123456789");
+            assert_eq!(
+                srv2.inner.lock().conn_read_offset,
+                base_conn_read + 10,
+                "draining read_ready after ST_RST must not double-credit conn_read_offset"
+            );
+
+            // (7c) Exhausting u32::MAX must NOT wrap back onto active stream 1.
+            cli2.inner.lock().next_stream_id = u32::MAX.into();
+            let last_s = cli2.open_stream("127.0.0.1:8081").await.unwrap();
+            assert_eq!(last_s.id(), u32::MAX);
+            assert!(
+                cli2.open_stream("127.0.0.1:8082").await.is_err(),
+                "exhausted 31-bit stream ID space must return error instead of wrapping onto stream 1"
+            );
+            assert_eq!(
+                cli2.inner.lock().streams.get(&1).unwrap().target_addr,
+                "127.0.0.1:8080"
+            );
+            drop(last_s);
+            drop(ss1);
+            drop(cs1);
+            cli2.close();
+            srv2.close();
+        }
+
+        drop(rev_pinned_c);
+        drop(rev_pinned_s);
+        drop(pinned_c);
+        drop(pinned_s);
         client.close();
         server.close();
     }
