@@ -1085,7 +1085,8 @@ docker start veilink-node`
                 ['<code>backend/src/tunnel/xhttp.rs</code>, <code>backend/vendor/h2</code>', 'XHTTP H1/H2/H3 传输引擎及 Chromium 伪头顺序（<code>m,a,s,p</code>）与 <code>PRIORITY</code> 定制 <code>h2</code> 补丁'],
                 ['<code>backend/src/tunnel/tsubasa/</code>', '原生纯 Rust <code>Tsubasa v2</code> 协议栈（<code>crypto</code>、<code>fec</code> SIMD、<code>mimic_quic</code>、<code>obfs</code>、<code>path</code>、<code>stream</code>、<code>session</code>）'],
                 ['<code>frontend/</code>', 'React 19 + TypeScript + Vite 6 单页管理控制台（构建产物同步至 <code>backend/internal/webui/dist/</code> 内嵌）'],
-                ['<code>tools/</code>, <code>scripts/</code>', '离线成套备份恢复工具（<code>backup-master.sh</code>）与部署引导脚本']
+                ['<code>docker/</code>', '统一多架构容器镜像构建定义（<code>Dockerfile</code> / <code>Dockerfile.release</code>）与入口/健康检查脚本'],
+                ['<code>tools/</code>', '离线成套备份恢复工具（<code>backup-master.sh</code>）、节点校验工具与部署引导脚本']
               ]
             },
             {
