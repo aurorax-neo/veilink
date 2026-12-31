@@ -4,9 +4,9 @@
 
 # Veilink
 
-**纯 Rust 单二进制对等（Equal Peer）转发与内网穿透系统**
+**纯 Rust 私有对等（Equal Peer）转发与内网穿透系统**
 
-单文件静态二进制 · 内嵌 React 19 管理控制台 · 0-RTT 正向转发 · 1–4 跳无落地链式中转 · 双 NAT 桥接 · 反向内网穿透
+统一 Docker 镜像与单一可执行文件 · 内嵌 React 19 管理控制台 · 0-RTT 正向转发 · 1–4 跳无落地链式中转 · 双 NAT 桥接 · 反向内网穿透
 
 <p align="center">
   <a href="https://aurorax-neo.github.io/veilink/"><img src="https://img.shields.io/static/v1?label=docs&message=aurorax-neo.github.io%2Fveilink&labelColor=555555&color=0e7c86&style=flat-square" alt="docs" /></a>
@@ -29,7 +29,7 @@
 
 **Veilink** 是一套由 Web 集中编排、零外部代理内核依赖的**私有四层（TCP/UDP）加密中转与内网穿透系统**。它将所有数据面节点统一为能力对称的**对等节点（Equal Peer，`veilink node`）**，把「底层加密隧道的建连方向」与「上层业务流量的转发方向」彻底解耦。
 
-只需分发**同一个纯 Rust 静态单文件二进制**（或统一多架构容器镜像），即可在内嵌的 React 19 控制台中可视化编排 **单跳 0-RTT 正向转发、1–4 跳异构协议无落地链式中转、双 NAT 无公网桥接** 与 **传统 FRP 反向穿透**，同时按需实时观测各节点的主机硬件配置、负载与网卡网速。
+只需部署**同一个多架构 Docker 镜像**（或单一纯 Rust 静态可执行文件），即可在内嵌的 React 19 控制台中可视化编排 **单跳 0-RTT 正向转发、1–4 跳异构协议无落地链式中转、双 NAT 无公网桥接** 与 **传统 FRP 反向穿透**，同时按需实时观测各节点的主机硬件配置、负载与网卡网速。
 
 > [!NOTE]
 > **安全边界**：Veilink 面向自有基础设施的私有授权四层端口中转与穿透，所有中转跳点与落地目标均由 Master 签发快照白名单严格钉死（`TTL <= 4`）。它**不是**三层虚拟网卡组网工具（不创建 TUN/TAP），**不是**开放式 SOCKS/HTTP 代理，也不承诺与外部第三方 Xray、mihomo、Hysteria2 或独立 Tsubasa CLI 直接混连。
@@ -41,7 +41,7 @@
 | 维度 | 说明 |
 | :--- | :--- |
 | **统一对等拓扑** | 同一 `veilink node` 进程可同时担任业务入口、零明文端口内存中继与出口拨号节点，统一覆盖正向转发、多跳链式、双 NAT 桥接与反向穿透 |
-| **纯 Rust 协议栈** | 零 CGO 单二进制原生实现 `VLESS + REALITY / TLS 1.3 / Vision / ML-DSA-65 / PQ-Enc`、`Hysteria2`（Chrome 158 PQ+ECH QUIC）、`Tsubasa v2`（SIMD `GF(256)` FEC）与 `XHTTP`（H1/H2/H3） |
+| **纯 Rust 协议栈** | 零 CGO 纯 Rust 原生实现 `VLESS + REALITY / TLS 1.3 / Vision / ML-DSA-65 / PQ-Enc`、`Hysteria2`（Chrome 158 PQ+ECH QUIC）、`Tsubasa v2`（SIMD `GF(256)` FEC）与 `XHTTP`（H1/H2/H3） |
 | **异构 UDP 无损桥接** | 多跳路由在内存中零端口直通拼接，自动在 `VLESS / XHTTP` 的 `XUDP` 流帧与 `Hysteria2 / Tsubasa` 原生不可靠 `Datagram` 间无损互转 |
 | **最小权限热下发** | 零本地 YAML/TOML 配置文件；Web 秒级热下发，服务端私钥（TLS / REALITY / ML-DSA-65 / VLESS 解密密钥）永不下发至拨号节点 |
 | **内嵌控制台与按需遥测** | `rust-embed` 内嵌多跳 Peer DAG 拓扑工作台（7 语种含 RTL、深浅双主题）；打开页面唤醒 `2s` 实时主机遥测，关闭标签页自动零开销休眠 |
